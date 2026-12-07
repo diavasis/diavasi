@@ -38,6 +38,10 @@ pub struct Batch {
     pub consumer_id: ConsumerId,
     /// Records in stream order.
     pub records: Vec<Record>,
+    /// Delivery attempt id for fencing (monotonic per group).
+    pub attempt_id: u64,
+    /// Soft lease deadline as unix milliseconds, when known.
+    pub lease_deadline_unix_ms: Option<u64>,
 }
 
 impl Batch {
@@ -80,6 +84,8 @@ mod tests {
                     payload: Bytes::from_static(b"b"),
                 },
             ],
+            attempt_id: 1,
+            lease_deadline_unix_ms: None,
         };
         let keys: Vec<_> = batch.orderings().cloned().collect();
         assert_eq!(

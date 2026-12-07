@@ -75,9 +75,16 @@ pub struct SpawnedGroup {
 }
 
 /// One read request from the owner to the fetch task.
-struct FetchRequest {
-    cursor: LogicalCursor,
-    limit: usize,
+enum FetchRequest {
+    /// Forward discovery after the frontier.
+    Forward { cursor: LogicalCursor, limit: usize },
+    /// Bounded reconcile lookback page.
+    Reconcile {
+        window_lo: LogicalCursor,
+        window_hi: LogicalCursor,
+        continuation: LogicalCursor,
+        limit: usize,
+    },
 }
 
 /// When the next fetch may start. An empty read doubles the wait up to
@@ -136,6 +143,13 @@ where
 
     let fetch_tick = spawn_ticker(tx.clone(), config.fetch_interval, || RuntimeCommand::Fetch);
     let timeout_tick = spawn_ticker(tx.clone(), config.tick_interval, || RuntimeCommand::Tick);
+    let reconcile_interval = durable
+        .run()
+        .reconcile
+        .as_ref()
+        .map(|p| Duration::from_millis(p.scan_interval_ms.max(100)));
+    let reconcile_tick = reconcile_interval
+        .map(|period| spawn_ticker(tx.clone(), period, || RuntimeCommand::ReconcileTick));
     let (fetch_requests, fetch_task) = match source {
         Some(source) => {
             let (requests, task) = spawn_fetcher(source, tx, group_label.clone());
@@ -148,6 +162,7 @@ where
     let checkpoint_interval = config.checkpoint_interval;
     let join = tokio::spawn(async move {
         let mut fetch_in_flight = false;
+        let mut reconcile_in_flight = false;
         // A command taken from the mailbox while collecting acks, handled next.
         let mut stashed: Option<RuntimeCommand> = None;
         let mut last_checkpoint = Instant::now();
@@ -161,6 +176,7 @@ where
                 run.outcome = RunOutcome::Active;
                 durable.set_run(run);
             }
+            durable.apply_reconcile_policy_to_engine();
             durable.snapshot_to_store()?;
             loop {
                 let cmd = match stashed.take() {
@@ -223,14 +239,22 @@ where
                             );
                         }
                     },
-                    RuntimeCommand::Ack { batch_id, reply } => {
+                    RuntimeCommand::Ack {
+                        batch_id,
+                        attempt_id,
+                        reply,
+                    } => {
                         // Take the acks already waiting, so one checkpoint
                         // write covers all of them.
-                        let mut acks = vec![(batch_id, reply)];
+                        let mut acks = vec![(batch_id, attempt_id, reply)];
                         while let Ok(next) = rx.try_recv() {
                             match next {
-                                RuntimeCommand::Ack { batch_id, reply } => {
-                                    acks.push((batch_id, reply));
+                                RuntimeCommand::Ack {
+                                    batch_id,
+                                    attempt_id,
+                                    reply,
+                                } => {
+                                    acks.push((batch_id, attempt_id, reply));
                                 }
                                 other => {
                                     stashed = Some(other);
@@ -242,13 +266,14 @@ where
                             tracing::debug_span!("group_ack", group_id = %group_label).entered();
                         let started = Instant::now();
                         let mut results = Vec::with_capacity(acks.len());
-                        for (batch_id, _) in &acks {
+                        for (batch_id, attempt_id, _) in &acks {
                             results.push(apply_ack(
                                 &mut durable,
                                 &observe,
                                 &group_label,
                                 &adapter,
                                 *batch_id,
+                                *attempt_id,
                             ));
                         }
                         let persisted = if checkpoint_interval.is_zero() {
@@ -266,7 +291,7 @@ where
                                 tracing::warn!(group_id = %group_label, error = %err, "checkpoint write failed");
                             }
                         }
-                        for ((_, reply), result) in acks.into_iter().zip(results) {
+                        for ((_, _, reply), result) in acks.into_iter().zip(results) {
                             let result = match (&result, &persisted) {
                                 (Ok(()), Err(err)) => {
                                     Err(RuntimeError::CheckpointFailed(err.to_string()))
@@ -277,6 +302,95 @@ where
                                 tracing::warn!(group_id = %group_label, error = %err, "ack failed");
                             }
                             let _ = reply.send(result);
+                        }
+                    }
+                    RuntimeCommand::Nack {
+                        batch_id,
+                        attempt_id,
+                        poison,
+                        reason,
+                        reply,
+                    } => {
+                        let result = durable
+                            .nack_attempt(batch_id, attempt_id, poison, &reason)
+                            .map(|_| ())
+                            .map_err(Into::into);
+                        if result.is_ok() {
+                            if let Ok(q) = durable.list_quarantine() {
+                                observe.set_quarantine_entries(&group_label, q.len() as u64);
+                            }
+                        }
+                        if let Err(ref err) = result {
+                            tracing::warn!(group_id = %group_label, error = %err, "nack failed");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    RuntimeCommand::ReconcileTick => {
+                        if reconcile_in_flight || fetch_in_flight {
+                            continue;
+                        }
+                        let Some(requests) = &fetch_requests else {
+                            continue;
+                        };
+                        let prepared = match durable.prepare_reconcile_scan() {
+                            Ok(v) => v,
+                            Err(err) => {
+                                tracing::warn!(
+                                    group_id = %group_label,
+                                    error = %err,
+                                    "reconcile prepare failed"
+                                );
+                                continue;
+                            }
+                        };
+                        let Some((window_lo, window_hi, continuation, _)) = prepared else {
+                            continue;
+                        };
+                        let limit = durable.engine().buffer_free_records().clamp(1, 256);
+                        let request = FetchRequest::Reconcile {
+                            window_lo,
+                            window_hi,
+                            continuation,
+                            limit,
+                        };
+                        reconcile_in_flight = requests.try_send(request).is_ok();
+                    }
+                    RuntimeCommand::ReconcileFetched { result } => {
+                        reconcile_in_flight = false;
+                        match result {
+                            Ok(page) => {
+                                let late = page.below_window_hint;
+                                match durable.apply_reconcile_page(page) {
+                                    Ok(n) => {
+                                        if n > 0 {
+                                            observe.record_rediscovery(
+                                                &group_label,
+                                                &adapter,
+                                                n as u64,
+                                            );
+                                        }
+                                        if late > 0 {
+                                            observe.record_late_beyond_window(&group_label, late);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            group_id = %group_label,
+                                            error = %err,
+                                            "reconcile apply failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                observe.record_adapter_error(&group_label, &adapter);
+                                tracing::warn!(
+                                    group_id = %group_label,
+                                    adapter = %adapter,
+                                    error = %err,
+                                    "reconcile scan failed"
+                                );
+                            }
                         }
                     }
                     RuntimeCommand::LiveSnapshot { reply } => {
@@ -312,7 +426,10 @@ where
                         }
                         match &fetch_requests {
                             Some(requests) => {
-                                let request = FetchRequest {
+                                if reconcile_in_flight {
+                                    continue;
+                                }
+                                let request = FetchRequest::Forward {
                                     cursor: durable.engine().fetched_cursor().clone(),
                                     limit: slots,
                                 };
@@ -446,9 +563,14 @@ where
         };
 
         let result = run.await;
-        for task in [Some(fetch_tick), Some(timeout_tick), fetch_task]
-            .into_iter()
-            .flatten()
+        for task in [
+            Some(fetch_tick),
+            Some(timeout_tick),
+            reconcile_tick,
+            fetch_task,
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
             let _ = task.await;
@@ -492,9 +614,18 @@ fn mark_run_completed<S: StateStore>(
     }
     let mut run = durable.run().clone();
     if matches!(run.outcome, RunOutcome::Exhausted | RunOutcome::Active) {
-        run.outcome = RunOutcome::Completed;
+        let quarantined = durable
+            .list_quarantine()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false);
+        run.outcome = if quarantined {
+            RunOutcome::CompletedWithExceptions
+        } else {
+            RunOutcome::Completed
+        };
+        let label = run.outcome.as_str();
         durable.set_run(run);
-        observe.record_run_completion(RunOutcome::Completed.as_str());
+        observe.record_run_completion(label);
     }
     Ok(())
 }
@@ -591,19 +722,40 @@ fn spawn_fetcher(
 ) -> (mpsc::Sender<FetchRequest>, JoinHandle<()>) {
     let (requests, mut incoming) = mpsc::channel::<FetchRequest>(1);
     let task = tokio::spawn(async move {
-        while let Some(FetchRequest { cursor, limit }) = incoming.recv().await {
-            let started = Instant::now();
-            let result = source
-                .fetch_after(&cursor, limit)
-                .instrument(tracing::debug_span!("group_fetch", group_id = %group_label))
-                .await;
-            let reply = RuntimeCommand::Fetched {
-                cursor,
-                result,
-                latency: started.elapsed(),
-            };
-            if owner.send(reply).await.is_err() {
-                break;
+        while let Some(request) = incoming.recv().await {
+            match request {
+                FetchRequest::Forward { cursor, limit } => {
+                    let started = Instant::now();
+                    let result = source
+                        .fetch_after(&cursor, limit)
+                        .instrument(tracing::debug_span!("group_fetch", group_id = %group_label))
+                        .await;
+                    let reply = RuntimeCommand::Fetched {
+                        cursor,
+                        result,
+                        latency: started.elapsed(),
+                    };
+                    if owner.send(reply).await.is_err() {
+                        break;
+                    }
+                }
+                FetchRequest::Reconcile {
+                    window_lo,
+                    window_hi,
+                    continuation,
+                    limit,
+                } => {
+                    let result = source
+                        .reconcile_scan(&window_lo, &window_hi, &continuation, limit)
+                        .instrument(
+                            tracing::debug_span!("group_reconcile", group_id = %group_label),
+                        )
+                        .await;
+                    let reply = RuntimeCommand::ReconcileFetched { result };
+                    if owner.send(reply).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -624,10 +776,11 @@ fn apply_ack<S: StateStore>(
     group: &str,
     adapter: &str,
     batch_id: BatchId,
+    attempt_id: Option<u64>,
 ) -> RuntimeResult<()> {
     let started = Instant::now();
     let before_inflight = durable.engine().inflight_records();
-    if durable.ack_in_memory(batch_id)? == AckOutcome::Stale {
+    if durable.ack_attempt_in_memory(batch_id, attempt_id)? == AckOutcome::Stale {
         observe.record_stale_ack(group);
     }
     let acked = before_inflight.saturating_sub(durable.engine().inflight_records());

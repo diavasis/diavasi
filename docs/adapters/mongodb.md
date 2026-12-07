@@ -36,9 +36,9 @@ Delivery stays at-least-once. Unacked documents are read again after a crash. Th
 {"uri": "mongodb+srv://cluster0.example.net/?retryWrites=false", "database": "app", "user": "diavasi"}
 ```
 
-## Consumption modes (v0.14)
+## Consumption modes (v0.14+)
 
-See [ADR 0014](../adr/0014-consumption-contracts.md). Defaults and offered modes follow the adapter inventory in that ADR. `reconciled` is rejected.
+See [ADR 0014](../adr/0014-consumption-contracts.md). Defaults and offered modes follow the adapter inventory in that ADR. `reconciled` remains unsupported in v0.15.
 
 ## Limitation
 

@@ -42,6 +42,8 @@ One Diavasi server hosts many independent consumer-group runtimes under a superv
 | Database adapters | Stage 6: PostgreSQL keyset reader ([ADR 0008](adr/0008-postgres-query-contract.md)). Stage 8: MongoDB find keyset ([ADR 0009](adr/0009-mongodb-query-contract.md)). Stage 9: Redis Streams ([ADR 0010](adr/0010-redis-query-contract.md)). Stage 10: ScyllaDB partition keyset and token scan ([ADR 0011](adr/0011-scylla-query-contract.md)) |
 | Performance / resource model | Stage 7: end-to-end Postgres benchmark and idle vs active group cost ([docs/bench/stage-07.md](bench/stage-07.md), [docs/resource-model.md](resource-model.md)) |
 | Observability | Stage 12: Prometheus `/metrics`, `GET /ready`, group diagnostics ([docs/observability.md](observability.md), [ADR 0013](adr/0013-observability.md)) |
+| Consumption contracts | Stage 14: named modes (`best_effort` / `monotonic` / `sealed`), finite runs, schema 2 ([ADR 0014](adr/0014-consumption-contracts.md)) |
+| Reconciliation and recovery | Stage 15: opt-in `reconciled` lookback, identity ledger, NACK/quarantine/redrive, schema 3 ([ADR 0015](adr/0015-reconciliation-and-recovery.md)) |
 
 ## Control plane (Stage 4)
 
@@ -77,6 +79,14 @@ Elixir, Rust, Python, Go, JavaScript, Java, C#, C, and Zig are thin clients of `
 
 `GET /health` is liveness. `GET /ready` is readiness: the store read succeeded. `GET /v1/groups/{id}/diagnostics` and `diavasi group diagnostics` report position, lag, counters, and the process-local stop reason. `diavasi tui` polls those routes. See [docs/observability.md](observability.md) and [ADR 0013](adr/0013-observability.md).
 
+## Consumption contracts (Stage 14)
+
+Create and status expose an explicit consumption mode and provenance. Finite sealed runs can exhaust discovery and complete when the buffer and in-flight work drain. Legacy groups stay continuous `best_effort`. See [ADR 0014](adr/0014-consumption-contracts.md) and [docs/tutorials/stage-14-consumption-contracts.md](tutorials/stage-14-consumption-contracts.md).
+
+## Reconciliation and recovery (Stage 15)
+
+Opt-in `reconciled` groups (Postgres unique order prefix, or synthetic) run a bounded key-domain lookback behind the discovery frontier, keep an identity ledger, and inject rediscoveries without regressing cursors. Delivery gains attempt fencing, NACK, quarantine, and control-plane redrive. See [ADR 0015](adr/0015-reconciliation-and-recovery.md) and [docs/tutorials/stage-15-reconciliation-and-recovery.md](tutorials/stage-15-reconciliation-and-recovery.md).
+
 ## Resource model (Stage 7)
 
 An idle running group is one owner task, a fetch ticker, a timeout ticker, and, for an adapter, one fetch task and one connection, with an empty buffer. It reads its source about once a second. An active group adds the configured buffer and the in-flight batches on each stream. Consumers per group, groups per process, and transient-error restarts are unbounded on purpose; restarts back off from 250 ms to 30 s. See [docs/resource-model.md](resource-model.md).
@@ -89,4 +99,4 @@ An idle running group is one owner task, a fetch ticker, a timeout ticker, and, 
 
 ## Non-goals (initial releases)
 
-Distributed clustering, consensus, Kafka compatibility, exactly-once marketing, CDC, source ingestion, stream processing framework, large web UI, probabilistic reconciliation as correctness.
+Distributed clustering, consensus, Kafka compatibility, exactly-once marketing, CDC, source ingestion, stream processing framework, large web UI, unbounded or wall-clock reconciliation as correctness.

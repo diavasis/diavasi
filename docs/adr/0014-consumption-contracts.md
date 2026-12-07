@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted in v0.14.0.
+Accepted in v0.14.0. Superseded for `reconciled` by [ADR 0015](0015-reconciliation-and-recovery.md) (v0.15.0); the mode inventory and other contracts below remain in force.
 
 ## Context
 
@@ -30,7 +30,7 @@ Through v0.13.0 Diavasi delivers at-least-once batches from a contiguous committ
 - **`best_effort`:** discovery may omit eligible records that become visible behind the frontier (late commits, non-unique order with `acknowledge_unsafe`, stream trim). Default for legacy groups.
 - **`monotonic`:** under a validated source contract, no newly eligible record appears behind the committed discovery frontier. Requires uniqueness proven by catalog checks and forbids `acknowledge_unsafe`.
 - **`sealed`:** a stable immutable finite boundary; completeness is relative to that boundary only.
-- **`reconciled`:** reserved for v0.15; create requests are rejected, never silently downgraded.
+- **`reconciled`:** reserved in v0.14 (create rejected, never silently downgraded). Implemented in v0.15 per [ADR 0015](0015-reconciliation-and-recovery.md).
 
 ### Capability layers
 
@@ -60,7 +60,7 @@ A finite boundary may exhaust discovery (empty fetch at end) while in-flight wor
 
 ### Deferred
 
-Gap-free backfill-and-follow (snapshot → live) is an ADR-only note until a source provides a proven handoff. Full reconciliation remains v0.15.
+Gap-free backfill-and-follow (snapshot → live) is an ADR-only note until a source provides a proven handoff. Bounded reconciliation shipped in v0.15 ([ADR 0015](0015-reconciliation-and-recovery.md)).
 
 ### Persistence
 
@@ -70,5 +70,5 @@ Store schema moves to version 2 with a migrator that preserves committed cursors
 
 - Create validation can reject unsupported mode/boundary pairs with 400.
 - Group status and checkpoint gain mode, provenance, frontier, run fingerprint, and run outcome fields.
-- Roadmap: v0.14.0 is consumption correctness; S3 shifts later; reconciliation stays research / v0.15.
+- Roadmap: v0.14.0 is consumption correctness; S3 shifts later; reconciliation landed in v0.15 ([ADR 0015](0015-reconciliation-and-recovery.md)).
 - Data-plane protobuf is unchanged; client SDKs remain compatible for consume.

@@ -159,6 +159,7 @@ async fn group_lifecycle_http() {
         source_spec: None,
         consumption_mode: None,
         source_boundary: None,
+        reconcile: None,
     };
     let body = serde_json::to_string(&create).unwrap();
     let (status, _) = oneshot(
@@ -466,6 +467,7 @@ fn synthetic_group(id: &str, total: u64, buffer: usize, batch: usize) -> GroupCr
         source_spec: None,
         consumption_mode: None,
         source_boundary: None,
+        reconcile: None,
     }
 }
 
@@ -982,22 +984,20 @@ async fn synthetic_fields_are_optional_and_rejected_for_adapter_groups() {
 }
 
 #[tokio::test]
-async fn rejects_reconciled_consumption_mode() {
+async fn accepts_reconciled_consumption_mode_on_synthetic() {
     let (_dir, state) = test_state("tok");
     let body = serde_json::json!({
         "group_id": "rec", "total_records": 4, "payload_size": 4,
         "max_buffer_records": 8, "max_buffer_bytes": 1024,
         "batch_max_records": 2, "batch_timeout_ms": 1000,
-        "consumption_mode": "reconciled"
+        "consumption_mode": "reconciled",
+        "reconcile": { "lookback_keys": 10 }
     })
     .to_string();
     let (status, resp) = oneshot(state, auth_json("POST", "/v1/groups", "tok", Some(&body))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let err: serde_json::Value = serde_json::from_slice(&resp).unwrap();
-    assert!(
-        err["error"].as_str().unwrap_or("").contains("reconciled"),
-        "{err}"
-    );
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let view: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(view["consumption_mode"], "reconciled");
 }
 
 #[tokio::test]

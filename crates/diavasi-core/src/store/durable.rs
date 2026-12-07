@@ -3,7 +3,9 @@ use std::time::Instant;
 
 use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreResult, GroupConfig, GroupEngine, GroupId,
-    GroupSnapshot, LogicalCursor, RunMeta,
+    GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
+    QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcileScanPage, RunMeta, identity_key,
+    lookback_window, parse_identity_key,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
@@ -243,7 +245,16 @@ impl<S: StateStore> DurableGroup<S> {
     /// Ack a batch and persist the checkpoint when the committed cursor
     /// advances. Durable when this returns.
     pub fn ack(&mut self, batch_id: BatchId) -> StoreResult<AckOutcome> {
-        let outcome = self.ack_in_memory(batch_id)?;
+        self.ack_attempt(batch_id, None)
+    }
+
+    /// Ack with optional attempt fencing; persists when the cursor advances.
+    pub fn ack_attempt(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> StoreResult<AckOutcome> {
+        let outcome = self.ack_attempt_in_memory(batch_id, attempt_id)?;
         self.persist_progress()?;
         check_crash(&self.crash, CrashPoint::AfterAckResponse)?;
         Ok(outcome)
@@ -252,9 +263,273 @@ impl<S: StateStore> DurableGroup<S> {
     /// Apply an ack to the engine without writing the store. Follow with
     /// [`Self::persist_progress`]; several acks can share one write.
     pub fn ack_in_memory(&mut self, batch_id: BatchId) -> StoreResult<AckOutcome> {
-        let outcome = self.engine.ack(batch_id)?;
+        self.ack_attempt_in_memory(batch_id, None)
+    }
+
+    /// Apply an ack with optional attempt fencing (no store write).
+    pub fn ack_attempt_in_memory(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> StoreResult<AckOutcome> {
+        let orderings = self.engine.peek_inflight_orderings(batch_id);
+        let outcome = self.engine.ack_attempt(batch_id, attempt_id)?;
+        if outcome == AckOutcome::Applied
+            && self.run.mode == crate::core::ConsumptionMode::Reconciled
+        {
+            if let Some(orderings) = orderings {
+                let gid = self.group_id().clone();
+                let epoch_id = self
+                    .store
+                    .get_reconcile_epoch(&gid)?
+                    .map(|e| e.epoch_id)
+                    .unwrap_or(0);
+                for ordering in orderings {
+                    let identity_json = identity_key(&ordering);
+                    let existing = self.store.get_identity_ledger(&gid, &identity_json)?;
+                    let entry = IdentityLedgerEntry {
+                        identity_json,
+                        first_seen_epoch: existing
+                            .as_ref()
+                            .map(|e| e.first_seen_epoch)
+                            .unwrap_or(epoch_id),
+                        last_seen_epoch: epoch_id,
+                        state: IdentityLedgerState::Acknowledged,
+                        attempts: existing.map(|e| e.attempts).unwrap_or(1),
+                    };
+                    self.store.put_identity_ledger(&gid, &entry)?;
+                }
+            }
+        }
         check_crash(&self.crash, CrashPoint::AfterAckApplied)?;
         Ok(outcome)
+    }
+
+    /// Nack a batch: requeue or durable quarantine. Persists quarantine rows.
+    pub fn nack_attempt(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: &str,
+    ) -> StoreResult<NackOutcome> {
+        let outcome = self.engine.nack_attempt(batch_id, attempt_id, poison)?;
+        if let NackOutcome::Quarantine {
+            attempts,
+            orderings,
+        } = &outcome
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let qreason = if poison {
+                QuarantineReason::PoisonNack
+            } else {
+                QuarantineReason::MaxAttempts
+            };
+            let note = if reason.is_empty() {
+                None
+            } else {
+                Some(reason.to_string())
+            };
+            let gid = self.group_id().clone();
+            for ordering in orderings {
+                let identity_json = identity_key(ordering);
+                let entry = QuarantineEntry {
+                    identity_json: identity_json.clone(),
+                    reason: qreason.clone(),
+                    attempts: *attempts,
+                    quarantined_at_ms: now_ms,
+                    note: note.clone(),
+                };
+                self.store.put_quarantine(&gid, &entry)?;
+                let ledger = IdentityLedgerEntry {
+                    identity_json,
+                    first_seen_epoch: 0,
+                    last_seen_epoch: 0,
+                    state: IdentityLedgerState::Quarantined,
+                    attempts: *attempts,
+                };
+                self.store.put_identity_ledger(&gid, &ledger)?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// List quarantine rows for this group.
+    pub fn list_quarantine(&self) -> StoreResult<Vec<QuarantineEntry>> {
+        self.store.list_quarantine(self.group_id())
+    }
+
+    /// Redrive a quarantined identity: clear quarantine so the next reconcile
+    /// can rediscover it. Never rewinds the committed cursor.
+    pub fn redrive(&mut self, identity_json: &str) -> StoreResult<bool> {
+        let gid = self.group_id().clone();
+        let before = self.store.list_quarantine(&gid)?;
+        if !before.iter().any(|e| e.identity_json == identity_json) {
+            return Ok(false);
+        }
+        self.store.delete_quarantine(&gid, identity_json)?;
+        let ledger = IdentityLedgerEntry {
+            identity_json: identity_json.to_string(),
+            first_seen_epoch: 0,
+            last_seen_epoch: 0,
+            state: IdentityLedgerState::Scheduled,
+            attempts: 0,
+        };
+        self.store.put_identity_ledger(&gid, &ledger)?;
+        Ok(true)
+    }
+
+    /// Begin or continue a reconcile epoch. Returns window bounds and
+    /// continuation when a scan page should run; `None` when reconcile is
+    /// inactive for this group.
+    pub fn prepare_reconcile_scan(
+        &mut self,
+    ) -> StoreResult<Option<(LogicalCursor, LogicalCursor, LogicalCursor, u64)>> {
+        let Some(policy) = self.run.reconcile.clone() else {
+            return Ok(None);
+        };
+        if self.run.mode != crate::core::ConsumptionMode::Reconciled {
+            return Ok(None);
+        }
+        let frontier = self.engine.fetched_cursor().clone();
+        let Some(frontier_hi) = frontier else {
+            return Ok(None);
+        };
+        let gid = self.group_id().clone();
+        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
+        let resume = if !epoch.completed && epoch.epoch_id > 0 {
+            match (
+                epoch.window_lo_json.as_deref().and_then(parse_identity_key),
+                epoch.window_hi_json.as_deref().and_then(parse_identity_key),
+            ) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (lo_ov, hi_ov) = if let Some(bounds) = resume {
+            bounds
+        } else {
+            let Some((lo_ov, hi_ov)) = lookback_window(&frontier_hi, policy.lookback_keys) else {
+                return Ok(None);
+            };
+            epoch.epoch_id = epoch.epoch_id.saturating_add(1);
+            epoch.window_hi_json = Some(identity_key(&hi_ov));
+            epoch.window_lo_json = Some(identity_key(&lo_ov));
+            epoch.continuation_json = None;
+            epoch.completed = false;
+            epoch.rediscovered = 0;
+            epoch.late_beyond_window = 0;
+            self.store.put_reconcile_epoch(&gid, &epoch)?;
+            (lo_ov, hi_ov)
+        };
+        let continuation: LogicalCursor = epoch
+            .continuation_json
+            .as_deref()
+            .and_then(parse_identity_key);
+        Ok(Some((
+            Some(lo_ov),
+            Some(hi_ov),
+            continuation,
+            policy.lookback_keys,
+        )))
+    }
+
+    /// Apply one reconcile page: inject, then mark ledger (crash before mark
+    /// rediscovers). Returns how many records were newly scheduled.
+    pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<usize> {
+        let gid = self.group_id().clone();
+        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
+        let ledger_count = self.store.count_identity_ledger(&gid)?;
+        let quota = self
+            .run
+            .reconcile
+            .as_ref()
+            .map(|p| p.ledger_quota)
+            .unwrap_or(u64::MAX);
+
+        let mut to_schedule = Vec::new();
+        for record in page.records {
+            if ledger_count.saturating_add(to_schedule.len() as u64) >= quota {
+                break;
+            }
+            let key = identity_key(&record.ordering);
+            let existing = self.store.get_identity_ledger(&gid, &key)?;
+            // Only terminal ledger states skip; Scheduled/Delivering may
+            // rediscover after a crash (at-least-once). Buffer/inflight dedupe
+            // happens inside ingest_rediscovery.
+            let skip = matches!(
+                existing.as_ref().map(|e| e.state),
+                Some(IdentityLedgerState::Acknowledged) | Some(IdentityLedgerState::Quarantined)
+            );
+            if skip {
+                continue;
+            }
+            to_schedule.push((key, existing, record));
+        }
+
+        let records: Vec<_> = to_schedule.iter().map(|(_, _, r)| r.clone()).collect();
+        let accepted = self.engine.ingest_rediscovery(records)?;
+        for (key, existing, record) in to_schedule.into_iter().take(accepted) {
+            let _ = record;
+            let entry = IdentityLedgerEntry {
+                identity_json: key,
+                first_seen_epoch: existing
+                    .as_ref()
+                    .map(|e| e.first_seen_epoch)
+                    .unwrap_or(epoch.epoch_id),
+                last_seen_epoch: epoch.epoch_id,
+                state: IdentityLedgerState::Scheduled,
+                attempts: existing.map(|e| e.attempts.max(1)).unwrap_or(1),
+            };
+            self.store.put_identity_ledger(&gid, &entry)?;
+        }
+        epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
+        if page.window_complete && page.below_window_hint > 0 {
+            epoch.late_beyond_window = epoch
+                .late_beyond_window
+                .saturating_add(page.below_window_hint);
+        }
+        if let Some(cont) = page.continuation {
+            epoch.continuation_json = Some(identity_key(&cont));
+            epoch.completed = false;
+        } else {
+            epoch.continuation_json = None;
+            epoch.completed = true;
+        }
+        self.store.put_reconcile_epoch(&gid, &epoch)?;
+        Ok(accepted)
+    }
+
+    /// Record identities observed outside the lookback window (not discovered).
+    pub fn note_late_beyond_window(&mut self, n: u64) -> StoreResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let gid = self.group_id().clone();
+        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
+        epoch.late_beyond_window = epoch.late_beyond_window.saturating_add(n);
+        self.store.put_reconcile_epoch(&gid, &epoch)?;
+        Ok(())
+    }
+
+    /// Current reconcile epoch, if any.
+    pub fn reconcile_epoch(&self) -> StoreResult<Option<ReconcileEpoch>> {
+        self.store.get_reconcile_epoch(self.group_id())
+    }
+
+    /// Apply max delivery attempts and retry backoff from reconcile policy.
+    pub fn apply_reconcile_policy_to_engine(&mut self) {
+        if let Some(policy) = &self.run.reconcile {
+            self.engine
+                .set_max_delivery_attempts(policy.max_delivery_attempts);
+            self.engine
+                .set_retry_backoff(policy.retry_backoff_ms, policy.retry_backoff_max_ms);
+        }
     }
 
     /// True when the committed cursor moved since the last write.

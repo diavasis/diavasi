@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use diavasi::core::{
-    LogicalCursor, OrderingAtom, OrderingValue, Record, RecordSource, SourceError,
+    LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage, Record, RecordSource,
+    SourceError,
 };
 use diavasi::runtime::SourceOpen;
 use futures::future::BoxFuture;
@@ -169,6 +170,66 @@ impl RecordSource for PostgresSource {
     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
         Box::pin(async move { self.fetch(cursor, limit).await })
     }
+
+    fn reconcile_scan<'a>(
+        &'a mut self,
+        window_lo: &'a LogicalCursor,
+        window_hi: &'a LogicalCursor,
+        continuation: &'a LogicalCursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ReconcileScanPage, SourceError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(ReconcileScanPage {
+                    records: Vec::new(),
+                    continuation: None,
+                    window_complete: true,
+                    below_window_hint: 0,
+                });
+            }
+            let Some(lo) = window_lo else {
+                return Err(SourceError::Contract(
+                    "reconcile window_lo is required".into(),
+                ));
+            };
+            let Some(hi) = window_hi else {
+                return Err(SourceError::Contract(
+                    "reconcile window_hi is required".into(),
+                ));
+            };
+            let owned = reconcile_params(&self.spec, lo, hi, continuation, limit)
+                .map_err(SourceError::Contract)?;
+            let refs: Vec<&(dyn ToSql + Sync)> = owned
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let sql = reconcile_sql(&self.spec, continuation.is_some());
+            let rows = self
+                .client
+                .query(&sql, &refs)
+                .await
+                .map_err(|err| SourceError::Transient(error_chain(&err)))?;
+            let records = rows
+                .iter()
+                .map(|row| decode_row(&self.layout, row).map_err(SourceError::Contract))
+                .collect::<Result<Vec<_>, _>>()?;
+            let last = records.last().map(|r| r.ordering.clone());
+            let window_complete = records.len() < limit;
+            let below_window_hint = if window_complete {
+                below_window_count(&self.client, &self.spec, lo)
+                    .await
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Ok(ReconcileScanPage {
+                continuation: if window_complete { None } else { last },
+                records,
+                window_complete,
+                below_window_hint,
+            })
+        })
+    }
 }
 
 /// The read and its parameters for `cursor`. Used by tests; the source runs
@@ -237,6 +298,153 @@ fn query_sql(spec: &SourceSpec, with_cursor: bool) -> String {
         order_exprs.join(", ")
     ));
     sql
+}
+
+/// Lookback page: inclusive window `[lo, hi]`, optionally after `continuation`.
+#[cfg_attr(test, allow(dead_code))]
+fn reconcile_sql(spec: &SourceSpec, with_continuation: bool) -> String {
+    let mut select = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in spec
+        .order_by
+        .iter()
+        .map(|col| &col.name)
+        .chain(spec.payload.iter())
+    {
+        if seen.insert(name.clone()) {
+            select.push(quote_ident(name));
+        }
+    }
+    let order_exprs: Vec<String> = spec
+        .order_by
+        .iter()
+        .map(|col| {
+            let quoted = quote_ident(&col.name);
+            if col.ty.collated() {
+                format!("{quoted} COLLATE \"C\"")
+            } else {
+                quoted
+            }
+        })
+        .collect();
+    let width = spec.order_by.len();
+    let mut next_param = 1usize;
+    let lo: Vec<String> = (0..width).map(|i| format!("${}", next_param + i)).collect();
+    next_param += width;
+    let hi: Vec<String> = (0..width).map(|i| format!("${}", next_param + i)).collect();
+    next_param += width;
+    let mut predicates = Vec::new();
+    if let Some(filter) = &spec.filter {
+        predicates.push(format!("({filter})"));
+    }
+    predicates.push(format!(
+        "({}) >= ({}) AND ({}) <= ({})",
+        order_exprs.join(", "),
+        lo.join(", "),
+        order_exprs.join(", "),
+        hi.join(", ")
+    ));
+    if with_continuation {
+        let cont: Vec<String> = (0..width).map(|i| format!("${}", next_param + i)).collect();
+        next_param += width;
+        predicates.push(format!(
+            "({}) > ({})",
+            order_exprs.join(", "),
+            cont.join(", ")
+        ));
+    }
+    format!(
+        "SELECT {} FROM {} WHERE {} ORDER BY {} LIMIT ${next_param}",
+        select.join(", "),
+        spec.quoted_table(),
+        predicates.join(" AND "),
+        order_exprs.join(", ")
+    )
+}
+
+/// Bounded count of rows strictly below `window_lo` (cap 1000). Used as a
+/// `late_beyond_window` hint when a reconcile epoch finishes its window.
+async fn below_window_count(
+    client: &Client,
+    spec: &SourceSpec,
+    lo: &OrderingValue,
+) -> Result<u64, String> {
+    if lo.atoms().len() != spec.order_by.len() {
+        return Err("below-window probe width does not match order_by".into());
+    }
+    let order_exprs: Vec<String> = spec
+        .order_by
+        .iter()
+        .map(|col| {
+            let quoted = quote_ident(&col.name);
+            if col.ty.collated() {
+                format!("{quoted} COLLATE \"C\"")
+            } else {
+                quoted
+            }
+        })
+        .collect();
+    let placeholders: Vec<String> = (0..spec.order_by.len())
+        .map(|i| format!("${}", i + 1))
+        .collect();
+    let mut predicates = Vec::new();
+    if let Some(filter) = &spec.filter {
+        predicates.push(format!("({filter})"));
+    }
+    predicates.push(format!(
+        "({}) < ({})",
+        order_exprs.join(", "),
+        placeholders.join(", ")
+    ));
+    let sql = format!(
+        "SELECT COUNT(*)::bigint FROM (SELECT 1 FROM {} WHERE {} LIMIT 1000) t",
+        spec.quoted_table(),
+        predicates.join(" AND ")
+    );
+    let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+    for (col, atom) in spec.order_by.iter().zip(lo.atoms()) {
+        params.push(atom_param(col.ty, atom)?);
+    }
+    let refs: Vec<&(dyn ToSql + Sync)> = params
+        .iter()
+        .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+        .collect();
+    let row = client
+        .query_one(&sql, &refs)
+        .await
+        .map_err(|err| error_chain(&err))?;
+    let n: i64 = row.get(0);
+    Ok(u64::try_from(n.max(0)).unwrap_or(0))
+}
+
+fn reconcile_params(
+    spec: &SourceSpec,
+    lo: &OrderingValue,
+    hi: &OrderingValue,
+    continuation: &LogicalCursor,
+    limit: usize,
+) -> Result<Vec<Box<dyn ToSql + Sync + Send>>, String> {
+    let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+    for bound in [lo, hi] {
+        if bound.atoms().len() != spec.order_by.len() {
+            return Err("reconcile window width does not match order_by".into());
+        }
+        for (col, atom) in spec.order_by.iter().zip(bound.atoms()) {
+            params.push(atom_param(col.ty, atom)?);
+        }
+    }
+    if let Some(cursor) = continuation {
+        if cursor.atoms().len() != spec.order_by.len() {
+            return Err("reconcile continuation width does not match order_by".into());
+        }
+        for (col, atom) in spec.order_by.iter().zip(cursor.atoms()) {
+            params.push(atom_param(col.ty, atom)?);
+        }
+    }
+    params.push(Box::new(
+        i64::try_from(limit).map_err(|_| "limit overflow")?,
+    ));
+    Ok(params)
 }
 
 /// Parameters for [`query_sql`]: the cursor values, then the limit.

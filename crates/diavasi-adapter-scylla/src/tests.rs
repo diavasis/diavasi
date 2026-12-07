@@ -195,6 +195,7 @@ impl Lab {
                 source_spec: Some(spec),
                 consumption_mode: None,
                 source_boundary: None,
+                reconcile: None,
             })
             .await
             .unwrap();
@@ -480,6 +481,7 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             source_spec: Some(missing),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -514,6 +516,7 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             source_spec: Some(partial),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -548,6 +551,7 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             source_spec: Some(doubles),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();

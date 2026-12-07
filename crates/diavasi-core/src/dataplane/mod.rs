@@ -103,19 +103,40 @@ pub fn record_batch(batch: pb::RecordBatch) -> Envelope {
     }
 }
 
-/// Ack `batch_id`.
+/// Ack `batch_id` (legacy: `attempt_id` 0 means no fencing).
 pub fn ack(batch_id: u64) -> Envelope {
     Envelope {
         version: PROTOCOL_VERSION,
-        body: Some(Body::Ack(pb::Ack { batch_id })),
+        body: Some(Body::Ack(pb::Ack {
+            batch_id,
+            attempt_id: 0,
+        })),
     }
 }
 
-/// A reserved frame the server rejects with error 6.
+/// Nack `batch_id` for requeue (legacy: `attempt_id` 0 means no fencing).
 pub fn nack(batch_id: u64) -> Envelope {
     Envelope {
         version: PROTOCOL_VERSION,
-        body: Some(Body::Nack(pb::Nack { batch_id })),
+        body: Some(Body::Nack(pb::Nack {
+            batch_id,
+            attempt_id: 0,
+            poison: false,
+            reason: String::new(),
+        })),
+    }
+}
+
+/// Poison nack toward quarantine.
+pub fn nack_poison(batch_id: u64, attempt_id: u64, reason: impl Into<String>) -> Envelope {
+    Envelope {
+        version: PROTOCOL_VERSION,
+        body: Some(Body::Nack(pb::Nack {
+            batch_id,
+            attempt_id,
+            poison: true,
+            reason: reason.into(),
+        })),
     }
 }
 

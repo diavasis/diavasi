@@ -1,8 +1,8 @@
 //! Validate requested consumption modes against adapter capabilities.
 
 use crate::core::{
-    ConsumptionMode, FingerprintInput, GuaranteeProvenance, RunMeta, SourceBoundary,
-    SourceCapabilities, run_fingerprint,
+    ConsumptionMode, FingerprintInput, GuaranteeProvenance, ReconcilePolicy, RunMeta,
+    SourceBoundary, SourceCapabilities, run_fingerprint,
 };
 
 /// Result of validating a create/open contract request.
@@ -31,8 +31,10 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
             best_effort: true,
             monotonic: true,
             sealed: true,
+            // Sealed synthetic can full-rescan within 1..=total.
+            reconciled: true,
         },
-        "postgres" | "mongodb" => {
+        "postgres" => {
             let unsafe_ack = source_spec
                 .and_then(|s| s.get("acknowledge_unsafe"))
                 .and_then(|v| v.as_bool())
@@ -41,22 +43,40 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
                 best_effort: true,
                 monotonic: !unsafe_ack,
                 sealed: !unsafe_ack,
+                // Unique keyset required at open; capability is offered here and
+                // catalog uniqueness is enforced when opening reconciled groups.
+                reconciled: !unsafe_ack,
+            }
+        }
+        "mongodb" => {
+            let unsafe_ack = source_spec
+                .and_then(|s| s.get("acknowledge_unsafe"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            SourceCapabilities {
+                best_effort: true,
+                monotonic: !unsafe_ack,
+                sealed: !unsafe_ack,
+                reconciled: false,
             }
         }
         "redis" => SourceCapabilities {
             best_effort: true,
             monotonic: false,
             sealed: false,
+            reconciled: false,
         },
         "scylla" => SourceCapabilities {
             best_effort: true,
             monotonic: true,
             sealed: true,
+            reconciled: false,
         },
         _ => SourceCapabilities {
             best_effort: true,
             monotonic: false,
             sealed: false,
+            reconciled: false,
         },
     }
 }
@@ -97,6 +117,39 @@ pub fn resolve_boundary(
     Ok(SourceBoundary::None)
 }
 
+/// Parse reconcile policy from create JSON (optional object `reconcile`).
+pub fn parse_reconcile_policy(
+    source_spec: Option<&serde_json::Value>,
+    explicit: Option<&ReconcilePolicy>,
+) -> ReconcilePolicy {
+    if let Some(p) = explicit {
+        return p.clone();
+    }
+    let mut policy = ReconcilePolicy::default();
+    let Some(spec) = source_spec.and_then(|s| s.get("reconcile")) else {
+        return policy;
+    };
+    if let Some(n) = spec.get("lookback_keys").and_then(|v| v.as_u64()) {
+        policy.lookback_keys = n.max(1);
+    }
+    if let Some(n) = spec.get("scan_interval_ms").and_then(|v| v.as_u64()) {
+        policy.scan_interval_ms = n.max(100);
+    }
+    if let Some(n) = spec.get("ledger_quota").and_then(|v| v.as_u64()) {
+        policy.ledger_quota = n.max(1);
+    }
+    if let Some(n) = spec.get("max_delivery_attempts").and_then(|v| v.as_u64()) {
+        policy.max_delivery_attempts = n.clamp(1, 10_000) as u32;
+    }
+    if let Some(n) = spec.get("retry_backoff_ms").and_then(|v| v.as_u64()) {
+        policy.retry_backoff_ms = n.max(1);
+    }
+    if let Some(n) = spec.get("retry_backoff_max_ms").and_then(|v| v.as_u64()) {
+        policy.retry_backoff_max_ms = n.max(policy.retry_backoff_ms);
+    }
+    policy
+}
+
 /// Validate mode + boundary for create.
 pub fn validate_contract(
     kind: &str,
@@ -105,12 +158,8 @@ pub fn validate_contract(
     mode: ConsumptionMode,
     boundary: SourceBoundary,
     group_id: &str,
+    reconcile: Option<&ReconcilePolicy>,
 ) -> Result<ValidatedContract, ContractValidationError> {
-    if mode == ConsumptionMode::Reconciled {
-        return Err(ContractValidationError(
-            "consumption mode 'reconciled' is reserved for a later release".into(),
-        ));
-    }
     let caps = capabilities_for(kind, source_spec);
     if !caps.supports(mode) {
         return Err(ContractValidationError(format!(
@@ -123,34 +172,35 @@ pub fn validate_contract(
             "sealed mode requires a finite source boundary (synthetic total, sealed_max_key, or sealed_snapshot_id)".into(),
         ));
     }
-    if matches!(
-        (mode, &boundary),
-        (
-            ConsumptionMode::BestEffort | ConsumptionMode::Monotonic,
-            SourceBoundary::None
-        )
-    ) {
-        // continuous ok
-    }
     let unsafe_ack = source_spec
         .and_then(|s| s.get("acknowledge_unsafe"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if unsafe_ack && matches!(mode, ConsumptionMode::Monotonic | ConsumptionMode::Sealed) {
+    if unsafe_ack
+        && matches!(
+            mode,
+            ConsumptionMode::Monotonic | ConsumptionMode::Sealed | ConsumptionMode::Reconciled
+        )
+    {
         return Err(ContractValidationError(
-            "acknowledge_unsafe forbids monotonic and sealed modes".into(),
+            "acknowledge_unsafe forbids monotonic, sealed, and reconciled modes".into(),
         ));
     }
+
+    let policy = if mode == ConsumptionMode::Reconciled {
+        Some(parse_reconcile_policy(source_spec, reconcile))
+    } else {
+        None
+    };
 
     let provenance = match mode {
         ConsumptionMode::BestEffort if kind != "synthetic" && connection_id.is_some() => {
             GuaranteeProvenance::OperatorAsserted
         }
         ConsumptionMode::BestEffort => GuaranteeProvenance::AdapterSupported,
-        ConsumptionMode::Monotonic | ConsumptionMode::Sealed => {
+        ConsumptionMode::Monotonic | ConsumptionMode::Sealed | ConsumptionMode::Reconciled => {
             GuaranteeProvenance::RuntimeValidated
         }
-        ConsumptionMode::Reconciled => unreachable!(),
     };
 
     let fingerprint = run_fingerprint(&FingerprintInput {
@@ -159,6 +209,7 @@ pub fn validate_contract(
         source_spec,
         mode,
         boundary: &boundary,
+        reconcile: policy.as_ref(),
     });
     let run_id = format!("{group_id}-{}", &fingerprint[..16.min(fingerprint.len())]);
     Ok(ValidatedContract {
@@ -169,6 +220,7 @@ pub fn validate_contract(
             provenance,
             boundary,
             outcome: crate::core::RunOutcome::Active,
+            reconcile: policy,
         },
     })
 }
@@ -186,13 +238,13 @@ pub fn assert_fingerprint_matches(
         source_spec,
         mode: run.mode,
         boundary: &run.boundary,
+        reconcile: run.reconcile.as_ref(),
     });
     if expected != run.fingerprint {
         return Err(ContractValidationError(
             "run fingerprint mismatch: source or contract changed; create a new group instead of reinterpreting the checkpoint".into(),
         ));
     }
-    // Snapshot boundary must still name the same snapshot id in source_spec.
     if let SourceBoundary::Snapshot { snapshot_id } = &run.boundary {
         let live = source_spec
             .and_then(|s| s.get("sealed_snapshot_id"))
@@ -211,17 +263,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_reconciled() {
-        let err = validate_contract(
+    fn accepts_reconciled_postgres() {
+        let run = validate_contract(
             "postgres",
             Some("pg"),
+            Some(&serde_json::json!({"table": "t"})),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap()
+        .run;
+        assert_eq!(run.mode, ConsumptionMode::Reconciled);
+        assert!(run.reconcile.is_some());
+    }
+
+    #[test]
+    fn redis_rejects_reconciled() {
+        let err = validate_contract(
+            "redis",
+            Some("r"),
             Some(&serde_json::json!({})),
             ConsumptionMode::Reconciled,
             SourceBoundary::None,
             "g",
+            None,
         )
         .unwrap_err();
-        assert!(err.0.contains("reconciled"));
+        assert!(err.0.contains("not supported"));
     }
 
     #[test]
@@ -233,6 +303,7 @@ mod tests {
             ConsumptionMode::Monotonic,
             SourceBoundary::None,
             "g",
+            None,
         )
         .unwrap_err();
         assert!(err.0.contains("not supported"));
@@ -247,6 +318,7 @@ mod tests {
             ConsumptionMode::Sealed,
             SourceBoundary::None,
             "g",
+            None,
         )
         .unwrap_err();
         assert!(err.0.contains("finite"));

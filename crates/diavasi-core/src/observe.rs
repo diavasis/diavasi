@@ -89,6 +89,9 @@ struct Inner {
     restarts: IntCounterVec,
     recovery_failures: IntCounterVec,
     stale_acks: IntCounterVec,
+    rediscoveries: IntCounterVec,
+    late_beyond_window: IntCounterVec,
+    quarantine_entries: IntGaugeVec,
     contract_failures: IntCounterVec,
     contract_validation_failures: IntCounterVec,
     run_completions: IntCounterVec,
@@ -207,6 +210,21 @@ impl Observe {
             "Source reads that failed",
             &["group_id", "adapter"],
         );
+        let rediscoveries = counter_vec(
+            "diavasi_group_rediscoveries_total",
+            "Identities rediscovered by reconcile lookback and scheduled for delivery",
+            &["group_id", "adapter"],
+        );
+        let late_beyond_window = counter_vec(
+            "diavasi_group_late_beyond_window_total",
+            "Source keys reported outside the configured reconcile lookback window",
+            &["group_id"],
+        );
+        let quarantine_entries = gauge_vec(
+            "diavasi_group_quarantine_entries",
+            "Durable quarantine rows for a group",
+            &["group_id"],
+        );
 
         for metric in [
             groups_running.clone().boxed(),
@@ -226,6 +244,9 @@ impl Observe {
             restarts.clone().boxed(),
             recovery_failures.clone().boxed(),
             stale_acks.clone().boxed(),
+            rediscoveries.clone().boxed(),
+            late_beyond_window.clone().boxed(),
+            quarantine_entries.clone().boxed(),
             contract_failures.clone().boxed(),
             contract_validation_failures.clone().boxed(),
             run_completions.clone().boxed(),
@@ -255,6 +276,9 @@ impl Observe {
                 restarts,
                 recovery_failures,
                 stale_acks,
+                rediscoveries,
+                late_beyond_window,
+                quarantine_entries,
                 contract_failures,
                 contract_validation_failures,
                 run_completions,
@@ -350,6 +374,34 @@ impl Observe {
     /// An ack arrived for a batch no longer in flight.
     pub fn record_stale_ack(&self, group: &str) {
         self.inner.stale_acks.with_label_values(&[group]).inc();
+    }
+
+    /// Identities rediscovered by reconcile lookback and scheduled.
+    pub fn record_rediscovery(&self, group: &str, adapter: &str, n: u64) {
+        if n > 0 {
+            self.inner
+                .rediscoveries
+                .with_label_values(&[group, adapter])
+                .inc_by(n);
+        }
+    }
+
+    /// Keys observed beyond the configured lookback window.
+    pub fn record_late_beyond_window(&self, group: &str, n: u64) {
+        if n > 0 {
+            self.inner
+                .late_beyond_window
+                .with_label_values(&[group])
+                .inc_by(n);
+        }
+    }
+
+    /// Update the quarantine gauge for a group.
+    pub fn set_quarantine_entries(&self, group: &str, n: u64) {
+        self.inner
+            .quarantine_entries
+            .with_label_values(&[group])
+            .set(n as i64);
     }
 
     /// Count a consumer session that left or dropped. The consumer id is

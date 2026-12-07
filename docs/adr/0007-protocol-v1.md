@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted in v0.5.0.
+Accepted in v0.5.0. Amended in v0.15.0: `Nack` is enabled with optional attempt fencing ([ADR 0015](0015-reconciliation-and-recovery.md)).
 
 ## Context
 
@@ -17,8 +17,8 @@ Package `diavasi.data.v1`. Each stream is one consumer. The first client frame i
 | `Hello` / `HelloAck` | client / server | Negotiate version 1. Unknown versions close. |
 | `JoinGroup` / `Joined` | client / server | `GroupHandle::join` on a running group. A consumer id already held by another open stream is taken over: that stream receives error `2` and closes, and its unacked batches return to the buffer. |
 | `RecordBatch` | server | At most `batch_max_records` records, and at most 4 MiB less 64 KiB of payload so the batch fits a gRPC client's default 4 MiB message limit. A single larger record is sent alone. |
-| `Ack` | client | `GroupHandle::ack`. An ack for a batch this stream was never sent, or acked twice, is an error. An ack for a batch that timed out and was delivered again is accepted and has no effect; the server counts it in `diavasi_group_stale_acks_total`. |
-| `Nack` | reserved | Rejected. The field stays in the oneof. |
+| `Ack` | client | `GroupHandle::ack`. An ack for a batch this stream was never sent, or acked twice, is an error. An ack for a batch that timed out and was delivered again is accepted and has no effect; the server counts it in `diavasi_group_stale_acks_total`. Optional `attempt_id` (0 = legacy / unspecified) fences against stale acks after redelivery. |
+| `Nack` | client | Enabled in v0.15: requeue with optional backoff, or quarantine when attempts / poison policy say so. Optional `attempt_id` fencing; stale nacks are no-ops. |
 | `Heartbeat` | both | Missed client traffic beyond the timeout leaves the consumer. |
 | `FlowControl` | client | Caps unacked batches on that stream. Default is 1. |
 | `Error` | server | Stable numeric code plus a message. |

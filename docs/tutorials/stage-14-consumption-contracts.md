@@ -81,4 +81,4 @@ curl -s -H "Authorization: Bearer s14" -H 'content-type: application/json' \
 }'
 ```
 
-Expect HTTP 400 naming `reconciled`.
+On synthetic/Postgres this is accepted in v0.15 (see [stage-15](stage-15-reconciliation-and-recovery.md)). Redis/Scylla/Mongo still return HTTP 400.

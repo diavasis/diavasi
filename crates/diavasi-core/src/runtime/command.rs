@@ -43,8 +43,30 @@ pub enum RuntimeCommand {
     Ack {
         /// The batch to complete.
         batch_id: BatchId,
+        /// Optional attempt id for fencing (`None` = legacy).
+        attempt_id: Option<u64>,
         /// Receives the result after the checkpoint is written (see `checkpoint_interval`).
         reply: oneshot::Sender<RuntimeResult<()>>,
+    },
+    /// Nack a batch (requeue or quarantine).
+    Nack {
+        /// The batch to nack.
+        batch_id: BatchId,
+        /// Optional attempt id for fencing.
+        attempt_id: Option<u64>,
+        /// Poison toward quarantine.
+        poison: bool,
+        /// Optional reason code.
+        reason: String,
+        /// Receives the result.
+        reply: oneshot::Sender<RuntimeResult<()>>,
+    },
+    /// Start or continue a reconcile scan page.
+    ReconcileTick,
+    /// A reconcile scan page finished.
+    ReconcileFetched {
+        /// Records observed in the window.
+        result: Result<crate::core::ReconcileScanPage, SourceError>,
     },
     /// Read positions, counts, and consumers in one call.
     LiveSnapshot {

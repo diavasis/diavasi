@@ -1,4 +1,4 @@
-use crate::core::{GroupId, LogicalCursor};
+use crate::core::{GroupId, IdentityLedgerEntry, LogicalCursor, QuarantineEntry, ReconcileEpoch};
 
 use super::error::StoreResult;
 use super::types::{ConnectionRecord, GroupRecord};
@@ -68,5 +68,61 @@ pub trait StateStore: Send + Sync {
     ) -> StoreResult<()> {
         before_commit()?;
         self.commit_progress(group, cursor, frontier)
+    }
+
+    /// Upsert an identity ledger entry. Must succeed before delivery scheduling.
+    fn put_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        entry: &IdentityLedgerEntry,
+    ) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Load one identity ledger entry.
+    fn get_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        identity_json: &str,
+    ) -> StoreResult<Option<IdentityLedgerEntry>> {
+        let _ = (group_id, identity_json);
+        Ok(None)
+    }
+
+    /// Count ledger entries for a group (quota checks).
+    fn count_identity_ledger(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let _ = group_id;
+        Ok(0)
+    }
+
+    /// Persist reconcile epoch progress.
+    fn put_reconcile_epoch(&self, group_id: &GroupId, epoch: &ReconcileEpoch) -> StoreResult<()> {
+        let _ = (group_id, epoch);
+        Ok(())
+    }
+
+    /// Load reconcile epoch progress.
+    fn get_reconcile_epoch(&self, group_id: &GroupId) -> StoreResult<Option<ReconcileEpoch>> {
+        let _ = group_id;
+        Ok(None)
+    }
+
+    /// Upsert a quarantine row.
+    fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Remove a quarantine row (after redrive resolution).
+    fn delete_quarantine(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
+        let _ = (group_id, identity_json);
+        Ok(())
+    }
+
+    /// List quarantine rows for a group.
+    fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
+        let _ = group_id;
+        Ok(vec![])
     }
 }

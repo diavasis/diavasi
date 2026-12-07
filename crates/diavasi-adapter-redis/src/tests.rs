@@ -172,6 +172,7 @@ impl Lab {
                 source_spec: Some(spec),
                 consumption_mode: None,
                 source_boundary: None,
+                reconcile: None,
             })
             .await
             .unwrap();
@@ -251,6 +252,7 @@ async fn unsupported_kind_is_rejected_before_connect() {
             source_spec: Some(serde_json::json!({"stream": "events", "group": "g"})),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -408,6 +410,7 @@ async fn missing_stream_and_wrong_type_are_rejected() {
             source_spec: Some(missing),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -429,6 +432,7 @@ async fn missing_stream_and_wrong_type_are_rejected() {
             source_spec: Some(lab.spec(serde_json::json!({}))),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();

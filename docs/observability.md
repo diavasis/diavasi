@@ -39,6 +39,9 @@ Labels `group_id` and `adapter` are on the record counters. `adapter` is `synthe
 | `diavasi_group_recovery_failures_total` | counter | `group_id` |
 | `diavasi_consumer_disconnects_total` | counter | `group_id` |
 | `diavasi_group_stale_acks_total` | counter | `group_id` |
+| `diavasi_group_rediscoveries_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_late_beyond_window_total` | counter | `group_id` |
+| `diavasi_group_quarantine_entries` | gauge | `group_id` |
 | `diavasi_group_contract_failures_total` | counter | `group_id` |
 | `diavasi_contract_validation_failures_total` | counter | `kind`, `mode` |
 | `diavasi_group_run_completions_total` | counter | `outcome` |
@@ -66,6 +69,7 @@ The JSON object has:
 - `records_fetched`, `records_delivered`, `records_acked`, `records_replayed`, `bytes`
 - `checkpoint_lag`, `restarts`, `consumer_disconnects`, `adapter_errors`
 - `last_stop_reason` and `recovered`
+- optional reconcile fields: `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`
 
 `last_stop_reason` is `paused` after a clean pause, `drained` after a drain finished, `shutdown` after a server shutdown, the source error text after a failed read or a failed restart, `task aborted` after an abort, or `task panicked` after a panic. A transient error is retried with backoff and `running` is false until a restart succeeds. A contract error (bad data, such as a value of the wrong type or entries trimmed before delivery) is not retried: the group stays stopped with that reason until `group start`. `recovered` is true after the supervisor respawns that group in this process. Both are forgotten when the process exits. The checkpoint in the store is the durable position.
 

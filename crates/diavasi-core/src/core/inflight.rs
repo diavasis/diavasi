@@ -16,6 +16,10 @@ pub struct Assignment {
     pub records: Vec<Record>,
     /// When the batch was assigned. `batch_timeout` counts from here.
     pub assigned_at: Instant,
+    /// Delivery attempt id for fencing.
+    pub attempt_id: u64,
+    /// Per-record attempt counts carried for quarantine decisions.
+    pub delivery_attempts: u32,
 }
 
 /// Batches assigned to consumers and not yet acked.
@@ -69,6 +73,11 @@ impl InFlightTracker {
     /// The assignment for `batch_id`.
     pub fn get(&self, batch_id: BatchId) -> Option<&Assignment> {
         self.by_batch.get(&batch_id)
+    }
+
+    /// All assignments currently in flight.
+    pub fn assignments(&self) -> impl Iterator<Item = &Assignment> {
+        self.by_batch.values()
     }
 
     /// Remove and return the assignment for `batch_id`.

@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use tower_http::limit::RequestBodyLimitLayer;
 
 use super::auth::{AuthValidator, require_bearer};
-use super::dto::{ConnectionCreateRequest, GroupCreateRequest};
+use super::dto::{ConnectionCreateRequest, GroupCreateRequest, ReconcileRequest, RedriveRequest};
 use super::error::ControlResult;
 use super::service::{ControlService, MAX_CONFIG_JSON_BYTES, MAX_SECRET_BYTES};
 
@@ -45,6 +45,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/groups/{id}/consumers", get(list_consumers))
         .route("/v1/groups/{id}/checkpoint", get(checkpoint))
         .route("/v1/groups/{id}/diagnostics", get(diagnostics))
+        .route("/v1/groups/{id}/quarantine", get(list_quarantine))
+        .route(
+            "/v1/groups/{id}/quarantine/redrive",
+            post(redrive_quarantine),
+        )
+        .route("/v1/groups/{id}/reconcile", post(reconcile_group))
         .route("/v1/store/backup", post(backup))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state.auth),
@@ -184,4 +190,27 @@ async fn diagnostics(
     Path(id): Path<String>,
 ) -> ControlResult<Json<super::dto::DiagnosticsView>> {
     Ok(Json(state.service.diagnostics(&id).await?))
+}
+
+async fn list_quarantine(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ControlResult<Json<super::dto::QuarantineListView>> {
+    Ok(Json(state.service.list_quarantine(&id).await?))
+}
+
+async fn redrive_quarantine(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RedriveRequest>,
+) -> ControlResult<Json<super::dto::RedriveView>> {
+    Ok(Json(state.service.redrive(&id, req).await?))
+}
+
+async fn reconcile_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReconcileRequest>,
+) -> ControlResult<Json<super::dto::ReconcileView>> {
+    Ok(Json(state.service.reconcile(&id, req).await?))
 }

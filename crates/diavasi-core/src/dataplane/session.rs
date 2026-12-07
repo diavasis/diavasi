@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::error_codes::{BAD_STATE, BAD_VERSION, DUPLICATE_ACK, UNKNOWN_ACK, UNSUPPORTED};
+use super::error_codes::{BAD_STATE, BAD_VERSION, DUPLICATE_ACK, UNKNOWN_ACK};
 use super::pb::envelope::Body;
 use super::{Envelope, PROTOCOL_VERSION, error_envelope, hello_ack};
 
@@ -35,6 +35,19 @@ pub enum Effect {
     Ack {
         /// The batch to ack.
         batch_id: u64,
+        /// Optional attempt id (0 = legacy).
+        attempt_id: u64,
+    },
+    /// Nack a batch.
+    Nack {
+        /// The batch to nack.
+        batch_id: u64,
+        /// Optional attempt id (0 = legacy).
+        attempt_id: u64,
+        /// Poison toward quarantine.
+        poison: bool,
+        /// Optional short reason.
+        reason: String,
     },
     /// Leave the group.
     Leave,
@@ -150,7 +163,13 @@ impl Session {
                     close: false,
                 }
             }
-            (Phase::Active, Body::Ack(ack)) => self.on_ack(ack.batch_id),
+            (Phase::Active, Body::Ack(ack)) => self.on_ack(ack.batch_id, ack.attempt_id),
+            (Phase::Active, Body::Nack(nack)) => self.on_nack(
+                nack.batch_id,
+                nack.attempt_id,
+                nack.poison,
+                nack.reason.clone(),
+            ),
             (Phase::Active, Body::FlowControl(flow)) => {
                 if flow.max_in_flight == 0 || flow.max_in_flight > MAX_IN_FLIGHT_CAP {
                     self.phase = Phase::Closed;
@@ -176,10 +195,6 @@ impl Session {
                     close: true,
                 }
             }
-            (_, Body::Nack(_)) => {
-                self.phase = Phase::Closed;
-                close_step(UNSUPPORTED, "nack is reserved and unused")
-            }
             _ => {
                 self.phase = Phase::Closed;
                 close_step(BAD_STATE, "unexpected frame for session state")
@@ -187,7 +202,7 @@ impl Session {
         }
     }
 
-    fn on_ack(&mut self, batch_id: u64) -> Step {
+    fn on_ack(&mut self, batch_id: u64, attempt_id: u64) -> Step {
         if self.acked.contains(&batch_id) {
             self.phase = Phase::Closed;
             return close_step(DUPLICATE_ACK, "duplicate ack");
@@ -199,7 +214,27 @@ impl Session {
         self.acked.insert(batch_id);
         Step {
             frames: Vec::new(),
-            effects: vec![Effect::Ack { batch_id }],
+            effects: vec![Effect::Ack {
+                batch_id,
+                attempt_id,
+            }],
+            close: false,
+        }
+    }
+
+    fn on_nack(&mut self, batch_id: u64, attempt_id: u64, poison: bool, reason: String) -> Step {
+        if !self.outstanding.remove(&batch_id) {
+            self.phase = Phase::Closed;
+            return close_step(UNKNOWN_ACK, "unknown nack");
+        }
+        Step {
+            frames: Vec::new(),
+            effects: vec![Effect::Nack {
+                batch_id,
+                attempt_id,
+                poison,
+                reason,
+            }],
             close: false,
         }
     }

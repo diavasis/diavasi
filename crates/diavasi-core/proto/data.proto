@@ -87,18 +87,30 @@ message RecordBatch {
   // Records in stream order. At most the group's batch_max_records, and at
   // most 4 MiB less 64 KiB of payload unless one record alone is larger.
   repeated Record records = 2;
+  // Delivery attempt id for fencing (v0.15). Zero means legacy / unspecified.
+  uint64 attempt_id = 3;
+  // Optional soft-lease deadline as unix milliseconds. Zero means unspecified.
+  uint64 lease_deadline_unix_ms = 4;
 }
 
 // Client: a batch is processed.
 message Ack {
   // The batch processed.
   uint64 batch_id = 1;
+  // Optional attempt id; when set, must match the current lease.
+  uint64 attempt_id = 2;
 }
 
-// Reserved for a future negative acknowledgement.
+// Negative acknowledgement: requeue or poison.
 message Nack {
   // The batch refused.
   uint64 batch_id = 1;
+  // Optional attempt id; when set, must match the current lease.
+  uint64 attempt_id = 2;
+  // When true, route toward quarantine after accounting (poison).
+  bool poison = 3;
+  // Optional short reason code (not a payload).
+  string reason = 4;
 }
 
 // Keeps the stream alive. The server sends one every 5 seconds and closes a

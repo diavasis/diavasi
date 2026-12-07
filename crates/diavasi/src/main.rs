@@ -234,6 +234,12 @@ enum GroupCmd {
         /// The adapter source contract (`source_spec`) as JSON.
         #[arg(long)]
         source_json: Option<String>,
+        /// Consumption mode: best_effort, monotonic, sealed, or reconciled.
+        #[arg(long)]
+        consumption_mode: Option<String>,
+        /// Lookback keys for reconciled mode.
+        #[arg(long)]
+        lookback_keys: Option<u64>,
     },
     List,
     Show {
@@ -256,6 +262,24 @@ enum GroupCmd {
     },
     Diagnostics {
         id: String,
+    },
+    /// List durable quarantine rows.
+    Quarantine {
+        id: String,
+    },
+    /// Redrive a quarantined identity (JSON ordering key).
+    Redrive {
+        id: String,
+        /// Canonical identity JSON.
+        #[arg(long)]
+        identity: String,
+    },
+    /// Start or report a reconcile scan (reconciled groups only).
+    Reconcile {
+        id: String,
+        /// Report epoch only; do not schedule a tick.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -492,6 +516,8 @@ impl Client {
                 ordering_contract,
                 connection_id,
                 source_json,
+                consumption_mode,
+                lookback_keys,
             }) => {
                 let source_spec = match source_json {
                     Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw).map_err(
@@ -502,6 +528,23 @@ impl Client {
                     )?),
                     None => None,
                 };
+                let consumption_mode = match consumption_mode.as_deref() {
+                    None => None,
+                    Some("best_effort") => Some(diavasi::core::ConsumptionMode::BestEffort),
+                    Some("monotonic") => Some(diavasi::core::ConsumptionMode::Monotonic),
+                    Some("sealed") => Some(diavasi::core::ConsumptionMode::Sealed),
+                    Some("reconciled") => Some(diavasi::core::ConsumptionMode::Reconciled),
+                    Some(other) => {
+                        eprintln!(
+                            "error: unknown --consumption-mode {other} (best_effort|monotonic|sealed|reconciled)"
+                        );
+                        return Err(ExitCode::from(2));
+                    }
+                };
+                let reconcile = lookback_keys.map(|n| diavasi::core::ReconcilePolicy {
+                    lookback_keys: n,
+                    ..Default::default()
+                });
                 // Adapter groups take neither synthetic field; the server
                 // rejects non-zero values for them.
                 let synthetic = connection_id.is_none();
@@ -516,8 +559,9 @@ impl Client {
                     ordering_contract: ordering_contract.unwrap_or_default(),
                     connection_id,
                     source_spec,
-                    consumption_mode: None,
+                    consumption_mode,
                     source_boundary: None,
+                    reconcile,
                 };
                 let v = self.post_json("/v1/groups", &body).await?;
                 self.print_value(&v, |v| {
@@ -581,7 +625,7 @@ impl Client {
                 self.print_value(&v, |v| {
                     let reason = v["last_stop_reason"].as_str().unwrap_or("");
                     println!(
-                        "group={} running={} lifecycle={} lag={} fetched={} acked={} replayed={} disconnects={} restarts={} recovered={} reason={}",
+                        "group={} running={} lifecycle={} lag={} fetched={} acked={} replayed={} disconnects={} restarts={} recovered={} quarantine={} ledger={} reason={}",
                         v["group_id"].as_str().unwrap_or(&id),
                         v["running"],
                         text(&v["lifecycle"]),
@@ -592,7 +636,57 @@ impl Client {
                         v["consumer_disconnects"],
                         v["restarts"],
                         v["recovered"],
+                        v["quarantine_count"],
+                        v["ledger_entries"],
                         reason,
+                    );
+                });
+                Ok(())
+            }
+            Commands::Group(GroupCmd::Quarantine { id }) => {
+                let v = self
+                    .get_json(&format!("/v1/groups/{id}/quarantine"))
+                    .await?;
+                self.print_value(&v, |v| {
+                    if let Some(arr) = v["entries"].as_array() {
+                        for e in arr {
+                            println!(
+                                "{}\tattempts={}\treason={}",
+                                e["identity_json"].as_str().unwrap_or("?"),
+                                e["attempts"],
+                                text(&e["reason"]),
+                            );
+                        }
+                    }
+                });
+                Ok(())
+            }
+            Commands::Group(GroupCmd::Redrive { id, identity }) => {
+                let body = serde_json::json!({ "identity_json": identity });
+                let v = self
+                    .post_json(&format!("/v1/groups/{id}/quarantine/redrive"), &body)
+                    .await?;
+                self.print_value(&v, |v| {
+                    println!(
+                        "group={} identity={} redriven={}",
+                        v["group_id"].as_str().unwrap_or("?"),
+                        v["identity_json"].as_str().unwrap_or("?"),
+                        v["redriven"]
+                    );
+                });
+                Ok(())
+            }
+            Commands::Group(GroupCmd::Reconcile { id, dry_run }) => {
+                let body = serde_json::json!({ "dry_run": dry_run });
+                let v = self
+                    .post_json(&format!("/v1/groups/{id}/reconcile"), &body)
+                    .await?;
+                self.print_value(&v, |v| {
+                    println!(
+                        "group={} tick_requested={} epoch={}",
+                        v["group_id"].as_str().unwrap_or("?"),
+                        v["tick_requested"],
+                        text(&v["epoch"]),
                     );
                 });
                 Ok(())

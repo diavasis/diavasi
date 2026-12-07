@@ -8,7 +8,12 @@ use crate::store::error::{StoreError, StoreResult};
 use crate::store::trait_::StateStore;
 use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 
-use super::keys::{CHECKPOINTS, CONNECTIONS, GROUPS, META, SCHEMA_VERSION, SCHEMA_VERSION_KEY};
+use crate::core::{IdentityLedgerEntry, QuarantineEntry, ReconcileEpoch};
+
+use super::keys::{
+    CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, META, QUARANTINE, RECONCILE_EPOCHS,
+    SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
+};
 
 /// What [`RedbStore::backup_to`] copied.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +55,9 @@ impl RedbStore {
             let _ = txn.open_table(CONNECTIONS)?;
             let _ = txn.open_table(GROUPS)?;
             let _ = txn.open_table(CHECKPOINTS)?;
+            let _ = txn.open_table(IDENTITY_LEDGER)?;
+            let _ = txn.open_table(RECONCILE_EPOCHS)?;
+            let _ = txn.open_table(QUARANTINE)?;
         }
         txn.commit()?;
         Ok(())
@@ -147,6 +155,24 @@ impl RedbStore {
                 for (key, bytes) in updates {
                     groups.insert(key.as_str(), bytes.as_slice())?;
                 }
+                // Continue into v3 tables in the same transaction.
+                let _ = txn.open_table(IDENTITY_LEDGER)?;
+                let _ = txn.open_table(RECONCILE_EPOCHS)?;
+                let _ = txn.open_table(QUARANTINE)?;
+                let mut meta = txn.open_table(META)?;
+                meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
+            }
+            txn.commit()?;
+            return Ok(());
+        }
+        // v2 -> v3: create identity ledger / reconcile / quarantine tables.
+        // Does not reinterpret existing groups as reconciled.
+        if from == 2 {
+            let txn = self.db.begin_write()?;
+            {
+                let _ = txn.open_table(IDENTITY_LEDGER)?;
+                let _ = txn.open_table(RECONCILE_EPOCHS)?;
+                let _ = txn.open_table(QUARANTINE)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -197,6 +223,9 @@ impl RedbStore {
                 (CONNECTIONS, Some(&mut summary.connections)),
                 (GROUPS, Some(&mut summary.groups)),
                 (CHECKPOINTS, None),
+                (IDENTITY_LEDGER, None),
+                (RECONCILE_EPOCHS, None),
+                (QUARANTINE, None),
             ] {
                 let source = read.open_table(table)?;
                 let mut copy = write.open_table(table)?;
@@ -324,12 +353,30 @@ impl StateStore for RedbStore {
     }
 
     fn delete_group(&self, id: &GroupId) -> StoreResult<()> {
+        let prefix = format!("{}\0", id.as_str());
         let txn = self.db.begin_write()?;
         {
             let mut groups = txn.open_table(GROUPS)?;
             groups.remove(id.as_str())?;
             let mut checkpoints = txn.open_table(CHECKPOINTS)?;
             checkpoints.remove(id.as_str())?;
+            let mut epochs = txn.open_table(RECONCILE_EPOCHS)?;
+            epochs.remove(id.as_str())?;
+            for table_def in [IDENTITY_LEDGER, QUARANTINE] {
+                let mut table = txn.open_table(table_def)?;
+                let keys: Vec<String> = table
+                    .iter()?
+                    .filter_map(|item| {
+                        item.ok().and_then(|(k, _)| {
+                            let key = k.value().to_string();
+                            key.starts_with(&prefix).then_some(key)
+                        })
+                    })
+                    .collect();
+                for key in keys {
+                    table.remove(key.as_str())?;
+                }
+            }
         }
         txn.commit()?;
         Ok(())
@@ -405,5 +452,125 @@ impl StateStore for RedbStore {
         before_commit()?;
         txn.commit()?;
         Ok(())
+    }
+
+    fn put_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        entry: &IdentityLedgerEntry,
+    ) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &entry.identity_json);
+        let bytes = Self::encode(entry)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(IDENTITY_LEDGER)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn get_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        identity_json: &str,
+    ) -> StoreResult<Option<IdentityLedgerEntry>> {
+        let key = composite_key(group_id.as_str(), identity_json);
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(IDENTITY_LEDGER) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        match table.get(key.as_str())? {
+            Some(v) => Ok(Some(Self::decode(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn count_identity_ledger(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let prefix = format!("{}\0", group_id.as_str());
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(IDENTITY_LEDGER) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let mut n = 0u64;
+        for item in table.iter()? {
+            let (k, _) = item?;
+            if k.value().starts_with(&prefix) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn put_reconcile_epoch(&self, group_id: &GroupId, epoch: &ReconcileEpoch) -> StoreResult<()> {
+        let bytes = Self::encode(epoch)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(RECONCILE_EPOCHS)?;
+            table.insert(group_id.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn get_reconcile_epoch(&self, group_id: &GroupId) -> StoreResult<Option<ReconcileEpoch>> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(RECONCILE_EPOCHS) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        match table.get(group_id.as_str())? {
+            Some(v) => Ok(Some(Self::decode(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &entry.identity_json);
+        let bytes = Self::encode(entry)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(QUARANTINE)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn delete_quarantine(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), identity_json);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(QUARANTINE)?;
+            table.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
+        let prefix = format!("{}\0", group_id.as_str());
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(QUARANTINE) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            if k.value().starts_with(&prefix) {
+                out.push(Self::decode(v.value())?);
+            }
+        }
+        out.sort_by(|a: &QuarantineEntry, b: &QuarantineEntry| {
+            a.identity_json.cmp(&b.identity_json)
+        });
+        Ok(out)
     }
 }
