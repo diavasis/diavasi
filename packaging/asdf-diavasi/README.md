@@ -4,8 +4,8 @@ asdf plugin that installs `diavasi` from [GitHub Releases](https://github.com/di
 
 ```bash
 asdf plugin add diavasi https://github.com/diavasis/asdf-diavasi.git
-asdf install diavasi 0.13.0
-asdf global diavasi 0.13.0
+asdf install diavasi 0.14.0
+asdf global diavasi 0.14.0
 diavasi --version
 ```
 

@@ -52,7 +52,7 @@ The same command works with `--profile elixir`, `rust`, `go`, `js`, `java`, `csh
 
 ### Installation
 
-Release `v0.13.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
+Release `v0.14.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
 
 Homebrew, from [diavasis/homebrew-tap](https://github.com/diavasis/homebrew-tap). The formula checksum is the release `SHA256SUMS` entry, filled in when the tag is published.
 
@@ -63,17 +63,17 @@ brew install diavasis/tap/diavasi
 mise. [packaging/mise/README.md](packaging/mise/README.md) shows a short name in `.tool-versions`.
 
 ```bash
-mise use -g github:diavasis/diavasi@0.13.0
+mise use -g github:diavasis/diavasi@0.14.0
 ```
 
 asdf, from [diavasis/asdf-diavasi](https://github.com/diavasis/asdf-diavasi).
 
 ```bash
 asdf plugin add diavasi https://github.com/diavasis/asdf-diavasi.git
-asdf install diavasi 0.13.0
+asdf install diavasi 0.14.0
 ```
 
-The install script takes the latest tag, or `DIAVASI_VERSION=v0.13.0` for this release. It puts the binary in `~/.local/bin`.
+The install script takes the latest tag, or `DIAVASI_VERSION=v0.14.0` for this release. It puts the binary in `~/.local/bin`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/diavasis/diavasi/main/scripts/install.sh | sh
@@ -84,7 +84,7 @@ The published image is the same linux binary. It listens on 7700 and 7710 and ex
 ```bash
 docker run --rm -p 7700:7700 -p 7710:7710 \
   -e DIAVASI_API_TOKEN=secret \
-  ghcr.io/diavasis/diavasi:0.13.0
+  ghcr.io/diavasis/diavasi:0.14.0
 ```
 
 From crates.io, after this version is published:
