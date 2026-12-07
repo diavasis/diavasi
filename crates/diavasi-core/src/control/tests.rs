@@ -1051,3 +1051,143 @@ async fn fingerprint_mismatch_fails_closed_on_start() {
         "{msg}"
     );
 }
+
+#[tokio::test]
+async fn quarantine_list_redrive_and_reconcile_routes() {
+    use crate::core::{QuarantineEntry, QuarantineReason};
+
+    let (_dir, state) = test_state("tok");
+    let svc = Arc::clone(&state.service);
+
+    let body = serde_json::json!({
+        "group_id": "rec", "total_records": 4, "payload_size": 4,
+        "max_buffer_records": 8, "max_buffer_bytes": 1024,
+        "batch_max_records": 2, "batch_timeout_ms": 1000,
+        "consumption_mode": "reconciled",
+        "reconcile": { "lookback_keys": 10 }
+    })
+    .to_string();
+    let (status, _) = oneshot(
+        state.clone(),
+        auth_json("POST", "/v1/groups", "tok", Some(&body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Empty quarantine list.
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("GET", "/v1/groups/rec/quarantine", "tok", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let listed: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(listed["group_id"], "rec");
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 0);
+
+    // Seed a quarantine row and redrive it.
+    let identity = r#"[{"U64":2}]"#.to_string();
+    {
+        let store = Arc::clone(svc.store());
+        let gid = GroupId::new("rec").unwrap();
+        store
+            .put_quarantine(
+                &gid,
+                &QuarantineEntry {
+                    identity_json: identity.clone(),
+                    reason: QuarantineReason::MaxAttempts,
+                    attempts: 3,
+                    quarantined_at_ms: 1,
+                    note: Some("test".into()),
+                },
+            )
+            .unwrap();
+    }
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("GET", "/v1/groups/rec/quarantine", "tok", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+
+    let redrive = serde_json::json!({ "identity_json": identity }).to_string();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json(
+            "POST",
+            "/v1/groups/rec/quarantine/redrive",
+            "tok",
+            Some(&redrive),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let view: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(view["redriven"], true);
+
+    // Idempotent miss.
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json(
+            "POST",
+            "/v1/groups/rec/quarantine/redrive",
+            "tok",
+            Some(&redrive),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(view["redriven"], false);
+
+    // Dry-run reconcile while stopped.
+    let dry = serde_json::json!({ "dry_run": true }).to_string();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("POST", "/v1/groups/rec/reconcile", "tok", Some(&dry)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let view: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(view["tick_requested"], false);
+
+    // Live reconcile requires a running group.
+    let live = serde_json::json!({ "dry_run": false }).to_string();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("POST", "/v1/groups/rec/reconcile", "tok", Some(&live)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    // Non-reconciled group rejects reconcile.
+    svc.create_group(synthetic_group("be", 4, 8, 2))
+        .await
+        .unwrap();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("POST", "/v1/groups/be/reconcile", "tok", Some(&dry)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    // Missing group.
+    let (status, _) = oneshot(
+        state,
+        auth_json("GET", "/v1/groups/missing/quarantine", "tok", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
