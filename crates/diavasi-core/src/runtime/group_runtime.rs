@@ -6,7 +6,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::Instrument;
 
 use crate::core::{
-    AckOutcome, Batch, BatchId, ConsumerId, CoreError, LogicalCursor, RecordSource, SourceError,
+    AckOutcome, Batch, BatchId, ConsumerId, CoreError, LogicalCursor, RecordSource, RunOutcome,
+    SourceError,
 };
 use crate::observe::Observe;
 use crate::store::{DurableGroup, StateStore, StoreError};
@@ -155,6 +156,11 @@ where
         let run = async {
             // Record the running lifecycle, so the store agrees with the
             // supervisor and a restarted process knows to resume the group.
+            if durable.run().outcome == RunOutcome::Paused {
+                let mut run = durable.run().clone();
+                run.outcome = RunOutcome::Active;
+                durable.set_run(run);
+            }
             durable.snapshot_to_store()?;
             loop {
                 let cmd = match stashed.take() {
@@ -326,6 +332,9 @@ where
                                     );
                                 }
                                 pacing.record(fetched == 0, Instant::now());
+                                if fetched == 0 {
+                                    maybe_exhaust_finite(&mut durable)?;
+                                }
                             }
                         }
                     }
@@ -370,6 +379,9 @@ where
                             );
                         }
                         pacing.record(empty, Instant::now());
+                        if empty {
+                            maybe_exhaust_finite(&mut durable)?;
+                        }
                     }
                     RuntimeCommand::Tick => {
                         if !checkpoint_interval.is_zero()
@@ -399,11 +411,16 @@ where
                     }
                     RuntimeCommand::Stop { reply } => {
                         let started = Instant::now();
-                        let res = durable
-                            .engine_mut()
-                            .pause()
-                            .map_err(RuntimeError::from)
-                            .and_then(|()| durable.snapshot_to_store().map_err(Into::into));
+                        let res = (|| {
+                            let mut run = durable.run().clone();
+                            if matches!(run.outcome, RunOutcome::Active | RunOutcome::Exhausted) {
+                                run.outcome = RunOutcome::Paused;
+                                durable.set_run(run);
+                            }
+                            durable.engine_mut().pause()?;
+                            durable.snapshot_to_store()?;
+                            Ok::<(), RuntimeError>(())
+                        })();
                         if res.is_ok() {
                             observe.record_checkpoint(&group_label, started.elapsed());
                         }
@@ -418,6 +435,7 @@ where
                 }
                 serve_waiters(&mut waiters, &mut durable, &observe, &group_label, &adapter);
                 if durable.engine().is_drained() {
+                    mark_run_completed(&mut durable, &observe)?;
                     durable.engine_mut().stop()?;
                     durable.snapshot_to_store()?;
                     tracing::info!(group_id = %group_label, "group drained");
@@ -444,6 +462,41 @@ where
         abort,
         join,
     }
+}
+
+/// When discovery is empty on a finite boundary, enter draining and mark exhausted.
+fn maybe_exhaust_finite<S: StateStore>(durable: &mut DurableGroup<S>) -> RuntimeResult<()> {
+    if !durable.run().boundary.is_finite() {
+        return Ok(());
+    }
+    if durable.engine().lifecycle() != crate::core::GroupLifecycle::Running {
+        return Ok(());
+    }
+    let mut run = durable.run().clone();
+    if run.outcome == RunOutcome::Active {
+        run.outcome = RunOutcome::Exhausted;
+        durable.set_run(run);
+    }
+    durable.drain().map_err(RuntimeError::from)?;
+    durable.snapshot_to_store()?;
+    Ok(())
+}
+
+fn mark_run_completed<S: StateStore>(
+    durable: &mut DurableGroup<S>,
+    observe: &Observe,
+) -> RuntimeResult<()> {
+    // `is_drained` already requires empty buffer and inflight.
+    if !durable.engine().is_drained() {
+        return Ok(());
+    }
+    let mut run = durable.run().clone();
+    if matches!(run.outcome, RunOutcome::Exhausted | RunOutcome::Active) {
+        run.outcome = RunOutcome::Completed;
+        durable.set_run(run);
+        observe.record_run_completion(RunOutcome::Completed.as_str());
+    }
+    Ok(())
 }
 
 /// A consumer waiting in [`RuntimeCommand::AssignWait`] for records.

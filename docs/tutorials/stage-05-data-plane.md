@@ -2,7 +2,7 @@
 
 This tutorial shows the frozen production data plane: TLS gRPC protocol v1, mapped onto a running synthetic group.
 
-Related code: `crates/diavasi-core/src/dataplane/`, [diavasi-python](https://github.com/diavasis/diavasi-python) `diavasi_data/`, [diavasi-elixir](https://github.com/diavasis/diavasi-elixir) `lib/diavasi_data/`. Decisions: [ADR 0006](../adr/0006-data-plane-transport.md), [ADR 0007](../adr/0007-protocol-v1.md). Prior: [Stage 4](stage-04-control-plane.md).
+Related code: `crates/diavasi-core/src/dataplane/`, [diavasi-python](https://github.com/diavasis/diavasi-python) `diavasi_client/`, [diavasi-elixir](https://github.com/diavasis/diavasi-elixir) `lib/diavasi/`. Decisions: [ADR 0006](../adr/0006-data-plane-transport.md), [ADR 0007](../adr/0007-protocol-v1.md). Prior: [Stage 4](stage-04-control-plane.md).
 
 ## 1. What Stage 5 is
 
@@ -55,11 +55,11 @@ diavasi group start demo
 
 ## 4. Consume it
 
-Python (`diavasi-data` 0.1.0):
+Python (`diavasi-client` 0.1.0):
 
 ```bash
-pip install diavasi-data==0.1.0
-python -m diavasi_data \
+pip install diavasi-client==0.1.0
+python -m diavasi_client \
   --addr 127.0.0.1:7710 \
   --ca /tmp/diavasi-s5/dataplane-ca.crt \
   --token "$DIAVASI_API_TOKEN" \
@@ -68,7 +68,7 @@ python -m diavasi_data \
   --total 20
 ```
 
-Elixir (Hex `diavasi` 0.1.0, from a project that depends on it):
+Elixir (Hex `diavasi_client` 0.1.0, from a project that depends on it):
 
 ```bash
 mix diavasi.consume \

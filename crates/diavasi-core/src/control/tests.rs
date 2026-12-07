@@ -157,6 +157,8 @@ async fn group_lifecycle_http() {
         ordering_contract: "synthetic-u64".into(),
         connection_id: None,
         source_spec: None,
+        consumption_mode: None,
+        source_boundary: None,
     };
     let body = serde_json::to_string(&create).unwrap();
     let (status, _) = oneshot(
@@ -462,6 +464,8 @@ fn synthetic_group(id: &str, total: u64, buffer: usize, batch: usize) -> GroupCr
         ordering_contract: "synthetic-u64".into(),
         connection_id: None,
         source_spec: None,
+        consumption_mode: None,
+        source_boundary: None,
     }
 }
 
@@ -975,4 +979,75 @@ async fn synthetic_fields_are_optional_and_rejected_for_adapter_groups() {
     assert_eq!(status, StatusCode::OK);
     let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(view["ordering_contract"], "synthetic-u64");
+}
+
+#[tokio::test]
+async fn rejects_reconciled_consumption_mode() {
+    let (_dir, state) = test_state("tok");
+    let body = serde_json::json!({
+        "group_id": "rec", "total_records": 4, "payload_size": 4,
+        "max_buffer_records": 8, "max_buffer_bytes": 1024,
+        "batch_max_records": 2, "batch_timeout_ms": 1000,
+        "consumption_mode": "reconciled"
+    })
+    .to_string();
+    let (status, resp) = oneshot(state, auth_json("POST", "/v1/groups", "tok", Some(&body))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert!(
+        err["error"].as_str().unwrap_or("").contains("reconciled"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn create_exposes_consumption_fields_and_finite_completes() {
+    let (_dir, state) = test_state("tok");
+    let svc = Arc::clone(&state.service);
+    let mut req = synthetic_group("finite", 3, 8, 1);
+    req.consumption_mode = Some(crate::core::ConsumptionMode::Sealed);
+    let view = svc.create_group(req).await.unwrap();
+    assert_eq!(view.consumption_mode.unwrap().as_str(), "sealed");
+    assert!(view.run_fingerprint.is_some());
+    assert!(matches!(
+        view.source_boundary,
+        Some(crate::core::SourceBoundary::SyntheticTotal { total_records: 3 })
+    ));
+    svc.start_group("finite").await.unwrap();
+    svc.advance_for_test("finite", "w", 3).await.unwrap();
+    // Wait for drain/complete after empty fetch.
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let g = svc.get_group("finite").await.unwrap();
+        if !g.running {
+            assert_eq!(g.run_outcome.unwrap().as_str(), "completed");
+            return;
+        }
+    }
+    panic!("finite group did not complete");
+}
+
+#[tokio::test]
+async fn fingerprint_mismatch_fails_closed_on_start() {
+    let (_dir, state) = test_state("tok");
+    let svc = Arc::clone(&state.service);
+    svc.create_group(synthetic_group("fp", 5, 8, 2))
+        .await
+        .unwrap();
+    // Mutate stored fingerprint while a checkpoint exists.
+    {
+        let store = Arc::clone(svc.store());
+        let gid = GroupId::new("fp").unwrap();
+        let mut rec = store.get_group(&gid).unwrap().unwrap();
+        let mut run = rec.run.take().unwrap();
+        run.fingerprint = "deadbeef".repeat(8);
+        rec.run = Some(run);
+        store.put_group(&rec).unwrap();
+    }
+    let err = svc.start_group("fp").await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("fingerprint") || msg.contains("contract"),
+        "{msg}"
+    );
 }

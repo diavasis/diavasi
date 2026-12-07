@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 pub fn generate_self_signed(
     extra_sans: &[String],
 ) -> Result<(String, String, String), rcgen::Error> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut ca_params = rcgen::CertificateParams::new(vec!["Diavasi Data Plane CA".to_string()])?;
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params

@@ -40,6 +40,8 @@ Labels `group_id` and `adapter` are on the record counters. `adapter` is `synthe
 | `diavasi_consumer_disconnects_total` | counter | `group_id` |
 | `diavasi_group_stale_acks_total` | counter | `group_id` |
 | `diavasi_group_contract_failures_total` | counter | `group_id` |
+| `diavasi_contract_validation_failures_total` | counter | `kind`, `mode` |
+| `diavasi_group_run_completions_total` | counter | `outcome` |
 | `diavasi_adapter_errors_total` | counter | `group_id`, `adapter` |
 
 `diavasi_group_checkpoint_lag` is records sitting in the buffer plus records assigned to a consumer and not yet acked. It is not a distance between cursor tuples. A slow consumer grows this number until the buffer cap stops further fetches. The buffer gauge stays at or under `max_buffer_records`. In-flight records sit outside that cap, bounded by the batches already assigned.

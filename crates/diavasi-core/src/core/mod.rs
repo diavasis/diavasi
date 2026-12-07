@@ -15,6 +15,8 @@
 mod ack;
 mod buffer;
 mod consumers;
+pub mod contract;
+pub mod contract_validate;
 pub mod encoding;
 mod error;
 mod group;
@@ -31,6 +33,10 @@ mod proptests;
 pub use ack::ContiguousCommitTracker;
 pub use buffer::BoundedBuffer;
 pub use consumers::ConsumerRegistry;
+pub use contract::{
+    ConsumptionMode, DiscoveryFrontier, FingerprintInput, GuaranteeProvenance, RunMeta, RunOutcome,
+    SourceBoundary, SourceCapabilities, run_fingerprint,
+};
 pub use error::{CoreError, CoreResult};
 pub use group::{AckOutcome, GroupConfig, GroupEngine, GroupSnapshot, MAX_BATCH_BYTES};
 pub use ids::{BatchId, ConsumerId, GroupId};

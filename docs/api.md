@@ -37,7 +37,7 @@ curl -s -H "$AUTH" $DIAVASI_URL/v1/status
 ```
 
 ```json
-{"version": "0.13.0", "schema_version": 1, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+{"version": "0.14.0", "schema_version": 2, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
 ```
 
 ## Connections
@@ -103,6 +103,8 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/groups -d
 | `batch_timeout_ms` | At least 100. A batch not acked in time is delivered again. |
 | `ordering_contract` | Optional label, at most 1024 bytes. Stored and shown, not interpreted. Defaults to `synthetic-u64`, or to the connection's `kind`. |
 | `connection_id`, `source_spec` | Both or neither. The spec keys depend on the adapter; an unknown key or a wrong type is `400`, with the key named. |
+| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`. `reconciled` is `400`. |
+| `source_boundary` | Optional finite boundary. Synthetic groups with `total_records` get a synthetic boundary. Sealed adapter groups need `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field. |
 
 A group as returned:
 
@@ -110,18 +112,21 @@ A group as returned:
 {"group_id": "orders", "total_records": 0, "payload_size": 0,
  "max_buffer_records": 4096, "max_buffer_bytes": 8388608, "batch_max_records": 200,
  "batch_timeout_ms": 30000, "ordering_contract": "postgres-keyset",
- "connection_id": "pg-main", "lifecycle": "Running", "next_batch_id": 1532, "running": true}
+ "connection_id": "pg-main", "lifecycle": "Running", "next_batch_id": 1532, "running": true,
+ "consumption_mode": "best_effort", "guarantee_provenance": "operator_asserted",
+ "source_boundary": {"kind": "none"}, "run_fingerprint": "…", "run_outcome": "active", "run_id": "…"}
 ```
 
-`lifecycle` agrees with `running`; see [operations.md](operations.md#lifecycle).
+`lifecycle` agrees with `running`; see [operations.md](operations.md#lifecycle). Consumption fields follow [ADR 0014](adr/0014-consumption-contracts.md).
 
 Checkpoint:
 
 ```json
-{"group_id": "orders", "durable_cursor": [{"I64": 9001}], "live_cursor": [{"I64": 9001}]}
+{"group_id": "orders", "durable_cursor": [{"I64": 9001}], "live_cursor": [{"I64": 9001}],
+ "discovery_frontier": [{"I64": 9420}], "consumption_mode": "best_effort", "run_fingerprint": "…"}
 ```
 
-A cursor is `null` at the start of the stream, otherwise an array of tagged values in order-by order: `I64` for integers and timestamps (microseconds for Postgres, milliseconds for MongoDB dates), `U64` for synthetic ids and Redis stream id parts, `Bytes` for text and binary keys. `live_cursor` is `null` when the group is not running and can lead `durable_cursor` by one checkpoint interval.
+A cursor is `null` at the start of the stream, otherwise an array of tagged values in order-by order: `I64` for integers and timestamps (microseconds for Postgres, milliseconds for MongoDB dates), `U64` for synthetic ids and Redis stream id parts, `Bytes` for text and binary keys. `live_cursor` is `null` when the group is not running and can lead `durable_cursor` by one checkpoint interval. `discovery_frontier` is the furthest ingested discovery position (defaults to the durable cursor for legacy checkpoints).
 
 ## Store backup
 

@@ -516,6 +516,8 @@ impl Client {
                     ordering_contract: ordering_contract.unwrap_or_default(),
                     connection_id,
                     source_spec,
+                    consumption_mode: None,
+                    source_boundary: None,
                 };
                 let v = self.post_json("/v1/groups", &body).await?;
                 self.print_value(&v, |v| {
@@ -547,11 +549,14 @@ impl Client {
                 let v = self.get_json(&format!("/v1/groups/{id}")).await?;
                 self.print_value(&v, |v| {
                     println!(
-                        "group={} running={} lifecycle={} records={}",
+                        "group={} running={} lifecycle={} records={} mode={} outcome={} fingerprint={}",
                         v["group_id"].as_str().unwrap_or("?"),
                         v["running"],
                         text(&v["lifecycle"]),
-                        v["total_records"]
+                        v["total_records"],
+                        text(&v["consumption_mode"]),
+                        text(&v["run_outcome"]),
+                        text(&v["run_fingerprint"]),
                     );
                 });
                 Ok(())
@@ -611,10 +616,12 @@ impl Client {
                     .await?;
                 self.print_value(&v, |v| {
                     println!(
-                        "group={} durable={} live={}",
+                        "group={} durable={} live={} frontier={} mode={}",
                         v["group_id"].as_str().unwrap_or("?"),
                         text(&v["durable_cursor"]),
-                        text(&v["live_cursor"])
+                        text(&v["live_cursor"]),
+                        text(&v["discovery_frontier"]),
+                        text(&v["consumption_mode"]),
                     );
                 });
                 Ok(())

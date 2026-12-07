@@ -69,7 +69,7 @@ pub async fn run(test: AdapterTest) -> Result<(), String> {
         return Err("records and payload bytes must be at least 1".into());
     }
     ident(&test.object)?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let seeded = Instant::now();
     let prepared = prepare(&test).await?;
     let seed_ms = seeded.elapsed().as_millis();
@@ -541,6 +541,82 @@ mod tests {
         url
     }
 
+    fn require_db() -> bool {
+        std::env::var("DIAVASI_REQUIRE_DB").as_deref() == Ok("1")
+    }
+
+    /// True when the backend is not reachable (URL set, daemon down).
+    fn unreachable_backend(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("connection refused")
+            || lower.contains("server selection timeout")
+            || lower.contains("failed to perform initial cluster metadata fetch")
+            || lower.contains("no available servers")
+            || lower.contains("timed out")
+            || lower.contains("os error 61")
+            || lower.contains("os error 111")
+    }
+
+    fn backend_addr(adapter: AdapterKind, test: &AdapterTest) -> String {
+        match adapter {
+            AdapterKind::Postgres => host_port_from_url(&test.database_url, 5432),
+            AdapterKind::Mongodb => host_port_from_url(&test.mongodb_url, 27017),
+            AdapterKind::Redis => host_port_from_url(&test.redis_url, 6379),
+            AdapterKind::Scylla => {
+                if test.scylla_url.contains(':') && !test.scylla_url.contains("://") {
+                    test.scylla_url.clone()
+                } else {
+                    host_port_from_url(&test.scylla_url, 9042)
+                }
+            }
+        }
+    }
+
+    fn host_port_from_url(url: &str, default_port: u16) -> String {
+        let rest = url
+            .split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or(url);
+        let authority = rest.rsplit('@').next().unwrap_or(rest);
+        if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    }
+
+    async fn backend_reachable(addr: &str) -> bool {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
+    async fn run_or_skip(label: &str, test: AdapterTest) {
+        let addr = backend_addr(test.adapter, &test);
+        if !backend_reachable(&addr).await {
+            if require_db() {
+                panic!("{label}: backend not reachable at {addr}");
+            }
+            eprintln!("skip {label}: backend not reachable at {addr}");
+            return;
+        }
+        match run(test).await {
+            Ok(()) => {}
+            Err(err) if !require_db() && unreachable_backend(&err) => {
+                eprintln!("skip {label}: backend unreachable ({err})");
+            }
+            Err(err) => panic!("{label}: {err}"),
+        }
+    }
+
     fn sample(adapter: AdapterKind, object: &str) -> AdapterTest {
         AdapterTest {
             adapter,
@@ -573,9 +649,7 @@ mod tests {
             return;
         }
         let object = format!("dt_pg_{}", std::process::id());
-        run(sample(AdapterKind::Postgres, &object))
-            .await
-            .expect("postgres");
+        run_or_skip("postgres", sample(AdapterKind::Postgres, &object)).await;
     }
 
     #[tokio::test]
@@ -584,9 +658,7 @@ mod tests {
             return;
         }
         let object = format!("dt_mg_{}", std::process::id());
-        run(sample(AdapterKind::Mongodb, &object))
-            .await
-            .expect("mongodb");
+        run_or_skip("mongodb", sample(AdapterKind::Mongodb, &object)).await;
     }
 
     #[tokio::test]
@@ -595,9 +667,7 @@ mod tests {
             return;
         }
         let object = format!("dt_rd_{}", std::process::id());
-        run(sample(AdapterKind::Redis, &object))
-            .await
-            .expect("redis");
+        run_or_skip("redis", sample(AdapterKind::Redis, &object)).await;
     }
 
     #[tokio::test]
@@ -606,8 +676,6 @@ mod tests {
             return;
         }
         let object = format!("dt_sy_{}", std::process::id());
-        run(sample(AdapterKind::Scylla, &object))
-            .await
-            .expect("scylla");
+        run_or_skip("scylla", sample(AdapterKind::Scylla, &object)).await;
     }
 }

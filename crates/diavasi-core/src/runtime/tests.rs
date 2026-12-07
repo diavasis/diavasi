@@ -890,19 +890,21 @@ impl StateStore for CountingStore {
         &self,
         group: &crate::store::GroupRecord,
         cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
     ) -> crate::store::StoreResult<()> {
         self.writes.fetch_add(1, AtomicOrdering::SeqCst);
-        self.inner.commit_progress(group, cursor)
+        self.inner.commit_progress(group, cursor, frontier)
     }
     fn commit_progress_with_hook(
         &self,
         group: &crate::store::GroupRecord,
         cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
         before_commit: &dyn Fn() -> crate::store::StoreResult<()>,
     ) -> crate::store::StoreResult<()> {
         self.writes.fetch_add(1, AtomicOrdering::SeqCst);
         self.inner
-            .commit_progress_with_hook(group, cursor, before_commit)
+            .commit_progress_with_hook(group, cursor, frontier, before_commit)
     }
 }
 

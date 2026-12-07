@@ -183,6 +183,8 @@ impl Lab {
                 ordering_contract: "mongodb-find-keyset".into(),
                 connection_id: Some(self.connection_id.clone()),
                 source_spec: Some(spec),
+                consumption_mode: None,
+                source_boundary: None,
             })
             .await
             .unwrap();
@@ -318,6 +320,8 @@ async fn unsupported_kind_is_rejected_before_connect() {
             ordering_contract: "redis".into(),
             connection_id: Some("r".into()),
             source_spec: Some(serde_json::json!({"collection": "docs"})),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -972,6 +976,8 @@ async fn unsafe_contract_requires_acknowledgement() {
             ordering_contract: "mongodb-find-keyset".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(spec.clone()),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -990,6 +996,8 @@ async fn unsafe_contract_requires_acknowledgement() {
             ordering_contract: "mongodb-find-keyset".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(ack),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap();
@@ -1121,6 +1129,8 @@ async fn missing_collection_is_rejected() {
             ordering_contract: "mongodb-find-keyset".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(serde_json::json!({"collection": "nope"})),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -1171,6 +1181,8 @@ async fn try_group(
             ordering_contract: "mongodb-find-keyset".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(spec),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .map(|_| ())

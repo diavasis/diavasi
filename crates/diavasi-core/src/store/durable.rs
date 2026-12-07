@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreResult, GroupConfig, GroupEngine, GroupId,
-    GroupSnapshot, LogicalCursor,
+    GroupSnapshot, LogicalCursor, RunMeta,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
@@ -47,6 +47,7 @@ pub struct DurableGroup<S: StateStore> {
     ordering_contract: String,
     connection_id: Option<String>,
     source_spec: Option<serde_json::Value>,
+    run: RunMeta,
     crash: CrashHook,
     /// The committed cursor as last written to the store.
     persisted: LogicalCursor,
@@ -70,8 +71,48 @@ impl<S: StateStore> DurableGroup<S> {
         connection_id: Option<String>,
         source_spec: Option<serde_json::Value>,
     ) -> StoreResult<Self> {
+        Self::create_with_run(
+            store,
+            config,
+            ordering_contract,
+            connection_id,
+            source_spec,
+            None,
+        )
+    }
+
+    /// Create a group with explicit consumption run metadata.
+    pub fn create_with_run(
+        store: Arc<S>,
+        config: GroupConfig,
+        ordering_contract: impl Into<String>,
+        connection_id: Option<String>,
+        source_spec: Option<serde_json::Value>,
+        run: Option<RunMeta>,
+    ) -> StoreResult<Self> {
         let ordering_contract = ordering_contract.into();
         let engine = GroupEngine::new(config)?;
+        let run = match run {
+            Some(run) => run,
+            None => {
+                let kind = match &connection_id {
+                    None => "synthetic".to_string(),
+                    Some(cid) => store
+                        .get_connection(cid)?
+                        .map(|c| c.kind)
+                        .unwrap_or_else(|| "unknown".into()),
+                };
+                // Direct DurableGroup::create paths stay continuous best-effort;
+                // sealed finite boundaries come from validated control-plane creates.
+                RunMeta::legacy_best_effort(
+                    engine.config().group_id.as_str(),
+                    &kind,
+                    connection_id.as_deref(),
+                    source_spec.as_ref(),
+                    crate::core::SourceBoundary::None,
+                )
+            }
+        };
         let group = GroupRecord {
             config: engine.config().clone(),
             lifecycle: engine.lifecycle(),
@@ -79,6 +120,7 @@ impl<S: StateStore> DurableGroup<S> {
             ordering_contract: ordering_contract.clone(),
             connection_id: connection_id.clone(),
             source_spec: source_spec.clone(),
+            run: Some(run.clone()),
         };
         store.insert_group(&group, &None)?;
         Ok(Self {
@@ -87,6 +129,7 @@ impl<S: StateStore> DurableGroup<S> {
             ordering_contract,
             connection_id,
             source_spec,
+            run,
             crash: no_crash(),
             persisted: None,
         })
@@ -106,15 +149,27 @@ impl<S: StateStore> DurableGroup<S> {
             next_batch_id: group.next_batch_id,
         };
         let engine = GroupEngine::recover_from(snapshot)?;
+        let run = group.run_or_legacy();
         Ok(Self {
             engine,
             store,
             ordering_contract: group.ordering_contract,
             connection_id: group.connection_id,
             source_spec: group.source_spec,
+            run,
             crash: no_crash(),
             persisted,
         })
+    }
+
+    /// Consumption run metadata.
+    pub fn run(&self) -> &RunMeta {
+        &self.run
+    }
+
+    /// Replace run metadata (outcome transitions) and persist on next snapshot.
+    pub fn set_run(&mut self, run: RunMeta) {
+        self.run = run;
     }
 
     /// The same group with `hook` installed. See [`CrashHook`].
@@ -214,13 +269,15 @@ impl<S: StateStore> DurableGroup<S> {
             return Ok(false);
         }
         let cursor = self.engine.committed_cursor().clone();
+        let frontier = self.engine.fetched_cursor().clone();
         check_crash(&self.crash, CrashPoint::BeforeCheckpointCompute)?;
         let group = self.current_group_record();
         check_crash(&self.crash, CrashPoint::BeforeTxnBegin)?;
         let crash = Arc::clone(&self.crash);
-        self.store.commit_progress_with_hook(&group, &cursor, &|| {
-            check_crash(&crash, CrashPoint::BeforeTxnCommit)
-        })?;
+        self.store
+            .commit_progress_with_hook(&group, &cursor, &frontier, &|| {
+                check_crash(&crash, CrashPoint::BeforeTxnCommit)
+            })?;
         self.persisted = cursor;
         check_crash(&self.crash, CrashPoint::AfterTxnCommit)?;
         Ok(true)
@@ -231,7 +288,8 @@ impl<S: StateStore> DurableGroup<S> {
     pub fn snapshot_to_store(&mut self) -> StoreResult<()> {
         let group = self.current_group_record();
         let cursor = self.engine.committed_cursor().clone();
-        self.store.commit_progress(&group, &cursor)?;
+        let frontier = self.engine.fetched_cursor().clone();
+        self.store.commit_progress(&group, &cursor, &frontier)?;
         self.persisted = cursor;
         Ok(())
     }
@@ -245,6 +303,7 @@ impl<S: StateStore> DurableGroup<S> {
             ordering_contract: self.ordering_contract.clone(),
             connection_id: self.connection_id.clone(),
             source_spec: self.source_spec.clone(),
+            run: Some(self.run.clone()),
         }
     }
 

@@ -19,6 +19,10 @@ Delivery stays at-least-once. Unacked rows are read again after a crash. The dat
 - When `user` is set, the sealed secret is the password (`username` is accepted from older connections). When it is omitted, the client does not authenticate. `tls` is `disable` or `require`. `port` defaults to `9042`.
 - Key columns are integers, timestamps, dates, booleans, text, blobs, or uuids. `double`, `decimal`, collections, and user types are not key columns.
 
+## Consumption modes (v0.14)
+
+See [ADR 0014](../adr/0014-consumption-contracts.md). Defaults and offered modes follow the adapter inventory in that ADR. `reconciled` is rejected.
+
 ## Limitation
 
 This is not a CDC reader and it is not a secondary-index reader.

@@ -118,6 +118,22 @@ proptest! {
                 last_committed = committed;
             }
 
+            // Discovery frontier (fetched) never lags the committed cursor.
+            match (engine.fetched_cursor(), engine.committed_cursor()) {
+                (Some(fetched), Some(committed)) => {
+                    prop_assert!(
+                        fetched >= committed,
+                        "frontier lagged committed checkpoint"
+                    );
+                }
+                (None, Some(_)) => {
+                    return Err(TestCaseError::fail(
+                        "committed without a discovery frontier",
+                    ));
+                }
+                _ => {}
+            }
+
             // Buffer never exceeds caps.
             prop_assert!(engine.buffer_len() <= engine.config().max_buffer_records);
             prop_assert!(engine.buffer_bytes() <= engine.config().max_buffer_bytes);

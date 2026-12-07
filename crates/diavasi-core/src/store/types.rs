@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::core::{GroupConfig, GroupId, GroupLifecycle, LogicalCursor};
+use crate::core::{
+    DiscoveryFrontier, GroupConfig, GroupId, GroupLifecycle, LogicalCursor, RunMeta,
+};
 
 /// Ciphertext plus nonce for a sealed connection secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,10 @@ pub struct GroupRecord {
     /// Adapter query contract. Absent for synthetic groups.
     #[serde(default)]
     pub source_spec: Option<serde_json::Value>,
+    /// Consumption run identity (mode, boundary, fingerprint, outcome).
+    /// Absent in schema v1 JSON; filled by migration or create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunMeta>,
 }
 
 impl GroupRecord {
@@ -49,10 +55,53 @@ impl GroupRecord {
     pub fn group_id(&self) -> &GroupId {
         &self.config.group_id
     }
+
+    /// Effective run metadata, using legacy best-effort defaults when absent.
+    pub fn run_or_legacy(&self) -> RunMeta {
+        self.run.clone().unwrap_or_else(|| {
+            let kind = if self.connection_id.is_some() {
+                "unknown"
+            } else {
+                "synthetic"
+            };
+            RunMeta::legacy_best_effort(
+                self.config.group_id.as_str(),
+                kind,
+                self.connection_id.as_deref(),
+                self.source_spec.as_ref(),
+                crate::core::SourceBoundary::None,
+            )
+        })
+    }
 }
 
 /// Checkpoint payload stored under a group id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckpointRecord {
     pub cursor: LogicalCursor,
+    /// Furthest ingested discovery position; defaults to `cursor` for v1 rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_frontier: Option<DiscoveryFrontier>,
+}
+
+impl CheckpointRecord {
+    pub(crate) fn new(cursor: LogicalCursor) -> Self {
+        Self {
+            discovery_frontier: Some(cursor.clone()),
+            cursor,
+        }
+    }
+
+    pub(crate) fn with_frontier(cursor: LogicalCursor, frontier: LogicalCursor) -> Self {
+        Self {
+            discovery_frontier: Some(frontier),
+            cursor,
+        }
+    }
+
+    pub(crate) fn frontier(&self) -> DiscoveryFrontier {
+        self.discovery_frontier
+            .clone()
+            .unwrap_or_else(|| self.cursor.clone())
+    }
 }

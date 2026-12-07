@@ -193,6 +193,8 @@ impl Lab {
                 ordering_contract: "scylla-partition".into(),
                 connection_id: Some(self.connection_id.clone()),
                 source_spec: Some(spec),
+                consumption_mode: None,
+                source_boundary: None,
             })
             .await
             .unwrap();
@@ -476,6 +478,8 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             ordering_contract: "scylla-partition".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(missing),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -508,6 +512,8 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             ordering_contract: "scylla-partition".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(partial),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -540,6 +546,8 @@ async fn missing_table_and_bad_keys_fail_at_create() {
             ordering_contract: "scylla-partition".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(doubles),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -646,7 +654,7 @@ async fn data_plane_consumes_partition_rows() {
     }
     lab.group("g", lab.partition_spec(0, serde_json::json!({})), 4)
         .await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (ca, cert, key) = generate_self_signed(&[]).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
