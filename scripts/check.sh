@@ -1,13 +1,34 @@
 #!/usr/bin/env bash
 # Format, lint, docs, test, license check, and coverage.
-# Uses DATABASE_URL, MONGODB_URL, REDIS_URL, and SCYLLA_URL when set.
-# Otherwise the Compose Postgres on port 5433, MongoDB on port 27017, Redis
-# on port 6379, and ScyllaDB on port 9042, so the adapter tests run and show
-# up in coverage.
+#
+# Starts docker compose (Postgres 5433, MongoDB 27017, Redis 6379, Scylla 9042)
+# unless DIAVASI_SKIP_COMPOSE=1. Keeps DATABASE_URL / MONGODB_URL / REDIS_URL /
+# SCYLLA_URL when already set; otherwise uses the Compose defaults so adapter
+# tests run and show up in coverage.
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+ensure_databases() {
+  if [[ "${DIAVASI_SKIP_COMPOSE:-}" == "1" ]]; then
+    echo "==> docker compose (skipped: DIAVASI_SKIP_COMPOSE=1)"
+    return
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "error: docker is required for adapter tests (or set DIAVASI_SKIP_COMPOSE=1 with reachable DB URLs)" >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "error: Docker is not running; start Docker Desktop (or set DIAVASI_SKIP_COMPOSE=1 with reachable DB URLs)" >&2
+    exit 1
+  fi
+  echo "==> docker compose up --wait"
+  # Healthchecks in docker-compose.yml gate --wait (Scylla can take ~1 min).
+  docker compose up -d --wait
+}
+
+ensure_databases
 
 if [[ -z "${DATABASE_URL:-}" ]]; then
   export DATABASE_URL="postgres://diavasi:diavasi@127.0.0.1:5433/diavasi"
@@ -25,7 +46,7 @@ if [[ -z "${SCYLLA_URL:-}" ]]; then
   export SCYLLA_URL="127.0.0.1:9042"
 fi
 
-# Database tests fail instead of skipping when a URL is missing.
+# Database tests fail instead of skipping when a URL is missing or a backend is down.
 export DIAVASI_REQUIRE_DB=1
 
 # Library line coverage stays near 88% when the Postgres adapter tests run.
@@ -50,7 +71,11 @@ echo "==> deny"
 cargo deny check
 
 echo "==> coverage"
+# Exclude the e2e bench package from the report merge. Its instrumented binary
+# still shares dep coverage maps (tracing/rand) with test binaries and only adds
+# llvm-cov "mismatched data" noise; its sources are already filename-ignored.
 cargo llvm-cov --workspace --all-features \
+  --exclude-from-report diavasi-bench \
   --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench' \
   --summary-only \
   --fail-under-lines "$min_line_coverage"

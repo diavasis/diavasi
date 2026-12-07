@@ -195,7 +195,7 @@ js_consume() {
   (cd "$sdk_root/diavasi-js" && node examples/consume.js "$@")
 }
 java_consume() {
-  "$sdk_root/diavasi-java/build/install/diavasi-data/bin/diavasi-data" "$@"
+  "$sdk_root/diavasi-java/build/install/diavasi-client/bin/diavasi-client" "$@"
 }
 csharp_consume() {
   dotnet run --project "$sdk_root/diavasi-dotnet/samples/Consume/Consume.csproj" -c Release --no-build -- "$@"
@@ -204,7 +204,7 @@ csharp_consume() {
 py=python3
 python -m pip install -q -r "$sdk_root/diavasi-python/requirements.txt"
 export PYTHONPATH="$sdk_root/diavasi-python${PYTHONPATH:+:$PYTHONPATH}"
-run_sdk python "$py" -m diavasi_data
+run_sdk python "$py" -m diavasi_client
 create_group python-lib
 (cd "$sdk_root/diavasi-python" && DIAVASI_GROUP=python-lib PYTHONPATH=. "$py" -m unittest test_consume.py)
 
@@ -232,7 +232,7 @@ fi
 if require node javascript; then
   (cd "$sdk_root/diavasi-js" && npm install)
   create_group js-lib
-  (cd "$sdk_root/diavasi-js" && DIAVASI_GROUP=js-lib node --test)
+  (cd "$sdk_root/diavasi-js" && DIAVASI_GROUP=js-lib npm run test:integration)
   run_sdk js js_consume
 fi
 
@@ -244,7 +244,7 @@ fi
 
 if require dotnet csharp; then
   create_group csharp-lib
-  DIAVASI_GROUP=csharp-lib dotnet test "$sdk_root/diavasi-dotnet/Diavasi.Data.Tests/Diavasi.Data.Tests.csproj" -c Release
+  DIAVASI_GROUP=csharp-lib dotnet test "$sdk_root/diavasi-dotnet/Diavasi.Client.Tests/Diavasi.Client.Tests.csproj" -c Release
   dotnet build "$sdk_root/diavasi-dotnet/samples/Consume/Consume.csproj" -c Release
   run_sdk csharp csharp_consume
 fi

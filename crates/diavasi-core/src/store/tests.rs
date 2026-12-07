@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-use crate::core::{BatchId, ConsumerId, CoreError, GroupConfig, GroupId, OrderingValue};
+use crate::core::{
+    BatchId, ConsumerId, ConsumptionMode, CoreError, GroupConfig, GroupId, GroupLifecycle,
+    OrderingValue, SourceBoundary,
+};
 use crate::store::crash::{CrashAction, CrashPoint};
 use crate::store::crypto::{StoreKey, open_secret, seal_secret};
 use crate::store::durable::DurableGroup;
@@ -77,10 +80,10 @@ fn schema_open_reopen_idempotent() {
     let path = dir.path().join("diavasi.redb");
     {
         let store = RedbStore::create(&path).unwrap();
-        assert_eq!(store.schema_version(), 1);
+        assert_eq!(store.schema_version(), 2);
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 1);
+    assert_eq!(store.schema_version(), 2);
     assert!(store.list_groups().unwrap().is_empty());
 }
 
@@ -127,6 +130,7 @@ fn group_and_checkpoint_round_trip() {
         ordering_contract: "synthetic-u64".into(),
         connection_id: None,
         source_spec: None,
+        run: None,
     };
     store.put_group(&group).unwrap();
     let cursor = Some(OrderingValue::single_u64(4));
@@ -449,6 +453,7 @@ fn list_connections_and_groups_sorted() {
                 ordering_contract: "synthetic-u64".into(),
                 connection_id: None,
                 source_spec: None,
+                run: None,
             })
             .unwrap();
     }
@@ -478,6 +483,7 @@ fn missing_gets_and_delete_group_clears_checkpoint() {
             ordering_contract: "synthetic-u64".into(),
             connection_id: None,
             source_spec: None,
+            run: None,
         })
         .unwrap();
     store
@@ -500,12 +506,13 @@ fn commit_progress_updates_group_and_cursor_atomically() {
         ordering_contract: "synthetic-u64".into(),
         connection_id: None,
         source_spec: None,
+        run: None,
     };
     store.put_group(&group).unwrap();
     group.next_batch_id = 9;
     group.lifecycle = crate::core::GroupLifecycle::Draining;
     let cursor = Some(OrderingValue::single_u64(3));
-    store.commit_progress(&group, &cursor).unwrap();
+    store.commit_progress(&group, &cursor, &cursor).unwrap();
     let loaded = store.get_group(&config.group_id).unwrap().unwrap();
     assert_eq!(loaded.next_batch_id, 9);
     assert_eq!(loaded.lifecycle, crate::core::GroupLifecycle::Draining);
@@ -537,6 +544,7 @@ fn connection_and_group_overwrite() {
         ordering_contract: "v1".into(),
         connection_id: None,
         source_spec: None,
+        run: None,
     };
     store.put_group(&group).unwrap();
     group.ordering_contract = "v2".into();
@@ -580,7 +588,7 @@ fn schema_version_too_new_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 99,
-                supported: 1
+                supported: 2
             }
         ),
         "{err:?}"
@@ -614,11 +622,75 @@ fn schema_version_too_old_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 0,
-                supported: 1
+                supported: 2
             }
         ),
         "{err:?}"
     );
+}
+
+#[test]
+fn schema_v1_migrates_to_v2_preserving_cursor() {
+    use crate::core::{ConsumptionMode, GuaranteeProvenance, SourceBoundary};
+    use crate::store::types::CheckpointRecord;
+    use ::redb::{Database, TableDefinition};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diavasi.redb");
+    {
+        let _ = RedbStore::create(&path).unwrap();
+    }
+    // Downgrade to v1 and strip run metadata to simulate a legacy store.
+    {
+        const META: TableDefinition<'_, &str, u32> = TableDefinition::new("meta");
+        const GROUPS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("groups");
+        const CHECKPOINTS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("checkpoints");
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META).unwrap();
+            meta.insert("schema_version", 1u32).unwrap();
+            let mut groups = txn.open_table(GROUPS).unwrap();
+            let group = GroupRecord {
+                config: cfg("legacy-g", 10, 8, 2),
+                lifecycle: crate::core::GroupLifecycle::Stopped,
+                next_batch_id: 4,
+                ordering_contract: "synthetic-u64".into(),
+                connection_id: None,
+                source_spec: None,
+                run: None,
+            };
+            let bytes = serde_json::to_vec(&group).unwrap();
+            groups.insert("legacy-g", bytes.as_slice()).unwrap();
+            let mut checkpoints = txn.open_table(CHECKPOINTS).unwrap();
+            let cursor = Some(OrderingValue::single_u64(3));
+            let ck = CheckpointRecord {
+                cursor: cursor.clone(),
+                discovery_frontier: None,
+            };
+            let ck_bytes = serde_json::to_vec(&ck).unwrap();
+            checkpoints.insert("legacy-g", ck_bytes.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let store = RedbStore::open(&path).unwrap();
+    assert_eq!(store.schema_version(), 2);
+    let group = store
+        .get_group(&GroupId::new("legacy-g").unwrap())
+        .unwrap()
+        .unwrap();
+    let run = group.run.expect("migration fills run");
+    assert_eq!(run.mode, ConsumptionMode::BestEffort);
+    assert_eq!(run.provenance, GuaranteeProvenance::OperatorAsserted);
+    assert!(matches!(run.boundary, SourceBoundary::None));
+    let cursor = store
+        .load_checkpoint(&GroupId::new("legacy-g").unwrap())
+        .unwrap();
+    assert_eq!(cursor, Some(OrderingValue::single_u64(3)));
+    // Restart without progress loss.
+    let g = DurableGroup::open(Arc::new(store), &GroupId::new("legacy-g").unwrap()).unwrap();
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(3)));
+    assert_eq!(g.engine().lifecycle(), crate::core::GroupLifecycle::Running);
 }
 
 #[test]
@@ -809,4 +881,120 @@ fn backup_copies_everything_and_never_overwrites() {
     let conn = copy.get_connection("c1").unwrap().unwrap();
     assert_eq!(open_secret(&key, &conn.sealed_secret).unwrap(), b"pw");
     assert!(store.backup_to(&path).is_err(), "backup overwrote a file");
+}
+
+#[test]
+fn group_record_run_or_legacy_defaults() {
+    let synthetic = GroupRecord {
+        config: cfg("legacy-syn", 1, 1, 1),
+        lifecycle: GroupLifecycle::Stopped,
+        next_batch_id: 1,
+        ordering_contract: "synthetic-u64".into(),
+        connection_id: None,
+        source_spec: None,
+        run: None,
+    };
+    let syn_run = synthetic.run_or_legacy();
+    assert_eq!(syn_run.mode, ConsumptionMode::BestEffort);
+    assert_eq!(syn_run.boundary, SourceBoundary::None);
+    assert!(syn_run.run_id.starts_with("legacy-"));
+
+    let connected = GroupRecord {
+        connection_id: Some("pg".into()),
+        source_spec: Some(serde_json::json!({"table": "t"})),
+        ..synthetic
+    };
+    let conn_run = connected.run_or_legacy();
+    assert_eq!(conn_run.mode, ConsumptionMode::BestEffort);
+    assert_ne!(conn_run.fingerprint, syn_run.fingerprint);
+}
+
+#[test]
+fn store_error_from_redb_variants() {
+    let _: StoreError = redb::DatabaseError::DatabaseAlreadyOpen.into();
+    let _: StoreError = redb::TransactionError::Storage(redb::StorageError::PreviousIo).into();
+    let _: StoreError = redb::TableError::TableDoesNotExist("t".into()).into();
+    let _: StoreError = redb::StorageError::PreviousIo.into();
+    let _: StoreError = redb::CommitError::Storage(redb::StorageError::PreviousIo).into();
+}
+
+#[test]
+fn crash_point_display_and_trait_defaults() {
+    assert_eq!(CrashPoint::BeforeTxnCommit.to_string(), "BeforeTxnCommit");
+
+    struct DefaultsOnly;
+    impl StateStore for DefaultsOnly {
+        fn schema_version(&self) -> u32 {
+            2
+        }
+        fn put_connection(&self, _: &ConnectionRecord) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn get_connection(&self, _: &str) -> Result<Option<ConnectionRecord>, StoreError> {
+            Ok(None)
+        }
+        fn list_connections(&self) -> Result<Vec<ConnectionRecord>, StoreError> {
+            Ok(vec![])
+        }
+        fn delete_connection(&self, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn put_group(&self, _: &GroupRecord) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn insert_group(
+            &self,
+            _: &GroupRecord,
+            _: &crate::core::LogicalCursor,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn get_group(&self, _: &GroupId) -> Result<Option<GroupRecord>, StoreError> {
+            Ok(None)
+        }
+        fn list_groups(&self) -> Result<Vec<GroupRecord>, StoreError> {
+            Ok(vec![])
+        }
+        fn delete_group(&self, _: &GroupId) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn load_checkpoint(&self, _: &GroupId) -> Result<crate::core::LogicalCursor, StoreError> {
+            Ok(Some(OrderingValue::single_u64(3)))
+        }
+        fn commit_checkpoint(
+            &self,
+            _: &GroupId,
+            _: &crate::core::LogicalCursor,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn commit_progress(
+            &self,
+            _: &GroupRecord,
+            _: &crate::core::LogicalCursor,
+            _: &crate::core::LogicalCursor,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    let store = DefaultsOnly;
+    let gid = GroupId::new("g").unwrap();
+    assert_eq!(
+        store.load_discovery_frontier(&gid).unwrap(),
+        Some(OrderingValue::single_u64(3))
+    );
+    let group = GroupRecord {
+        config: cfg("g", 1, 1, 1),
+        lifecycle: GroupLifecycle::Stopped,
+        next_batch_id: 1,
+        ordering_contract: "synthetic-u64".into(),
+        connection_id: None,
+        source_spec: None,
+        run: None,
+    };
+    let cursor = Some(OrderingValue::single_u64(1));
+    store
+        .commit_progress_with_hook(&group, &cursor, &cursor, &|| Ok(()))
+        .unwrap();
 }

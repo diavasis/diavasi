@@ -76,7 +76,7 @@ async fn run(args: Args) -> Result<(), String> {
     if args.rows == 0 || args.consumers == 0 || args.groups == 0 || args.max_in_flight == 0 {
         return Err("rows, consumers, groups, and max-in-flight must be at least 1".into());
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

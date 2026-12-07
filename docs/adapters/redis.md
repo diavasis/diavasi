@@ -18,6 +18,10 @@ Delivery stays at-least-once. Unacked entries are read again after a crash. The 
 - Omitting `fields` sends every field. `fields` is an inclusion list. Values are UTF-8 strings. Duplicate field names keep the last value.
 - When `user` is set, the sealed secret is the password (`username` is accepted from older connections). When it is omitted, the client does not authenticate. `tls` is `disable` or `require`. `db` defaults to `0`.
 
+## Consumption modes (v0.14)
+
+See [ADR 0014](../adr/0014-consumption-contracts.md). Defaults and offered modes follow the adapter inventory in that ADR. `reconciled` is rejected.
+
 ## Limitation
 
 This is not a Redis Streams consumer-group replacement, and it is not a reader for hashes, lists, sets, or sorted sets.

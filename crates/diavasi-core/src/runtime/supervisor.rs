@@ -135,6 +135,7 @@ impl<S: StateStore + 'static> StartPlan<S> {
     pub async fn open(self) -> Result<OpenedGroup<S>, FailedStart> {
         let opened = async {
             let durable = DurableGroup::open(Arc::clone(&self.store), &self.id)?;
+            verify_run_fingerprint(self.store.as_ref(), &durable)?;
             let (adapter, source) = open_source(
                 self.store.as_ref(),
                 self.factory.as_ref(),
@@ -642,6 +643,30 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
 fn retry_delay(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(16);
     RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
+}
+
+fn verify_run_fingerprint<S: StateStore>(
+    store: &S,
+    durable: &DurableGroup<S>,
+) -> RuntimeResult<()> {
+    let group = store.get_group(durable.group_id())?.ok_or_else(|| {
+        RuntimeError::Store(StoreError::GroupNotFound(durable.group_id().to_string()))
+    })?;
+    let kind = match &group.connection_id {
+        None => "synthetic".to_string(),
+        Some(cid) => store
+            .get_connection(cid)?
+            .map(|c| c.kind)
+            .unwrap_or_else(|| "unknown".into()),
+    };
+    crate::core::contract_validate::assert_fingerprint_matches(
+        &kind,
+        group.connection_id.as_deref(),
+        group.source_spec.as_ref(),
+        durable.run(),
+    )
+    .map_err(|e| RuntimeError::Source(SourceError::Contract(e.0)))?;
+    Ok(())
 }
 
 async fn open_source<S: StateStore>(

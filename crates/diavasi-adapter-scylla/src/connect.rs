@@ -161,7 +161,7 @@ pub async fn connect(endpoint: &ScyllaEndpoint) -> Result<Session, String> {
         builder = builder.user(username, password);
     }
     if endpoint.tls {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder()

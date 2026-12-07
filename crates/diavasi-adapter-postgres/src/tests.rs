@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use diavasi::control::{ConnectionCreateRequest, ControlService, GroupCreateRequest};
 use diavasi::core::{
@@ -46,21 +46,26 @@ impl Drop for Cleanup {
         let table = self.table.clone();
         cleanup_blocking(move || async move {
             if let Ok(client) = connect(&endpoint).await {
+                // lock_timeout so an idle-in-transaction peer cannot block
+                // Drop (and therefore the whole test process) indefinitely.
                 let _ = client
-                    .batch_execute(&format!("DROP TABLE IF EXISTS {table}"))
+                    .batch_execute(&format!(
+                        "SET lock_timeout = '2s'; DROP TABLE IF EXISTS {table}"
+                    ))
                     .await;
             }
         });
     }
 }
 
-/// Run async cleanup to completion on its own thread and runtime. `Drop`
-/// runs as a test ends, when a task spawned on the test's runtime would never
-/// run and the table or stream would be left behind.
+/// Run async cleanup on its own thread and runtime, bounded so Drop cannot
+/// hang the suite. `Drop` runs as a test ends, when a task spawned on the
+/// test's runtime would never run and the table or stream would be left behind.
 fn cleanup_blocking<F>(work: impl FnOnce() -> F + Send + 'static)
 where
     F: std::future::Future<Output = ()>,
 {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let _ = std::thread::spawn(move || {
         if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -68,8 +73,9 @@ where
         {
             runtime.block_on(work());
         }
-    })
-    .join();
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.recv_timeout(Duration::from_secs(5));
 }
 
 struct Lab {
@@ -157,6 +163,8 @@ impl Lab {
                 ordering_contract: "postgres-keyset".into(),
                 connection_id: Some(format!("pg{n}")),
                 source_spec: Some(spec),
+                consumption_mode: None,
+                source_boundary: None,
             })
             .await
             .unwrap();
@@ -203,19 +211,46 @@ impl Lab {
 }
 
 async fn drain_i64(service: &ControlService, group: &str, consumer: &str) -> Vec<i64> {
+    drain_i64_deadline(service, group, consumer, None, Duration::from_secs(30)).await
+}
+
+/// Drain until idle, or until `want_at_least` ids are collected (whichever
+/// comes first for the stop condition: still requires idle only when the
+/// wanted count is already met or `want_at_least` is `None`).
+async fn drain_i64_deadline(
+    service: &ControlService,
+    group: &str,
+    consumer: &str,
+    want_at_least: Option<usize>,
+    deadline: Duration,
+) -> Vec<i64> {
     let gid = GroupId::new(group).unwrap();
-    let handle = service
-        .supervisor()
-        .lock()
-        .await
-        .get_handle(&gid)
-        .expect("running");
+    let handle = {
+        let supervisor = service.supervisor();
+        let sup = supervisor.lock().await;
+        sup.get_handle(&gid).expect("running").clone()
+    };
     let cid = ConsumerId::new(consumer).unwrap();
     handle.join(cid.clone()).await.unwrap();
     let mut ids = Vec::new();
     let mut idle = 0u32;
+    let started = Instant::now();
+    // Fetch pacing backs off to ~1s on empty reads; wait through a few cycles
+    // before declaring idle when we are not still expecting rows.
+    let idle_stop = 150u32;
     loop {
-        match handle.assign(&cid).await {
+        assert!(
+            started.elapsed() < deadline,
+            "drain of {group}/{consumer} exceeded {deadline:?} (got {ids:?})"
+        );
+        if want_at_least.is_some_and(|n| ids.len() >= n) {
+            // Have what we need; drain any immediate remainder then stop on idle.
+        }
+        // Time out each mailbox wait: a stuck owner never trips the loop deadline.
+        let assigned = tokio::time::timeout(Duration::from_secs(2), handle.assign(&cid))
+            .await
+            .unwrap_or_else(|_| panic!("assign timed out for {group}/{consumer}"));
+        match assigned {
             Ok(batch) => {
                 idle = 0;
                 for record in &batch.records {
@@ -224,12 +259,26 @@ async fn drain_i64(service: &ControlService, group: &str, consumer: &str) -> Vec
                         other => panic!("unexpected ordering {other:?}"),
                     }
                 }
-                handle.ack(batch.id).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), handle.ack(batch.id))
+                    .await
+                    .unwrap_or_else(|_| panic!("ack timed out for {group}/{consumer}"))
+                    .unwrap();
+                if want_at_least.is_some_and(|n| ids.len() >= n) {
+                    // Keep going briefly so a trailing empty fetch can settle.
+                }
             }
             Err(RuntimeError::Core(diavasi::core::CoreError::NoWork)) => {
                 idle += 1;
-                let stats = handle.buffer_stats().await.unwrap();
-                if stats.buffer_len == 0 && stats.inflight_len == 0 && idle > 30 {
+                let stats = tokio::time::timeout(Duration::from_secs(2), handle.buffer_stats())
+                    .await
+                    .unwrap_or_else(|_| panic!("buffer_stats timed out for {group}/{consumer}"))
+                    .unwrap();
+                let have_enough = want_at_least.is_none_or(|n| ids.len() >= n);
+                if stats.buffer_len == 0
+                    && stats.inflight_len == 0
+                    && have_enough
+                    && idle > idle_stop
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -238,6 +287,22 @@ async fn drain_i64(service: &ControlService, group: &str, consumer: &str) -> Vec
         }
     }
     ids
+}
+
+async fn leave_consumer(service: &ControlService, group: &str, consumer: &str) {
+    let gid = GroupId::new(group).unwrap();
+    let handle = {
+        let supervisor = service.supervisor();
+        let sup = supervisor.lock().await;
+        sup.get_handle(&gid).expect("running").clone()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.leave(&ConsumerId::new(consumer).unwrap()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("leave timed out for {group}/{consumer}"))
+    .unwrap();
 }
 
 fn int_order(column: &str, ty: &str) -> serde_json::Value {
@@ -746,6 +811,8 @@ async fn unsafe_contract_requires_acknowledgement() {
             ordering_contract: "postgres-keyset".into(),
             connection_id: Some(format!("pg{n}")),
             source_spec: Some(spec.clone()),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -764,6 +831,8 @@ async fn unsafe_contract_requires_acknowledgement() {
             ordering_contract: "postgres-keyset".into(),
             connection_id: Some(format!("pg{n}")),
             source_spec: Some(ack),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap();
@@ -1112,6 +1181,8 @@ async fn try_group(
             ordering_contract: "postgres-keyset".into(),
             connection_id: Some(format!("pg{n}")),
             source_spec: Some(spec),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .map(|_| ())
@@ -1191,4 +1262,129 @@ async fn regress_b14_filter_may_contain_double_dash_in_a_literal() {
         .expect("a literal containing -- was rejected");
     lab.service.start_group("g").await.unwrap();
     assert_eq!(drain_i64(&lab.service, "g", "c").await, vec![2]);
+}
+
+/// Late visibility: txn A allocates a lower key, B commits a higher key, the
+/// consumer advances past B, then A commits — best_effort omits A's row.
+///
+/// The open transaction runs on its own OS thread so the session is rolled
+/// back if the test times out (dropping the commit channel), and so cleanup
+/// `DROP TABLE` is not stuck behind an idle-in-transaction on the test runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_visibility_best_effort_omits_behind_cursor() {
+    let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
+        return;
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        lab.admin
+            .execute(
+                &format!("INSERT INTO {} (id, note) VALUES (1, 'seed')", lab.table),
+                &[],
+            )
+            .await
+            .unwrap();
+        let spec = lab.spec(int_order("id", "int8"), &["note"], None);
+        lab.group("late", spec, 1).await;
+        assert_eq!(
+            drain_i64_deadline(&lab.service, "late", "c0", Some(1), Duration::from_secs(10)).await,
+            vec![1]
+        );
+
+        let url = database_url().unwrap();
+        let table = lab.table.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<()>();
+        let late_txn = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("late-visibility runtime");
+            runtime.block_on(async move {
+                let (endpoint, _) = PgEndpoint::from_database_url(&url).unwrap();
+                let client = connect(&endpoint).await.expect("late-visibility session");
+                client.batch_execute("BEGIN").await.unwrap();
+                client
+                    .execute(
+                        &format!("INSERT INTO {table} (id, note) VALUES (0, 'late')"),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let _ = ready_tx.send(());
+                match commit_rx.await {
+                    Ok(()) => {
+                        let _ = client.batch_execute("COMMIT").await;
+                    }
+                    Err(_) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                    }
+                }
+            });
+        });
+        ready_rx.await.expect("late txn became ready");
+
+        lab.admin
+            .execute(
+                &format!("INSERT INTO {} (id, note) VALUES (2, 'ahead')", lab.table),
+                &[],
+            )
+            .await
+            .unwrap();
+        leave_consumer(&lab.service, "late", "c0").await;
+        // Do not stop on short idle: fetch pacing may have backed off to ~1s
+        // after the seed row, especially under llvm-cov.
+        let more =
+            drain_i64_deadline(&lab.service, "late", "c1", Some(1), Duration::from_secs(10)).await;
+        assert_eq!(more, vec![2], "consumer advanced past committed higher key");
+
+        let _ = commit_tx.send(());
+        late_txn.join().expect("late txn thread");
+        leave_consumer(&lab.service, "late", "c1").await;
+        let after =
+            drain_i64_deadline(&lab.service, "late", "c2", None, Duration::from_secs(10)).await;
+        assert!(
+            after.is_empty(),
+            "best_effort omits id=0 that became visible behind the frontier: {after:?}"
+        );
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "late_visibility_best_effort_omits_behind_cursor timed out"
+    );
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn monotonic_rejected_with_acknowledge_unsafe() {
+    let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
+        return;
+    };
+    let n = lab.table.rsplit('_').next().unwrap();
+    let mut spec = lab.spec(int_order("id", "int8"), &["note"], None);
+    spec.as_object_mut()
+        .unwrap()
+        .insert("acknowledge_unsafe".into(), serde_json::json!(true));
+    let err = lab
+        .service
+        .create_group(GroupCreateRequest {
+            group_id: "mono".into(),
+            total_records: 0,
+            payload_size: 0,
+            max_buffer_records: 64,
+            max_buffer_bytes: 1024 * 1024,
+            batch_max_records: 8,
+            batch_timeout_ms: 5_000,
+            ordering_contract: "postgres-keyset".into(),
+            connection_id: Some(format!("pg{n}")),
+            source_spec: Some(spec),
+            consumption_mode: Some(diavasi::core::ConsumptionMode::Monotonic),
+            source_boundary: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("acknowledge_unsafe") || err.to_string().contains("not supported"),
+        "{err}"
+    );
 }

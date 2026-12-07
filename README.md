@@ -111,7 +111,7 @@ The Compose file in Get started is the SDK demo. Database images, for when a gro
 | ScyllaDB | `scylladb/scylla:2026.1` | 9042      |
 
 
-Postgres is on 5433 so it does not collide with a local server on 5432. Start them with `docker compose up -d`.
+Postgres is on 5433 so it does not collide with a local server on 5432. `./scripts/check.sh` starts Compose for you; for ad-hoc use, `docker compose up -d`.
 
 ### Configuration
 
@@ -197,13 +197,13 @@ diavasi tui
 
 A consumer opens `DataPlane.Consume`, sends `Hello` version 1, joins a group, and yields batches. The caller acks by `batch_id`. The client stores no cursor and does not dedupe on `record_id`, because that field is 0 for Redis and for some Scylla keys. Dropping the stream is how unacked batches return. Reconnect with the same consumer id and the server replays them. If the old stream is still open, the new one takes it over: the old stream receives error 2 and closes.
 
-- [Python](https://github.com/diavasis/diavasi-python) 0.1.0, `pip install diavasi-data==0.1.0`
-- [Elixir](https://github.com/diavasis/diavasi-elixir) 0.1.0, Hex `{:diavasi, "~> 0.1.0"}`
+- [Python](https://github.com/diavasis/diavasi-python) 0.1.0, `pip install diavasi-client==0.1.0`
+- [Elixir](https://github.com/diavasis/diavasi-elixir) 0.1.0, Hex `{:diavasi_client, "~> 0.1.0"}`
 - [Rust](https://github.com/diavasis/diavasi-client) 0.1.0, crates.io `diavasi-client = "0.1.0"`
 - [Go](https://github.com/diavasis/diavasi-go) 0.1.0, `go get github.com/diavasis/diavasi-go@v0.1.0`
-- [JavaScript](https://github.com/diavasis/diavasi-js) 0.1.0, `npm install @diavasi/data@0.1.0`
-- [Java](https://github.com/diavasis/diavasi-java) 0.1.0, Maven `dev.diavasi:diavasi-data:0.1.0`
-- [C#](https://github.com/diavasis/diavasi-dotnet) 0.1.0, NuGet `Diavasi.Data`
+- [JavaScript](https://github.com/diavasis/diavasi-js) 0.1.0, `npm install @diavasi/client@0.1.0`
+- [Java](https://github.com/diavasis/diavasi-java) 0.1.0, Maven `io.github.diavasis:diavasi-client:0.1.0`
+- [C#](https://github.com/diavasis/diavasi-dotnet) 0.1.0, NuGet `Diavasi.Client`
 - [C](https://github.com/diavasis/diavasi-c) 0.1.0, git tag `v0.1.0`
 - [Zig](https://github.com/diavasis/diavasi-zig) 0.1.0, which calls the C library
 
@@ -251,9 +251,10 @@ Language, install, and the Compose profile for each SDK are in [clients/README.m
 | v0.11.0       | Thin SDKs (Elixir, Rust, Python, Go, JavaScript, Java, C#, C)                                                   | Done    |
 | v0.12.0       | Metrics, soak, operator diagnostics, and a ratatui client of the HTTP API (`diavasi tui`)                       | Done    |
 | v0.13.0       | One `diavasi` executable for the server and the admin commands. Library crate `diavasi-core`. Install from GitHub Releases, Homebrew, mise, asdf, and `ghcr.io/diavasis/diavasi` | Done    |
-| v0.14.0       | S3 adapter. Object key is the order; resume is `ListObjects` `StartAfter`                                       | Planned |
-| v0.15.0       | Reconciliation research (ADR only)                                                                              | Planned |
-| v0.16.0       | Tauri 2 app on the same HTTP API                                                                                | Planned |
+| v0.14.0       | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
+| v0.15.0       | Reconciliation research (ADR only); reserved `reconciled` mode                                                  | Planned |
+| v0.16.0       | S3 adapter. Object key is the order; resume is `ListObjects` `StartAfter`                                       | Planned |
+| v0.17.0       | Tauri 2 app on the same HTTP API                                                                                | Planned |
 
 
 Stage tutorials and reviews live under [docs/](docs/).
@@ -263,11 +264,10 @@ Stage tutorials and reviews live under [docs/](docs/).
 ### Building
 
 ```bash
-docker compose up -d
 ./scripts/check.sh
 ```
 
-The script runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs above so the adapter tests run. Line coverage must stay at or above 85%. The transport harness and the end-to-end bench are excluded from that number.
+The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 85%. The transport harness and the end-to-end bench are excluded from that number.
 
 `clients/scripts/compat.sh` starts a synthetic group, clones the client repositories at `v0.1.0`, and runs each SDK. CI runs that suite in the `sdks` job. `check`, `coverage`, and `deny` do not install those toolchains. Push the client repositories before that job can succeed.
 

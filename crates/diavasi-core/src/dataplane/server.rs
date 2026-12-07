@@ -69,7 +69,7 @@ pub async fn serve_dataplane_on(
     config: DataPlaneConfig,
     listener: tokio::net::TcpListener,
 ) -> Result<(), DataPlaneError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let identity = Identity::from_pem(&config.tls_cert_pem, &config.tls_key_pem);
     let addr = listener.local_addr().unwrap_or(config.bind);
     let svc = data_service(config);

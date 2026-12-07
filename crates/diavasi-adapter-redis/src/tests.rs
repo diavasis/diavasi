@@ -170,6 +170,8 @@ impl Lab {
                 ordering_contract: "redis-stream".into(),
                 connection_id: Some(self.connection_id.clone()),
                 source_spec: Some(spec),
+                consumption_mode: None,
+                source_boundary: None,
             })
             .await
             .unwrap();
@@ -247,6 +249,8 @@ async fn unsupported_kind_is_rejected_before_connect() {
             ordering_contract: "scylla".into(),
             connection_id: Some("s".into()),
             source_spec: Some(serde_json::json!({"stream": "events", "group": "g"})),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -402,6 +406,8 @@ async fn missing_stream_and_wrong_type_are_rejected() {
             ordering_contract: "redis-stream".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(missing),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();
@@ -421,6 +427,8 @@ async fn missing_stream_and_wrong_type_are_rejected() {
             ordering_contract: "redis-stream".into(),
             connection_id: Some(lab.connection_id.clone()),
             source_spec: Some(lab.spec(serde_json::json!({}))),
+            consumption_mode: None,
+            source_boundary: None,
         })
         .await
         .unwrap_err();

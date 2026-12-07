@@ -75,11 +75,9 @@ impl RedbStore {
                     });
                 }
                 if found < SCHEMA_VERSION {
-                    // No migration exists yet: version 1 is the first schema.
-                    return Err(StoreError::SchemaVersion {
-                        found,
-                        supported: SCHEMA_VERSION,
-                    });
+                    drop(meta);
+                    drop(txn);
+                    return self.migrate_schema(found);
                 }
             }
             None => {
@@ -89,6 +87,76 @@ impl RedbStore {
             }
         }
         Ok(())
+    }
+
+    /// Migrate an older on-disk schema up to [`SCHEMA_VERSION`].
+    fn migrate_schema(&self, from: u32) -> StoreResult<()> {
+        if from > SCHEMA_VERSION {
+            return Err(StoreError::SchemaVersion {
+                found: from,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if from == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if from == 0 {
+            return Err(StoreError::SchemaVersion {
+                found: from,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        // v1 -> v2: fill RunMeta defaults on groups; checkpoints keep cursor
+        // (discovery_frontier defaults on decode).
+        if from == 1 {
+            let txn = self.db.begin_write()?;
+            {
+                let connections = txn.open_table(CONNECTIONS)?;
+                let mut groups = txn.open_table(GROUPS)?;
+                let keys: Vec<String> = groups
+                    .iter()?
+                    .map(|item| item.map(|(k, _)| k.value().to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
+                for key in keys {
+                    let Some(v) = groups.get(key.as_str())? else {
+                        continue;
+                    };
+                    let mut rec: GroupRecord = Self::decode(v.value())?;
+                    if rec.run.is_none() {
+                        let kind = match &rec.connection_id {
+                            None => "synthetic".to_string(),
+                            Some(cid) => match connections.get(cid.as_str())? {
+                                Some(cv) => {
+                                    let conn: ConnectionRecord = Self::decode(cv.value())?;
+                                    conn.kind
+                                }
+                                None => "unknown".to_string(),
+                            },
+                        };
+                        rec.run = Some(crate::core::RunMeta::legacy_best_effort(
+                            rec.group_id().as_str(),
+                            &kind,
+                            rec.connection_id.as_deref(),
+                            rec.source_spec.as_ref(),
+                            crate::core::SourceBoundary::None,
+                        ));
+                        updates.push((key, Self::encode(&rec)?));
+                    }
+                }
+                for (key, bytes) in updates {
+                    groups.insert(key.as_str(), bytes.as_slice())?;
+                }
+                let mut meta = txn.open_table(META)?;
+                meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
+            }
+            txn.commit()?;
+            return Ok(());
+        }
+        Err(StoreError::SchemaVersion {
+            found: from,
+            supported: SCHEMA_VERSION,
+        })
     }
 
     /// Write a consistent copy of the store to `path`, which must not exist.
@@ -218,9 +286,7 @@ impl StateStore for RedbStore {
 
     fn insert_group(&self, group: &GroupRecord, cursor: &LogicalCursor) -> StoreResult<()> {
         let group_bytes = Self::encode(group)?;
-        let checkpoint_bytes = Self::encode(&CheckpointRecord {
-            cursor: cursor.clone(),
-        })?;
+        let checkpoint_bytes = Self::encode(&CheckpointRecord::new(cursor.clone()))?;
         let key = group.group_id().as_str();
         let txn = self.db.begin_write()?;
         {
@@ -281,10 +347,20 @@ impl StateStore for RedbStore {
         }
     }
 
+    fn load_discovery_frontier(&self, id: &GroupId) -> StoreResult<LogicalCursor> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(CHECKPOINTS)?;
+        match table.get(id.as_str())? {
+            Some(v) => {
+                let rec: CheckpointRecord = Self::decode(v.value())?;
+                Ok(rec.frontier())
+            }
+            None => Ok(None),
+        }
+    }
+
     fn commit_checkpoint(&self, id: &GroupId, cursor: &LogicalCursor) -> StoreResult<()> {
-        let bytes = Self::encode(&CheckpointRecord {
-            cursor: cursor.clone(),
-        })?;
+        let bytes = Self::encode(&CheckpointRecord::new(cursor.clone()))?;
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(CHECKPOINTS)?;
@@ -294,20 +370,27 @@ impl StateStore for RedbStore {
         Ok(())
     }
 
-    fn commit_progress(&self, group: &GroupRecord, cursor: &LogicalCursor) -> StoreResult<()> {
-        self.commit_progress_with_hook(group, cursor, &|| Ok(()))
+    fn commit_progress(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+    ) -> StoreResult<()> {
+        self.commit_progress_with_hook(group, cursor, frontier, &|| Ok(()))
     }
 
     fn commit_progress_with_hook(
         &self,
         group: &GroupRecord,
         cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
         before_commit: &dyn Fn() -> StoreResult<()>,
     ) -> StoreResult<()> {
         let group_bytes = Self::encode(group)?;
-        let checkpoint_bytes = Self::encode(&CheckpointRecord {
-            cursor: cursor.clone(),
-        })?;
+        let checkpoint_bytes = Self::encode(&CheckpointRecord::with_frontier(
+            cursor.clone(),
+            frontier.clone(),
+        ))?;
         let key = group.group_id().as_str();
         let txn = self.db.begin_write()?;
         {

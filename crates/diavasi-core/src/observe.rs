@@ -90,6 +90,8 @@ struct Inner {
     recovery_failures: IntCounterVec,
     stale_acks: IntCounterVec,
     contract_failures: IntCounterVec,
+    contract_validation_failures: IntCounterVec,
+    run_completions: IntCounterVec,
     disconnects: IntCounterVec,
     adapter_errors: IntCounterVec,
     scrape: Mutex<()>,
@@ -185,6 +187,16 @@ impl Observe {
             "Groups stopped because the source data broke its contract",
             &["group_id"],
         );
+        let contract_validation_failures = counter_vec(
+            "diavasi_contract_validation_failures_total",
+            "Create/open requests rejected for unsupported consumption contracts",
+            &["kind", "mode"],
+        );
+        let run_completions = counter_vec(
+            "diavasi_group_run_completions_total",
+            "Finite runs that reached a terminal run outcome",
+            &["outcome"],
+        );
         let disconnects = counter_vec(
             "diavasi_consumer_disconnects_total",
             "Consumer sessions that left or dropped",
@@ -215,6 +227,8 @@ impl Observe {
             recovery_failures.clone().boxed(),
             stale_acks.clone().boxed(),
             contract_failures.clone().boxed(),
+            contract_validation_failures.clone().boxed(),
+            run_completions.clone().boxed(),
             disconnects.clone().boxed(),
             adapter_errors.clone().boxed(),
         ] {
@@ -242,6 +256,8 @@ impl Observe {
                 recovery_failures,
                 stale_acks,
                 contract_failures,
+                contract_validation_failures,
+                run_completions,
                 disconnects,
                 adapter_errors,
                 scrape: Mutex::new(()),
@@ -347,6 +363,22 @@ impl Observe {
         self.inner
             .contract_failures
             .with_label_values(&[group])
+            .inc();
+    }
+
+    /// A create/open request was rejected for contract reasons.
+    pub fn record_contract_validation_failure(&self, kind: &str, mode: &str) {
+        self.inner
+            .contract_validation_failures
+            .with_label_values(&[kind, mode])
+            .inc();
+    }
+
+    /// A finite run reached a durable terminal outcome (`completed`, `exhausted`, …).
+    pub fn record_run_completion(&self, outcome: &str) {
+        self.inner
+            .run_completions
+            .with_label_values(&[outcome])
             .inc();
     }
 

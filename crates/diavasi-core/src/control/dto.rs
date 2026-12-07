@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{GroupConfig, GroupLifecycle, LogicalCursor};
+use crate::core::{
+    ConsumptionMode, GroupConfig, GroupLifecycle, GuaranteeProvenance, LogicalCursor, RunMeta,
+    RunOutcome, SourceBoundary,
+};
 
 /// `POST /v1/connections`.
 ///
@@ -82,6 +85,14 @@ pub struct GroupCreateRequest {
     /// Adapter source contract. Required when `connection_id` is set.
     #[serde(default)]
     pub source_spec: Option<serde_json::Value>,
+    /// Consumption mode. Omitting it means `best_effort` (legacy default).
+    #[serde(default)]
+    pub consumption_mode: Option<ConsumptionMode>,
+    /// Optional explicit source boundary. Synthetic groups with `total_records`
+    /// get a synthetic boundary automatically. Sealed adapter groups need
+    /// `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field.
+    #[serde(default)]
+    pub source_boundary: Option<SourceBoundary>,
 }
 
 /// A group as the API returns it. `lifecycle` agrees with `running`.
@@ -119,6 +130,24 @@ pub struct GroupView {
     pub next_batch_id: u64,
     /// True while the group's task runs.
     pub running: bool,
+    /// Effective consumption mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumption_mode: Option<ConsumptionMode>,
+    /// Why the mode is believed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarantee_provenance: Option<GuaranteeProvenance>,
+    /// Finite boundary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_boundary: Option<SourceBoundary>,
+    /// Run fingerprint (SHA-256 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_fingerprint: Option<String>,
+    /// Run outcome (`active`, `completed`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_outcome: Option<RunOutcome>,
+    /// Run id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// `GET /v1/groups/{id}/checkpoint`.
@@ -135,12 +164,31 @@ pub struct CheckpointView {
     /// The committed cursor in the running group, which can lead the stored
     /// one by up to one checkpoint interval. `null` when not running.
     pub live_cursor: Option<LogicalCursor>,
+    /// Discovery frontier (furthest ingested). Defaults to durable cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_frontier: Option<LogicalCursor>,
+    /// Effective consumption mode when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumption_mode: Option<ConsumptionMode>,
+    /// Run fingerprint when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_fingerprint: Option<String>,
+}
+
+/// Fill GroupView contract fields from run metadata.
+pub fn apply_run_to_view(view: &mut GroupView, run: &RunMeta) {
+    view.consumption_mode = Some(run.mode);
+    view.guarantee_provenance = Some(run.provenance);
+    view.source_boundary = Some(run.boundary.clone());
+    view.run_fingerprint = Some(run.fingerprint.clone());
+    view.run_outcome = Some(run.outcome);
+    view.run_id = Some(run.run_id.clone());
 }
 
 /// `GET /v1/status`.
 ///
 /// ```json
-/// {"version": "0.13.0", "schema_version": 1, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+/// {"version": "0.14.0", "schema_version": 2, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusView {

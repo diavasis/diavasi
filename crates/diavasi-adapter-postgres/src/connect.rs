@@ -139,7 +139,7 @@ pub(crate) fn error_chain(err: &tokio_postgres::Error) -> String {
 /// Open a connection. With TLS, the server certificate is verified against `ca_pem` or the public roots.
 pub async fn connect(endpoint: &PgEndpoint) -> Result<Client, String> {
     if endpoint.tls {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         match &endpoint.ca_pem {
             Some(pem) => {

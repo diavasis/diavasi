@@ -189,10 +189,16 @@ impl RecordSource for SyntheticSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::executor::block_on;
 
     #[test]
     fn fetch_and_resume() {
         let src = SyntheticSource::new(5, 4);
+        assert_eq!(src.total_records(), 5);
+        assert_eq!(src.payload_size(), 4);
+        assert!(src.record_at(0).is_none());
+        assert!(src.record_at(6).is_none());
+        assert!(src.fetch_after(&None, 0).is_empty());
         let batch = src.fetch_after(&None, 3);
         assert_eq!(batch.len(), 3);
         assert_eq!(batch[0].ordering, OrderingValue::single_u64(1));
@@ -200,5 +206,29 @@ mod tests {
         let rest = src.fetch_after(&after, 10);
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].ordering, OrderingValue::single_u64(4));
+        assert_eq!(src.resume(&after).len(), 2);
+        // Non-u64 cursor atoms fall back to the start of the stream.
+        let wide = Some(
+            OrderingValue::new(vec![
+                crate::core::OrderingAtom::I64(1),
+                crate::core::OrderingAtom::I64(2),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(src.fetch_after(&wide, 1).len(), 1);
+    }
+
+    #[test]
+    fn source_error_helpers_and_record_source_impl() {
+        let transient = SourceError::Transient("down".into());
+        assert!(transient.is_transient());
+        assert_eq!(transient.message(), "down");
+        let contract = SourceError::Contract("bad".into());
+        assert!(!contract.is_transient());
+        assert_eq!(contract.message(), "bad");
+
+        let mut src = SyntheticSource::new(2, 1);
+        let page = block_on(RecordSource::fetch_after(&mut src, &None, 10)).unwrap();
+        assert_eq!(page.len(), 2);
     }
 }

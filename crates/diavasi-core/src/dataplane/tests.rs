@@ -185,6 +185,8 @@ async fn start_plane_inner(
         ordering_contract: "synthetic-u64".into(),
         connection_id: None,
         source_spec: None,
+        consumption_mode: None,
+        source_boundary: None,
     })
     .await
     .unwrap();

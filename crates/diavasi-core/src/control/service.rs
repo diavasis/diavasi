@@ -341,12 +341,48 @@ impl ControlService {
                     .unwrap_or_default(),
             };
         }
-        let g = DurableGroup::create_with_source(
+        let kind = match &req.connection_id {
+            None => "synthetic".to_string(),
+            Some(cid) => self
+                .store
+                .get_connection(cid)?
+                .map(|c| c.kind)
+                .unwrap_or_else(|| "unknown".into()),
+        };
+        let mode = req
+            .consumption_mode
+            .unwrap_or(crate::core::ConsumptionMode::BestEffort);
+        let boundary = crate::core::contract_validate::resolve_boundary(
+            &kind,
+            req.total_records,
+            mode,
+            req.source_boundary.as_ref(),
+            req.source_spec.as_ref(),
+        )
+        .map_err(|e| ControlError::BadRequest(e.0))?;
+        let validated = crate::core::contract_validate::validate_contract(
+            &kind,
+            req.connection_id.as_deref(),
+            req.source_spec.as_ref(),
+            mode,
+            boundary,
+            &req.group_id,
+        )
+        .map_err(|e| {
+            // Best-effort metric; lock contention should not hide the 400.
+            if let Ok(sup) = self.supervisor.try_lock() {
+                sup.observe()
+                    .record_contract_validation_failure(&kind, mode.as_str());
+            }
+            ControlError::BadRequest(e.0)
+        })?;
+        let g = DurableGroup::create_with_run(
             Arc::clone(&self.store),
             config,
             req.ordering_contract.clone(),
             req.connection_id.clone(),
             req.source_spec.clone(),
+            Some(validated.run),
         )?;
         drop(g);
         self.group_view_from_store(&req.group_id, false)
@@ -581,6 +617,8 @@ impl ControlService {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
         let durable_cursor = self.store.load_checkpoint(&gid)?;
+        let discovery_frontier = Some(self.store.load_discovery_frontier(&gid)?);
+        let run = self.store.get_group(&gid)?.map(|g| g.run_or_legacy());
         let handle = self.supervisor.lock().await.get_handle(&gid);
         let live_cursor = match handle {
             Some(h) => Some(h.snapshot_cursor().await?),
@@ -590,6 +628,9 @@ impl ControlService {
             group_id: id.to_string(),
             durable_cursor,
             live_cursor,
+            discovery_frontier,
+            consumption_mode: run.as_ref().map(|r| r.mode),
+            run_fingerprint: run.map(|r| r.fingerprint),
         })
     }
 
@@ -677,7 +718,8 @@ fn view_lifecycle(stored: GroupLifecycle, presence: Presence) -> GroupLifecycle 
 }
 
 fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView {
-    GroupView {
+    let run = rec.run_or_legacy();
+    let mut view = GroupView {
         group_id: rec.group_id().as_str().to_string(),
         total_records: rec.config.total_records,
         payload_size: rec.config.payload_size,
@@ -690,7 +732,15 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView 
         lifecycle: view_lifecycle(rec.lifecycle, presence),
         next_batch_id: rec.next_batch_id,
         running: presence == Presence::Running,
-    }
+        consumption_mode: None,
+        guarantee_provenance: None,
+        source_boundary: None,
+        run_fingerprint: None,
+        run_outcome: None,
+        run_id: None,
+    };
+    super::dto::apply_run_to_view(&mut view, &run);
+    view
 }
 
 fn validate_connection_create(req: &ConnectionCreateRequest) -> ControlResult<()> {

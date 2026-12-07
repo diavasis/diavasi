@@ -39,13 +39,23 @@ pub trait StateStore: Send + Sync {
     /// The committed cursor of `id`. `None` at the start of the stream or for a missing group.
     fn load_checkpoint(&self, id: &GroupId) -> StoreResult<LogicalCursor>;
 
+    /// Discovery frontier for `id`, defaulting to the committed cursor when absent.
+    fn load_discovery_frontier(&self, id: &GroupId) -> StoreResult<LogicalCursor> {
+        self.load_checkpoint(id)
+    }
+
     /// Persist only the committed cursor (single write transaction).
     fn commit_checkpoint(&self, id: &GroupId, cursor: &LogicalCursor) -> StoreResult<()>;
 
-    /// Atomically persist group metadata and committed cursor. Fails with
-    /// [`StoreError::GroupNotFound`](super::StoreError::GroupNotFound) when
+    /// Atomically persist group metadata, committed cursor, and discovery frontier.
+    /// Fails with [`StoreError::GroupNotFound`](super::StoreError::GroupNotFound) when
     /// the group was deleted, so a running group cannot recreate it.
-    fn commit_progress(&self, group: &GroupRecord, cursor: &LogicalCursor) -> StoreResult<()>;
+    fn commit_progress(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+    ) -> StoreResult<()>;
 
     /// Like [`Self::commit_progress`], but invokes `before_commit` after staging writes
     /// and before the durability point (`txn.commit()`).
@@ -53,9 +63,10 @@ pub trait StateStore: Send + Sync {
         &self,
         group: &GroupRecord,
         cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
         before_commit: &dyn Fn() -> StoreResult<()>,
     ) -> StoreResult<()> {
         before_commit()?;
-        self.commit_progress(group, cursor)
+        self.commit_progress(group, cursor, frontier)
     }
 }
