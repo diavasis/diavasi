@@ -122,7 +122,7 @@ pub trait StateStore: Send + Sync {
         Ok(())
     }
 
-    /// List quarantine rows for a group.
+    /// List quarantine rows for a group, sorted by `identity_json`.
     fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
         let _ = group_id;
         Ok(vec![])

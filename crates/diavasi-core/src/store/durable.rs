@@ -854,18 +854,6 @@ impl<S: StateStore> DurableGroup<S> {
         Ok(removed)
     }
 
-    /// Record identities observed outside the lookback window (not discovered).
-    pub fn note_late_beyond_window(&mut self, n: u64) -> StoreResult<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        let gid = self.group_id().clone();
-        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
-        epoch.late_beyond_window = epoch.late_beyond_window.saturating_add(n);
-        self.store.put_reconcile_epoch(&gid, &epoch)?;
-        Ok(())
-    }
-
     /// Current reconcile epoch, if any.
     ///
     /// # Errors

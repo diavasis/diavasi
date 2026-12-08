@@ -177,7 +177,8 @@ where
         .run()
         .reconcile
         .as_ref()
-        .map(|p| Duration::from_millis(p.scan_interval_ms.max(100)));
+        .filter(|p| p.scan_interval_ms > 0)
+        .map(|p| Duration::from_millis(p.scan_interval_ms));
     let reconcile_tick = reconcile_interval
         .map(|period| spawn_ticker(tx.clone(), period, || RuntimeCommand::ReconcileTick));
     let (fetch_requests, fetch_task) = match source {

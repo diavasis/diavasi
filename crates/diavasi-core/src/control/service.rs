@@ -620,8 +620,7 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let mut entries = self.store.list_quarantine(&gid)?;
-        entries.sort_by(|a, b| a.identity_json.cmp(&b.identity_json));
+        let entries = self.store.list_quarantine(&gid)?;
         Ok(QuarantineListView {
             group_id: id.to_string(),
             entries,

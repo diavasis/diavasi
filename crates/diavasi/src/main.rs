@@ -38,6 +38,27 @@ enum OutputFormat {
     Json,
 }
 
+/// CLI names for [`diavasi::core::ConsumptionMode`].
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ConsumptionModeArg {
+    #[value(name = "best_effort")]
+    BestEffort,
+    Monotonic,
+    Sealed,
+    Reconciled,
+}
+
+impl ConsumptionModeArg {
+    fn to_core(self) -> diavasi::core::ConsumptionMode {
+        match self {
+            Self::BestEffort => diavasi::core::ConsumptionMode::BestEffort,
+            Self::Monotonic => diavasi::core::ConsumptionMode::Monotonic,
+            Self::Sealed => diavasi::core::ConsumptionMode::Sealed,
+            Self::Reconciled => diavasi::core::ConsumptionMode::Reconciled,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum AdapterName {
     Postgres,
@@ -235,8 +256,8 @@ enum GroupCmd {
         #[arg(long)]
         source_json: Option<String>,
         /// Consumption mode: best_effort, monotonic, sealed, or reconciled.
-        #[arg(long)]
-        consumption_mode: Option<String>,
+        #[arg(long, value_enum)]
+        consumption_mode: Option<ConsumptionModeArg>,
         /// Lookback keys for reconciled mode.
         #[arg(long)]
         lookback_keys: Option<u64>,
@@ -528,19 +549,7 @@ impl Client {
                     )?),
                     None => None,
                 };
-                let consumption_mode = match consumption_mode.as_deref() {
-                    None => None,
-                    Some("best_effort") => Some(diavasi::core::ConsumptionMode::BestEffort),
-                    Some("monotonic") => Some(diavasi::core::ConsumptionMode::Monotonic),
-                    Some("sealed") => Some(diavasi::core::ConsumptionMode::Sealed),
-                    Some("reconciled") => Some(diavasi::core::ConsumptionMode::Reconciled),
-                    Some(other) => {
-                        eprintln!(
-                            "error: unknown --consumption-mode {other} (best_effort|monotonic|sealed|reconciled)"
-                        );
-                        return Err(ExitCode::from(2));
-                    }
-                };
+                let consumption_mode = consumption_mode.map(ConsumptionModeArg::to_core);
                 let reconcile = lookback_keys.map(|n| diavasi::core::ReconcilePolicy {
                     lookback_keys: n,
                     ..Default::default()

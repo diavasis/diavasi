@@ -326,6 +326,20 @@ fn fetch_exact_sql(spec: &SourceSpec, placeholders: &[String]) -> String {
     sql
 }
 
+fn order_exprs(spec: &SourceSpec) -> Vec<String> {
+    spec.order_by
+        .iter()
+        .map(|col| {
+            let quoted = quote_ident(&col.name);
+            if col.ty.collated() {
+                format!("{quoted} COLLATE \"C\"")
+            } else {
+                quoted
+            }
+        })
+        .collect()
+}
+
 fn query_sql(spec: &SourceSpec, with_cursor: bool) -> String {
     let mut select = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -339,18 +353,7 @@ fn query_sql(spec: &SourceSpec, with_cursor: bool) -> String {
             select.push(quote_ident(name));
         }
     }
-    let order_exprs: Vec<String> = spec
-        .order_by
-        .iter()
-        .map(|col| {
-            let quoted = quote_ident(&col.name);
-            if col.ty.collated() {
-                format!("{quoted} COLLATE \"C\"")
-            } else {
-                quoted
-            }
-        })
-        .collect();
+    let order_exprs = order_exprs(spec);
     let mut sql = format!("SELECT {} FROM {} ", select.join(", "), spec.quoted_table());
     let mut predicates = Vec::new();
     if let Some(filter) = &spec.filter {
@@ -381,7 +384,6 @@ fn query_sql(spec: &SourceSpec, with_cursor: bool) -> String {
 }
 
 /// Lookback page: inclusive window `[lo, hi]`, optionally after `continuation`.
-#[cfg_attr(test, allow(dead_code))]
 fn reconcile_sql(spec: &SourceSpec, with_continuation: bool) -> String {
     let mut select = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -395,18 +397,7 @@ fn reconcile_sql(spec: &SourceSpec, with_continuation: bool) -> String {
             select.push(quote_ident(name));
         }
     }
-    let order_exprs: Vec<String> = spec
-        .order_by
-        .iter()
-        .map(|col| {
-            let quoted = quote_ident(&col.name);
-            if col.ty.collated() {
-                format!("{quoted} COLLATE \"C\"")
-            } else {
-                quoted
-            }
-        })
-        .collect();
+    let order_exprs = order_exprs(spec);
     let width = spec.order_by.len();
     let mut next_param = 1usize;
     let lo: Vec<String> = (0..width).map(|i| format!("${}", next_param + i)).collect();

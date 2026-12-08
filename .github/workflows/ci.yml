@@ -197,6 +197,7 @@ jobs:
         run: >
           cargo llvm-cov report --summary-only
           --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench'
+          --fail-under-lines 85
       - name: Upload lcov artifact
         uses: actions/upload-artifact@v4
         with:

@@ -1,35 +1,59 @@
 # Stage 15 review: reconciliation and recovery
 
-**Status:** complete for v0.15.0. Stop for review before Stage 16 (S3).
+**Status:** in review for v0.15.0. `./scripts/check.sh` passed on this host on 2026-12-08. Not tagged. Do not publish from this review.
+
+## What this run checked
+
+`./scripts/check.sh` (Compose Postgres, MongoDB, Redis, and Scylla; `DIAVASI_REQUIRE_DB=1`; toolchain 1.97.1) finished exit 0 in about 3 minutes 17 seconds.
+
+| Step | Result |
+|---|---|
+| `cargo fmt --check` | pass |
+| `cargo clippy --all-targets --all-features -D warnings` | pass |
+| `cargo doc` with `-D warnings` | pass |
+| `cargo test --all --all-features` | pass. First pass: diavasi binary 12, dataplane client 1, CLI lifecycle 3, MongoDB 29 (1 ignored), Postgres 38 (1 ignored), Redis 21, Scylla 22 (1 ignored), diavasi-core 191, doctests 36 plus 2 per adapter. |
+| `cargo deny check` | advisories, bans, licenses, and sources ok |
+| `cargo llvm-cov --fail-under-lines 85` | pass. Lines 88.97% (22388, 2469 missed). Regions 87.90%. Functions 84.67%. The gate is lines. |
+
+Postgres `tests::late_visibility_outside_window_not_discovered` then passed 20 consecutive runs against `postgres://diavasi:diavasi@127.0.0.1:5433/diavasi` (about 149 seconds, each run asserted `1 passed`).
+
+`clients/scripts/compat.sh` against SDK tag v0.1.0, with asdf pins `ASDF_PYTHON_VERSION=3.12.9`, `ASDF_ELIXIR_VERSION=main-otp-28`, `ASDF_ERLANG_VERSION=28.3.1`, `ASDF_NODEJS_VERSION=25.2.1`, `ASDF_RUST_VERSION=1.97.1`, finished exit 0. Python, Elixir (15 tests, 42 doctests, 0 failures), Rust, Go, JavaScript, and C each consumed records 1..8. Java was skipped (`gradle` is not installed). C# was skipped (`dotnet` is not installed). The script clones `diavasi-zig` and does not run it. An unpinned run stops with asdf exit 126 inside the SDK directories, because their `.tool-versions` files clear the host selection. SDK 0.1.0 has no NACK helper. The notebooks point at the HTTP quarantine routes.
+
+The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85` on `cargo llvm-cov report`, matching `check.sh`. That job was not executed on GitHub from this machine.
 
 ## Delivered
 
-- ADR 0015; README roadmap row for v0.15 = reconciliation and recovery (S3 remains later)
-- `ConsumptionMode::Reconciled` for Postgres (unique order prefix) and synthetic sealed rescan; others still reject
-- Store schema version 3: identity ledger, reconcile epochs, quarantine; v2→v3 migrator; unknown schema fail-closed
-- `RecordSource::reconcile_scan` + runtime fair forward/reconcile scheduler; ledger-before-schedule; no cursor regress
-- Delivery FSM: `attempt_id` fencing, NACK, backoff, durable quarantine, `completed_with_exceptions`, control-plane redrive
-- APIs/CLI/metrics for reconcile, quarantine, rediscoveries, late-beyond-window
-- Tutorial, article, API/adapter/CHANGELOG updates; workspace `0.15.0`
+- Reconciled mode for a single integer key or a `timestamptz` column. Synthetic groups use the same integer lookback. Composite, text, bytea, and uuid order keys are rejected at create.
+- Store schema 3: identity ledger, reconcile epochs (with late bands), quarantine, redrive audit, lease epoch. v1 and v2 migrate in one transaction and keep the cursor. A newer schema version fails closed (`schema_version_too_new_is_rejected`).
+- Rediscovery does not move the committed cursor. Quarantine is written with the checkpoint, and the cursor can pass the quarantined key. A NACK that does not fit the buffer leaves inflight. A lease timeout that does not fit stays leased until attempts are exhausted, then `QuarantineReason::LeaseExpired`.
+- `Scheduled` ledger rows are written before inject and replayed on open for synthetic records. External identities are requested with `FetchRequest::Exact`.
+- Late rows are a positive recount of a fixed half-open band, cumulative in `late_beyond_window`. The first count of a band is a baseline.
+- Data-plane `Nack` (class plus `poison`) and `Renew` (envelope field 13). `attempt_id` 0 accepts the current lease. A non-zero lease epoch occupies the high 32 bits.
+- Control and CLI routes for diagnostics, quarantine, redrive, and reconcile (`queued` when a live tick is waiting).
 
-## Guarantees verified
+## Guarantees this run actually exercised
 
-- Schema open/migrate to 3; too-old / too-new fail closed
-- Synthetic reconciled create accepted; redis/mongo/scylla capability still reject
-- Attempt fencing: stale ACK/NACK no-op; poison and max-attempts quarantine; NACK backoff when policy sets `retry_backoff_ms`
-- Rediscovery does not move `fetched_cursor`; ack of behind-committed rediscovery does not rewind committed
-- Durable quarantine + redrive clears row and re-arms ledger for next lookback
-- Ledger quota stops further schedules; in-window property schedules all unseen keys
-- Postgres: in-window rediscovery; outside-window not discovered + `late_beyond_window` hint (needs `DATABASE_URL`)
+- Cursor monotonicity across a rediscovery ack, quarantine that does not block commit, NACK while the buffer is full, redrive attempt reset, crash after the ledger schedule, schema v2 to v3, lease-epoch fencing, gRPC NACK then poison quarantine, and the CLI quarantine/redrive/reconcile path. Those tests are in the 191 diavasi-core tests and the lifecycle suite above.
+- Postgres in-window rediscovery and the outside-window case: key 15 is counted as late and is not delivered. Twenty consecutive passes.
+- Legacy ACK with `attempt_id` 0, via the golden fixture and via the v0.1.0 SDKs that completed in `compat.sh`.
 
-## Intentionally not in Stage 15
+## Still open
 
-- S3 adapter
-- Full-payload replica / broker
-- Exactly-once semantics or wall-clock lateness SLAs
-- Latest-value merge for updates/deletes
-- Silent reinterpretation of v0.14 checkpoints as reconciled history
-- Publishing crates or git tags (explicit ask later)
+- Ledger identity keys are still JSON strings. Redrive canonicalizes on the way in. There is no separate `redrive_pending` table; a `Scheduled` ledger row is the pending marker.
+- `has_open_identity` still scans the buffer, inflight, delayed, and pending-requeue lists. The delayed queue is a `VecDeque`, not a heap.
+- The ack path still reads the ledger once per record. The writes are batched with the checkpoint.
+- `IdentityLedgerState::Delivering` and `SourceMissing` are unused. A missing source row is not a quarantine trigger.
+- No load test that a reconcile page runs within N ticks under a saturated forward fetch. The API does report `queued: true` when the tick waits.
+- A v0.14 binary was not executed against a schema 3 file. The stand-in is `schema_version_too_new_is_rejected`.
+- [docs/bench/stage-15.md](bench/stage-15.md) is a measurement plan. No p99 or amplification number was measured.
+- [The stage 15 tutorial](tutorials/stage-15-reconciliation-and-recovery.md) matches the CLI and HTTP API and has not been executed against a live Postgres, and it is not a CI script.
+- SDK packages have no NACK helper. Java and C# were not run. Git history was not rewritten.
+- Stopped-group redrive opens a temporary `DurableGroup`, which replays scheduled rows into an engine that is then dropped. The store rows remain for the next real open.
+
+## Intentionally out of this release
+
+- S3 adapter, a broker, a full-payload replica, exactly-once delivery, a wall-clock lateness SLA, and latest-value merge for updates and deletes.
+- Publishing crates or git tags.
 
 ## Quality gate
 
@@ -37,6 +61,4 @@
 ./scripts/check.sh
 ```
 
-## Benchmark note
-
-See [docs/bench/stage-15.md](bench/stage-15.md). Reconcile adds query amplification and ledger growth; record assign p99 on/off on the same hardware before quoting numbers.
+Line coverage threshold is 85%, in `scripts/check.sh` and on the CI coverage report step.

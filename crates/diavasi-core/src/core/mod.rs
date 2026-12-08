@@ -24,7 +24,7 @@ mod ids;
 mod inflight;
 mod lifecycle;
 mod ordering;
-pub mod reconcile;
+mod reconcile;
 mod record;
 mod source;
 
