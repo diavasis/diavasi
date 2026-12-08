@@ -611,6 +611,7 @@ impl ControlService {
                     "active".to_string()
                 }
             }),
+            source_missing: epoch.as_ref().map(|e| e.source_missing),
         })
     }
 
@@ -633,20 +634,26 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
+        let identity: crate::core::OrderingValue = serde_json::from_value(req.identity.clone())
+            .map_err(|_| ControlError::BadRequest("identity is not an ordering value".into()))?;
+        let identity_json = crate::core::identity_key(&identity);
         let redriven = if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
             handle
-                .redrive(req.identity_json.clone(), req.dry_run)
+                .redrive(identity_json.clone(), req.dry_run)
                 .await
                 .map_err(ControlError::from)?
         } else {
-            let mut durable = crate::store::DurableGroup::open(Arc::clone(&self.store), &gid)?;
-            durable
-                .redrive_with(&req.identity_json, req.dry_run, "api")?
-                .redriven
+            crate::store::DurableGroup::queue_stopped_redrive(
+                self.store.as_ref(),
+                &gid,
+                &identity_json,
+                req.dry_run,
+                "api",
+            )?
         };
         Ok(RedriveView {
             group_id: id.to_string(),
-            identity_json: req.identity_json,
+            identity,
             redriven,
         })
     }

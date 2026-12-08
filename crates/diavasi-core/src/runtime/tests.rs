@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::{ConsumerId, GroupConfig, GroupId, OrderingValue, RecordSource, SourceError};
+use crate::core::{
+    ConsumerId, GroupConfig, GroupId, OrderingValue, RecordSource, SourceError, SyntheticSource,
+};
 use crate::runtime::{
     GroupHandle, GroupRuntimeConfig, GroupSupervisor, RuntimeError, spawn_group_runtime,
 };
@@ -566,7 +568,7 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 
-use crate::core::{LogicalCursor, Record, SyntheticSource};
+use crate::core::{LogicalCursor, Record};
 use crate::runtime::{SourceFactory, SourceOpen};
 use crate::store::{ConnectionRecord, StoreKey, seal_secret};
 
@@ -1077,4 +1079,75 @@ async fn regress_p06_assign_wait_answers_when_records_arrive() {
         Err(RuntimeError::Core(crate::core::CoreError::NoWork))
     ));
     assert!(started.elapsed() >= Duration::from_millis(200));
+}
+
+/// A full forward buffer does not starve reconcile: the next fetch serves a
+/// reconcile page before another forward page.
+#[tokio::test]
+async fn reconcile_runs_while_the_forward_buffer_is_full() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, RunMeta, RunOutcome, SourceBoundary,
+    };
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("fair").unwrap();
+    let run = RunMeta {
+        run_id: "fair".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            lookback_keys: 4,
+            scan_interval_ms: 60_000,
+            ..ReconcilePolicy::default()
+        }),
+    };
+    DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("fair", 40, 1, 1),
+        "synthetic-u64",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    let durable = DurableGroup::open(Arc::clone(&store), &gid).unwrap();
+    let spawned = spawn_group_runtime(
+        durable,
+        GroupRuntimeConfig {
+            fetch_interval: Duration::from_millis(5),
+            tick_interval: Duration::from_secs(30),
+            ..Default::default()
+        },
+        Some(Box::new(SyntheticSource::new(40, 8))),
+        crate::observe::Observe::new(),
+        "synthetic".into(),
+    );
+    let handle = spawned.handle;
+    let mut full = false;
+    for _ in 0..100 {
+        let stats = handle.buffer_stats().await.unwrap();
+        if stats.buffer_len == stats.max_buffer_records && stats.max_buffer_records > 0 {
+            full = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(full, "forward buffer did not fill");
+    handle.reconcile_tick().await.unwrap();
+    let mut epoch_id = 0u64;
+    for _ in 0..50 {
+        if let Some(epoch) = store.get_reconcile_epoch(&gid).unwrap() {
+            epoch_id = epoch.epoch_id;
+            if epoch_id > 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        epoch_id > 0,
+        "reconcile did not run while the buffer was full"
+    );
 }

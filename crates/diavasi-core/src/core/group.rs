@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
@@ -18,6 +19,37 @@ use super::lifecycle::GroupLifecycle;
 use super::ordering::{LogicalCursor, OrderingValue, is_after};
 use super::record::{Batch, Record};
 use super::source::SyntheticSource;
+
+/// A backoff entry. `Ord` is reversed so [`BinaryHeap`] pops the earliest deadline.
+#[derive(Debug)]
+struct DelayedAssignment {
+    at: Instant,
+    seq: u64,
+    assignment: Assignment,
+}
+
+impl PartialEq for DelayedAssignment {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedAssignment {}
+
+impl PartialOrd for DelayedAssignment {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedAssignment {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .at
+            .cmp(&self.at)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
 
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -166,12 +198,17 @@ pub struct GroupEngine {
     quarantined: HashSet<OrderingValue>,
     /// NACKed assignments that did not fit the buffer. They are not leased.
     pending_requeue: VecDeque<Assignment>,
+    /// Identities in the buffer, inflight, delayed queue, or pending requeue.
+    open: HashSet<OrderingValue>,
     /// Base retry backoff in milliseconds (NACK / timeout requeue).
     retry_backoff_ms: u64,
     /// Cap for retry backoff in milliseconds.
     retry_backoff_max_ms: u64,
     /// Assignments waiting for backoff before returning to the buffer.
-    delayed: VecDeque<(Instant, Assignment)>,
+    /// Earlier deadlines pop first.
+    delayed: BinaryHeap<DelayedAssignment>,
+    /// Tie-break so two delays at the same instant stay ordered.
+    delay_seq: u64,
     /// Persisted generation mixed into `attempt_id`. Zero keeps the counter alone.
     lease_epoch: u64,
     /// Jitter for retry delays. Seeded so tests can reproduce a schedule.
@@ -209,11 +246,13 @@ impl GroupEngine {
             rediscovered: HashSet::new(),
             quarantined: HashSet::new(),
             pending_requeue: VecDeque::new(),
+            open: HashSet::new(),
             // Zero = immediate requeue (legacy / best_effort). Reconciled
             // policy installs a positive base via set_retry_backoff.
             retry_backoff_ms: 0,
             retry_backoff_max_ms: 30_000,
-            delayed: VecDeque::new(),
+            delayed: BinaryHeap::new(),
+            delay_seq: 0,
             lease_epoch: 0,
             rng: StdRng::from_entropy(),
             retry_after_cap_ms: 0,
@@ -420,8 +459,10 @@ impl GroupEngine {
             if !self.buffer.can_accept(&record) {
                 break;
             }
-            self.fetched_cursor = Some(record.ordering.clone());
+            let ordering = record.ordering.clone();
+            self.fetched_cursor = Some(ordering.clone());
             self.buffer.push_back(record)?;
+            self.open.insert(ordering);
             fetched += 1;
         }
         Ok(fetched)
@@ -450,8 +491,10 @@ impl GroupEngine {
             if !self.buffer.can_accept(&record) {
                 break;
             }
-            self.fetched_cursor = Some(record.ordering.clone());
+            let ordering = record.ordering.clone();
+            self.fetched_cursor = Some(ordering.clone());
             self.buffer.push_back(record)?;
+            self.open.insert(ordering);
             fetched += 1;
         }
         Ok(fetched)
@@ -493,6 +536,7 @@ impl GroupEngine {
             self.quarantined.remove(&record.ordering);
             self.delivery_attempts.remove(&record.ordering);
             self.rediscovered.insert(record.ordering.clone());
+            self.open.insert(record.ordering.clone());
             accepted_records.push(record);
             accepted += 1;
         }
@@ -503,19 +547,7 @@ impl GroupEngine {
     }
 
     fn has_open_identity(&self, ordering: &OrderingValue) -> bool {
-        self.buffer.iter().any(|r| &r.ordering == ordering)
-            || self
-                .inflight
-                .assignments()
-                .any(|a| a.records.iter().any(|r| &r.ordering == ordering))
-            || self
-                .delayed
-                .iter()
-                .any(|(_, a)| a.records.iter().any(|r| &r.ordering == ordering))
-            || self
-                .pending_requeue
-                .iter()
-                .any(|a| a.records.iter().any(|r| &r.ordering == ordering))
+        self.open.contains(ordering)
     }
 
     /// Remember an identity that is already quarantined so forward reads skip it.
@@ -583,26 +615,30 @@ impl GroupEngine {
             self.park(leftover);
             return n;
         }
-        self.delayed.push_back((now + delay, assignment));
+        self.push_delayed(now + delay, assignment);
         0
+    }
+
+    fn push_delayed(&mut self, at: Instant, assignment: Assignment) {
+        let seq = self.delay_seq;
+        self.delay_seq = self.delay_seq.saturating_add(1);
+        self.delayed.push(DelayedAssignment {
+            at,
+            seq,
+            assignment,
+        });
     }
 
     /// Move delayed assignments whose backoff elapsed into the buffer.
     /// Assignments that do not fit stay delayed and are not leased.
     fn release_delayed(&mut self, now: Instant) -> usize {
         let mut ready = Vec::new();
-        let mut kept = VecDeque::new();
-        while let Some((at, assignment)) = self.delayed.pop_front() {
-            if at <= now {
-                ready.push(assignment);
-            } else {
-                kept.push_back((at, assignment));
-            }
+        while self.delayed.peek().is_some_and(|entry| entry.at <= now) {
+            ready.push(self.delayed.pop().expect("peeked").assignment);
         }
-        self.delayed = kept;
         let (n, leftover) = self.requeue_assignments(ready);
         for assignment in leftover {
-            self.delayed.push_back((now, assignment));
+            self.push_delayed(now, assignment);
         }
         n
     }
@@ -733,6 +769,7 @@ impl GroupEngine {
         for record in assignment.records {
             self.delivery_attempts.remove(&record.ordering);
             self.attempt_history.remove(&record.ordering);
+            self.open.remove(&record.ordering);
             if !self.rediscovered.remove(&record.ordering) {
                 forward.push(record.ordering);
             }
@@ -901,7 +938,7 @@ impl GroupEngine {
             self.note_assignment(&assignment, AttemptOutcome::Retryable, "");
             let delay = self.retry_after(assignment.delivery_attempts);
             if !delay.is_zero() {
-                self.delayed.push_back((now + delay, assignment));
+                self.push_delayed(now + delay, assignment);
                 continue;
             }
             let (n, leftover) = self.requeue_assignments(vec![assignment]);
@@ -931,6 +968,7 @@ impl GroupEngine {
         let mut orderings = Vec::new();
         for record in assignment.records {
             self.delivery_attempts.remove(&record.ordering);
+            self.open.remove(&record.ordering);
             let was_rediscovered = self.rediscovered.remove(&record.ordering);
             self.quarantined.insert(record.ordering.clone());
             if !was_rediscovered {

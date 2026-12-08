@@ -220,6 +220,7 @@ where
                     let _ = requests.try_send(FetchRequest::Exact { keys });
                 }
             }
+            durable.clear_redrive_pending()?;
             loop {
                 let cmd = match stashed.take() {
                     Some(cmd) => cmd,
@@ -481,10 +482,7 @@ where
                                         );
                                         if epoch.completed {
                                             if let (Some(window_hi), Some(frontier)) = (
-                                                epoch
-                                                    .window_hi_json
-                                                    .as_deref()
-                                                    .and_then(crate::core::parse_identity_key),
+                                                epoch.window_hi.clone(),
                                                 durable.engine().fetched_cursor().clone(),
                                             ) {
                                                 if let Some(lag) = crate::core::ordering_distance(

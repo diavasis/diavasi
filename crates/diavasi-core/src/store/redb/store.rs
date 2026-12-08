@@ -8,11 +8,15 @@ use crate::store::error::{StoreError, StoreResult};
 use crate::store::trait_::StateStore;
 use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 
-use crate::core::{IdentityLedgerEntry, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry};
+use crate::core::{
+    IdentityLedgerEntry, OrderingValue, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry,
+    RedrivePending, identity_key,
+};
 
 use super::keys::{
     CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, LEASE_EPOCH, META, QUARANTINE,
-    RECONCILE_EPOCHS, REDRIVE_AUDIT, SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
+    RECONCILE_EPOCHS, REDRIVE_AUDIT, REDRIVE_PENDING, SCHEMA_VERSION, SCHEMA_VERSION_KEY,
+    composite_key,
 };
 
 /// What [`RedbStore::backup_to`] copied.
@@ -59,6 +63,7 @@ impl RedbStore {
             let _ = txn.open_table(RECONCILE_EPOCHS)?;
             let _ = txn.open_table(QUARANTINE)?;
             let _ = txn.open_table(REDRIVE_AUDIT)?;
+            let _ = txn.open_table(REDRIVE_PENDING)?;
             let _ = txn.open_table(LEASE_EPOCH)?;
         }
         txn.commit()?;
@@ -162,6 +167,7 @@ impl RedbStore {
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
+                let _ = txn.open_table(REDRIVE_PENDING)?;
                 let _ = txn.open_table(LEASE_EPOCH)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
@@ -178,6 +184,7 @@ impl RedbStore {
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
+                let _ = txn.open_table(REDRIVE_PENDING)?;
                 let _ = txn.open_table(LEASE_EPOCH)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
@@ -368,7 +375,7 @@ impl StateStore for RedbStore {
             checkpoints.remove(id.as_str())?;
             let mut epochs = txn.open_table(RECONCILE_EPOCHS)?;
             epochs.remove(id.as_str())?;
-            for table_def in [IDENTITY_LEDGER, QUARANTINE, REDRIVE_AUDIT] {
+            for table_def in [IDENTITY_LEDGER, QUARANTINE, REDRIVE_AUDIT, REDRIVE_PENDING] {
                 let mut table = txn.open_table(table_def)?;
                 let (start, end) = prefix_bounds(&prefix);
                 let keys: Vec<String> = table
@@ -463,7 +470,7 @@ impl StateStore for RedbStore {
         group_id: &GroupId,
         entry: &IdentityLedgerEntry,
     ) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &entry.identity_json);
+        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
@@ -477,9 +484,9 @@ impl StateStore for RedbStore {
     fn get_identity_ledger(
         &self,
         group_id: &GroupId,
-        identity_json: &str,
+        identity: &OrderingValue,
     ) -> StoreResult<Option<IdentityLedgerEntry>> {
-        let key = composite_key(group_id.as_str(), identity_json);
+        let key = composite_key(group_id.as_str(), &identity_key(identity));
         let txn = self.db.begin_read()?;
         let table = match txn.open_table(IDENTITY_LEDGER) {
             Ok(t) => t,
@@ -534,7 +541,7 @@ impl StateStore for RedbStore {
     }
 
     fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &entry.identity_json);
+        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
@@ -545,8 +552,8 @@ impl StateStore for RedbStore {
         Ok(())
     }
 
-    fn delete_quarantine(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), identity_json);
+    fn delete_quarantine(&self, group_id: &GroupId, identity: &OrderingValue) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &identity_key(identity));
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(QUARANTINE)?;
@@ -570,9 +577,7 @@ impl StateStore for RedbStore {
             let (_, v) = item?;
             out.push(Self::decode(v.value())?);
         }
-        out.sort_by(|a: &QuarantineEntry, b: &QuarantineEntry| {
-            a.identity_json.cmp(&b.identity_json)
-        });
+        out.sort_by(|a: &QuarantineEntry, b: &QuarantineEntry| a.identity.cmp(&b.identity));
         Ok(out)
     }
 
@@ -593,8 +598,12 @@ impl StateStore for RedbStore {
         Ok(out)
     }
 
-    fn delete_identity_ledger(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), identity_json);
+    fn delete_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        identity: &OrderingValue,
+    ) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &identity_key(identity));
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(IDENTITY_LEDGER)?;
@@ -653,7 +662,7 @@ impl StateStore for RedbStore {
             if !ledger.is_empty() {
                 let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
                 for entry in ledger {
-                    let row_key = composite_key(key, &entry.identity_json);
+                    let row_key = composite_key(key, &identity_key(&entry.identity));
                     let bytes = Self::encode(entry)?;
                     ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
                 }
@@ -676,7 +685,7 @@ impl StateStore for RedbStore {
         {
             let mut table = txn.open_table(IDENTITY_LEDGER)?;
             for entry in entries {
-                let key = composite_key(group_id.as_str(), &entry.identity_json);
+                let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 table.insert(key.as_str(), bytes.as_slice())?;
             }
@@ -711,13 +720,13 @@ impl StateStore for RedbStore {
             checkpoints.insert(key, checkpoint_bytes.as_slice())?;
             let mut quarantine_table = txn.open_table(QUARANTINE)?;
             for entry in quarantine {
-                let row_key = composite_key(key, &entry.identity_json);
+                let row_key = composite_key(key, &identity_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 quarantine_table.insert(row_key.as_str(), bytes.as_slice())?;
             }
             let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
             for entry in ledger {
-                let row_key = composite_key(key, &entry.identity_json);
+                let row_key = composite_key(key, &identity_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
             }
@@ -732,13 +741,57 @@ impl StateStore for RedbStore {
             "{}\0{:020}\0{}",
             group_id.as_str(),
             entry.at_ms,
-            entry.identity_json
+            identity_key(&entry.identity)
         );
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(REDRIVE_AUDIT)?;
             table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn put_redrive_pending(&self, group_id: &GroupId, entry: &RedrivePending) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
+        let bytes = Self::encode(entry)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(REDRIVE_PENDING)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn list_redrive_pending(&self, group_id: &GroupId) -> StoreResult<Vec<RedrivePending>> {
+        let prefix = format!("{}\0", group_id.as_str());
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(REDRIVE_PENDING) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let (start, end) = prefix_bounds(&prefix);
+        let mut out = Vec::new();
+        for item in table.range(start.as_str()..end.as_str())? {
+            let (_, v) = item?;
+            out.push(Self::decode(v.value())?);
+        }
+        Ok(out)
+    }
+
+    fn delete_redrive_pending(
+        &self,
+        group_id: &GroupId,
+        identity: &OrderingValue,
+    ) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), &identity_key(identity));
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(REDRIVE_PENDING)?;
+            table.remove(key.as_str())?;
         }
         txn.commit()?;
         Ok(())

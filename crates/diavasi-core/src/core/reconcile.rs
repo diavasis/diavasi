@@ -194,21 +194,21 @@ impl ReconcilePolicy {
 /// Progress of one reconcile epoch for a group.
 ///
 /// A new epoch starts when the previous one is `completed` (or none exists).
-/// `prepare_reconcile_scan` stores `window_lo_json` and `window_hi_json`,
-/// clears `continuation_json`, and resets `rediscovered` to 0.
-/// `late_beyond_window`, `dropped_bands`, `ledger_rows`, and `quota_exhausted`
-/// carry over. Each page updates `continuation_json` until
-/// `window_complete`, which sets `completed`.
+/// `prepare_reconcile_scan` stores `window_lo` and `window_hi`, clears
+/// `continuation`, and resets `rediscovered` to 0. `late_beyond_window`,
+/// `dropped_bands`, `ledger_rows`, `source_missing`, and `quota_exhausted`
+/// carry over. Each page updates `continuation` until `window_complete`,
+/// which sets `completed`.
 ///
-/// Every `*_json` field is [`identity_key`] output: a JSON array of ordering
-/// atoms, for example `[{"U64":12}]`.
+/// Window and band bounds are [`OrderingValue`]s, the same type as a record
+/// key. [`identity_key`] is only the redb row key.
 ///
 /// ```
-/// use diavasi::core::ReconcileEpoch;
+/// use diavasi::core::{OrderingValue, ReconcileEpoch};
 /// let epoch = ReconcileEpoch {
 ///     epoch_id: 3,
-///     window_lo_json: Some(r#"[{"U64":11}]"#.into()),
-///     window_hi_json: Some(r#"[{"U64":20}]"#.into()),
+///     window_lo: Some(OrderingValue::single_u64(11)),
+///     window_hi: Some(OrderingValue::single_u64(20)),
 ///     completed: true,
 ///     rediscovered: 2,
 ///     late_beyond_window: 1,
@@ -221,15 +221,15 @@ impl ReconcilePolicy {
 pub struct ReconcileEpoch {
     /// Monotonic epoch id within the group.
     pub epoch_id: u64,
-    /// Inclusive high water (discovery frontier at epoch start), encoded as ordering JSON.
+    /// Inclusive high water (discovery frontier at epoch start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_hi_json: Option<String>,
+    pub window_hi: Option<super::ordering::OrderingValue>,
     /// Inclusive low water after applying lookback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_lo_json: Option<String>,
-    /// Continuation cursor inside the window (JSON ordering), if a page remains.
+    pub window_lo: Option<super::ordering::OrderingValue>,
+    /// Continuation cursor inside the window, if a page remains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation_json: Option<String>,
+    pub continuation: Option<super::ordering::OrderingValue>,
     /// True when this epoch finished scanning its window.
     pub completed: bool,
     /// Count of identities rediscovered in this epoch.
@@ -249,15 +249,20 @@ pub struct ReconcileEpoch {
     /// True once scheduling stopped because `ledger_quota` was reached.
     #[serde(default)]
     pub quota_exhausted: bool,
+    /// Ledger identities a completed page walked past and did not return.
+    /// Cumulative. This is evidence, not a quarantine trigger: a delete after
+    /// ack is normal.
+    #[serde(default)]
+    pub source_missing: u64,
 }
 
 /// A fixed key range counted once when it left the window, then recounted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LateBand {
-    /// Inclusive low key, canonical identity JSON.
-    pub lo_json: String,
-    /// Exclusive high key, canonical identity JSON.
-    pub hi_json: String,
+    /// Inclusive low key.
+    pub lo: super::ordering::OrderingValue,
+    /// Exclusive high key.
+    pub hi: super::ordering::OrderingValue,
     /// Last count. `None` until the baseline count is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
@@ -272,7 +277,7 @@ pub struct LateBand {
 /// | `Scheduled` | Reconcile schedules the key, or redrive queues it, before the buffer sees it. |
 /// | `Delivering` | Reserved. Assign does not write this state today. |
 /// | `Acknowledged` | An ack of a reconciled identity. |
-/// | `SourceMissing` | Unused. A missing source row is not evidence by itself and is not a quarantine trigger. |
+/// | `SourceMissing` | A reconcile page walked a span that contains this identity and did not return it. Evidence only, never a quarantine trigger. |
 /// | `Quarantined` | Poison, attempt exhaustion, or a lease that timed out at the attempt cap. |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,7 +288,7 @@ pub enum IdentityLedgerState {
     Delivering,
     /// Acked. A rediscovery ack writes this and does not move the committed cursor.
     Acknowledged,
-    /// The source no longer returns this identity. Not written today.
+    /// A scanned span contained this identity and the page did not return it.
     SourceMissing,
     /// Poison, exhausted retries, or an expired lease at the attempt cap.
     Quarantined,
@@ -292,8 +297,8 @@ pub enum IdentityLedgerState {
 /// One identity ledger row (payload not stored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLedgerEntry {
-    /// Canonical JSON of the ordering atoms.
-    pub identity_json: String,
+    /// Record key. Compared as an [`OrderingValue`](super::ordering::OrderingValue), not as text.
+    pub identity: super::ordering::OrderingValue,
     /// First epoch that scheduled this identity.
     pub first_seen_epoch: u64,
     /// Last epoch that observed this identity.
@@ -324,9 +329,9 @@ pub enum QuarantineReason {
 /// it is on `history` and must be at most 64 bytes of `[a-z0-9_.-]`.
 ///
 /// ```
-/// use diavasi::core::{AttemptNote, AttemptOutcome, QuarantineEntry, QuarantineReason};
+/// use diavasi::core::{AttemptNote, AttemptOutcome, OrderingAtom, OrderingValue, QuarantineEntry, QuarantineReason};
 /// let row = QuarantineEntry {
-///     identity_json: r#"[{"I64":42}]"#.into(),
+///     identity: OrderingValue::new(vec![OrderingAtom::I64(42)]).unwrap(),
 ///     reason: QuarantineReason::PoisonNack,
 ///     attempts: 1,
 ///     quarantined_at_ms: 1_700_000_000_000,
@@ -344,8 +349,8 @@ pub enum QuarantineReason {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineEntry {
-    /// Canonical identity JSON.
-    pub identity_json: String,
+    /// Record key.
+    pub identity: super::ordering::OrderingValue,
     /// Safe reason code (no payload).
     pub reason: QuarantineReason,
     /// Attempts before quarantine.
@@ -391,8 +396,8 @@ pub enum AttemptOutcome {
 /// One redrive of a quarantined identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedriveAuditEntry {
-    /// Canonical identity JSON.
-    pub identity_json: String,
+    /// Record key.
+    pub identity: super::ordering::OrderingValue,
     /// Wall time of the redrive, milliseconds since the unix epoch.
     pub at_ms: u64,
     /// Quarantine reason before the row was cleared.
@@ -401,6 +406,20 @@ pub struct RedriveAuditEntry {
     pub actor: String,
     /// `scheduled` when the identity was queued, `dry_run` when nothing was written.
     pub result: String,
+}
+
+/// A redrive requested while the group was stopped. The runtime drains the
+/// row on the next start: synthetic keys are injected, external keys are
+/// fetched with `fetch_exact`, then the row is deleted. The ledger
+/// `Scheduled` row is the crash-recovery copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedrivePending {
+    /// Record key.
+    pub identity: super::ordering::OrderingValue,
+    /// Who requested the redrive (`api` or `cli`).
+    pub actor: String,
+    /// Wall time of the request, milliseconds since the unix epoch.
+    pub at_ms: u64,
 }
 
 /// How far `later` sits after `earlier` for a single integer key.

@@ -393,12 +393,30 @@ proptest! {
             }
         }
 
+        let mut delivered = std::collections::HashSet::new();
+        if let Some(cursor) = engine.committed_cursor() {
+            if let [crate::core::OrderingAtom::U64(n)] = cursor.atoms() {
+                for id in 1..=*n {
+                    delivered.insert(id);
+                }
+            }
+        }
         for _ in 0..(total * 8 + 16) {
             let _ = engine.poll_fetch();
             let _ = engine.tick(Instant::now() + Duration::from_secs(1));
             if let Ok(batch) = engine.assign_batch(&consumers[0]) {
+                for record in &batch.records {
+                    if let [crate::core::OrderingAtom::U64(id)] = record.ordering.atoms() {
+                        if *id <= total {
+                            delivered.insert(*id);
+                        }
+                    }
+                }
                 engine.ack(batch.id).unwrap();
             }
+        }
+        for id in 1..=total {
+            prop_assert!(delivered.contains(&id), "key {id} was never delivered");
         }
         prop_assert_eq!(
             engine.committed_cursor(),

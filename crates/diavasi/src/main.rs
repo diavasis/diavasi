@@ -291,9 +291,12 @@ enum GroupCmd {
     /// Redrive a quarantined identity (JSON ordering key).
     Redrive {
         id: String,
-        /// Canonical identity JSON.
+        /// Ordering value, for example `[{"I64":42}]`.
         #[arg(long)]
         identity: String,
+        /// Report whether the identity is quarantined and change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Start or report a reconcile scan (reconciled groups only).
     Reconcile {
@@ -661,7 +664,7 @@ impl Client {
                         for e in arr {
                             println!(
                                 "{}\tattempts={}\treason={}",
-                                e["identity_json"].as_str().unwrap_or("?"),
+                                e["identity"],
                                 e["attempts"],
                                 text(&e["reason"]),
                             );
@@ -670,8 +673,14 @@ impl Client {
                 });
                 Ok(())
             }
-            Commands::Group(GroupCmd::Redrive { id, identity }) => {
-                let body = serde_json::json!({ "identity_json": identity });
+            Commands::Group(GroupCmd::Redrive {
+                id,
+                identity,
+                dry_run,
+            }) => {
+                let identity: serde_json::Value =
+                    serde_json::from_str(&identity).map_err(|_| ExitCode::from(2u8))?;
+                let body = serde_json::json!({ "identity": identity, "dry_run": dry_run });
                 let v = self
                     .post_json(&format!("/v1/groups/{id}/quarantine/redrive"), &body)
                     .await?;
@@ -679,7 +688,7 @@ impl Client {
                     println!(
                         "group={} identity={} redriven={}",
                         v["group_id"].as_str().unwrap_or("?"),
-                        v["identity_json"].as_str().unwrap_or("?"),
+                        v["identity"],
                         v["redriven"]
                     );
                 });

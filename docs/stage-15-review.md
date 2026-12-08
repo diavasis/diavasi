@@ -13,7 +13,7 @@
 | `cargo doc` with `-D warnings` | pass |
 | `cargo test --all --all-features` | pass. First pass: diavasi binary 12, dataplane client 1, CLI lifecycle 3, MongoDB 29 (1 ignored), Postgres 38 (1 ignored), Redis 21, Scylla 22 (1 ignored), diavasi-core 191, doctests 36 plus 2 per adapter. |
 | `cargo deny check` | advisories, bans, licenses, and sources ok |
-| `cargo llvm-cov --fail-under-lines 85` | pass. Lines 88.97% (22388, 2469 missed). Regions 87.90%. Functions 84.67%. The gate is lines. |
+| `cargo llvm-cov --fail-under-lines 85` | pass. A later run of the same script, after typed keys and `redrive_pending`, was lines 89.07% (22762, 2488 missed). The gate is lines. |
 
 Postgres `tests::late_visibility_outside_window_not_discovered` then passed 20 consecutive runs against `postgres://diavasi:diavasi@127.0.0.1:5433/diavasi` (about 149 seconds, each run asserted `1 passed`).
 
@@ -39,16 +39,12 @@ The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85
 
 ## Still open
 
-- Ledger identity keys are still JSON strings. Redrive canonicalizes on the way in. There is no separate `redrive_pending` table; a `Scheduled` ledger row is the pending marker.
-- `has_open_identity` still scans the buffer, inflight, delayed, and pending-requeue lists. The delayed queue is a `VecDeque`, not a heap.
 - The ack path still reads the ledger once per record. The writes are batched with the checkpoint.
-- `IdentityLedgerState::Delivering` and `SourceMissing` are unused. A missing source row is not a quarantine trigger.
-- No load test that a reconcile page runs within N ticks under a saturated forward fetch. The API does report `queued: true` when the tick waits.
+- `IdentityLedgerState::Delivering` is unused. `SourceMissing` is written when a reconcile page walks past a ledger identity and does not return it. That count is evidence. It does not quarantine the row.
 - A v0.14 binary was not executed against a schema 3 file. The stand-in is `schema_version_too_new_is_rejected`.
 - [docs/bench/stage-15.md](bench/stage-15.md) is a measurement plan. No p99 or amplification number was measured.
 - [The stage 15 tutorial](tutorials/stage-15-reconciliation-and-recovery.md) matches the CLI and HTTP API and has not been executed against a live Postgres, and it is not a CI script.
 - SDK packages have no NACK helper. Java and C# were not run. Git history was not rewritten.
-- Stopped-group redrive opens a temporary `DurableGroup`, which replays scheduled rows into an engine that is then dropped. The store rows remain for the next real open.
 
 ## Intentionally out of this release
 

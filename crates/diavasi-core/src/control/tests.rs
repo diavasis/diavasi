@@ -1103,7 +1103,7 @@ async fn fingerprint_mismatch_fails_closed_on_start() {
 
 #[tokio::test]
 async fn quarantine_list_redrive_and_reconcile_routes() {
-    use crate::core::{QuarantineEntry, QuarantineReason};
+    use crate::core::{OrderingValue, QuarantineEntry, QuarantineReason};
 
     let (_dir, state) = test_state("tok");
     let svc = Arc::clone(&state.service);
@@ -1135,7 +1135,7 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
     assert_eq!(listed["entries"].as_array().unwrap().len(), 0);
 
     // Seed a quarantine row and redrive it.
-    let identity = r#"[{"U64":2}]"#.to_string();
+    let identity = OrderingValue::single_u64(2);
     {
         let store = Arc::clone(svc.store());
         let gid = GroupId::new("rec").unwrap();
@@ -1143,7 +1143,7 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
             .put_quarantine(
                 &gid,
                 &QuarantineEntry {
-                    identity_json: identity.clone(),
+                    identity: identity.clone(),
                     reason: QuarantineReason::MaxAttempts,
                     attempts: 3,
                     quarantined_at_ms: 1,
@@ -1162,7 +1162,7 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
     let listed: serde_json::Value = serde_json::from_slice(&resp).unwrap();
     assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
 
-    let redrive = serde_json::json!({ "identity_json": identity }).to_string();
+    let redrive = serde_json::json!({ "identity": identity }).to_string();
     let (status, resp) = oneshot(
         state.clone(),
         auth_json(
@@ -1217,7 +1217,7 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
         String::from_utf8_lossy(&resp)
     );
 
-    let bad = serde_json::json!({ "identity_json": "not-an-ordering" }).to_string();
+    let bad = serde_json::json!({ "identity": "not-an-ordering" }).to_string();
     let (status, resp) = oneshot(
         state.clone(),
         auth_json(

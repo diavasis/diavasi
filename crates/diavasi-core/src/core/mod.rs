@@ -50,8 +50,8 @@ pub use ordering::{LogicalCursor, OrderingAtom, OrderingValue};
 pub use reconcile::{
     AttemptNote, AttemptOutcome, IdentityLedgerEntry, IdentityLedgerState, LateBand, OnQuota,
     QuarantineEntry, QuarantineReason, ReconcileDomain, ReconcileEpoch, ReconcilePolicy,
-    ReconcilePrepare, RedriveAuditEntry, identity_key, is_safe_nack_reason, lookback_for,
-    lookback_window, ordering_distance, parse_identity_key, retry_delay_ms,
+    ReconcilePrepare, RedriveAuditEntry, RedrivePending, identity_key, is_safe_nack_reason,
+    lookback_for, lookback_window, ordering_distance, parse_identity_key, retry_delay_ms,
 };
 pub use record::{Batch, Record};
 pub use source::{BandCount, ReconcileScanPage, RecordSource, SourceError, SyntheticSource};

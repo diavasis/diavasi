@@ -137,7 +137,7 @@ A cursor is `null` at the start of the stream, otherwise an array of tagged valu
 | `GET /v1/groups/{id}/quarantine` | List durable quarantine rows. |
 | `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row and schedule it again. |
 
-`identity_json` is the canonical ordering JSON. A synthetic id is `[{"U64":42}]`. A Postgres `int8` or `timestamptz` (microseconds) is `[{"I64":42}]`. Whitespace is accepted and stored in that canonical form. Malformed JSON is `400`.
+`identity` is an ordering value, the same shape as a cursor. A synthetic id is `[{"U64":42}]`. A Postgres `int8` or `timestamptz` (microseconds) is `[{"I64":42}]`. A value that is not an ordering is `400`. `dry_run: true` reports whether the row is quarantined and writes nothing. A redrive of a stopped group is stored as `redrive_pending` and applied on the next start.
 
 Statuses:
 
@@ -153,20 +153,20 @@ Statuses:
 ```bash
 curl -s -H "$AUTH" -H 'content-type: application/json' \
   $DIAVASI_URL/v1/groups/orders/quarantine/redrive \
-  -d '{"identity_json":"[{\"I64\":42}]","dry_run":false}'
+  -d '{"identity":[{"I64":42}],"dry_run":false}'
 ```
 
 ```json
-{"group_id": "orders", "identity_json": "[{\"I64\":42}]", "redriven": true}
+{"group_id": "orders", "identity": [{"I64": 42}], "redriven": true}
 ```
 
 ```json
 {"group_id": "orders", "tick_requested": true, "queued": true}
 ```
 
-Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`, `dropped_bands`, and `reconcile_state` (`active` or `quota_exhausted`) when present.
+Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`, `dropped_bands`, `source_missing`, and `reconcile_state` (`active` or `quota_exhausted`) when present. `source_missing` counts ledger identities a reconcile page walked past and did not return. It is not a quarantine reason.
 
-CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]'`.
+CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]' --dry-run`.
 
 ## Store backup
 

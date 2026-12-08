@@ -5,8 +5,8 @@ use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreError, CoreResult, GroupConfig, GroupEngine,
     GroupId, GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
     OnQuota, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcilePrepare,
-    ReconcileScanPage, RedriveAuditEntry, RenewOutcome, RunMeta, identity_key, is_safe_nack_reason,
-    lookback_for, parse_identity_key,
+    ReconcileScanPage, RedriveAuditEntry, RedrivePending, RenewOutcome, RunMeta,
+    is_safe_nack_reason, lookback_for, parse_identity_key,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
@@ -193,9 +193,7 @@ impl<S: StateStore> DurableGroup<S> {
         store.store_lease_epoch(group_id, lease)?;
         engine.set_lease_epoch(lease);
         for entry in store.list_quarantine(group_id)? {
-            if let Some(ordering) = parse_identity_key(&entry.identity_json) {
-                engine.note_quarantined(ordering);
-            }
+            engine.note_quarantined(entry.identity);
         }
         let run = group.run_or_legacy();
         let mut opened = Self {
@@ -231,9 +229,7 @@ impl<S: StateStore> DurableGroup<S> {
             ) {
                 continue;
             }
-            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
-                continue;
-            };
+            let ordering = entry.identity;
             if let Some(record) = self.engine.synthetic_record(&ordering) {
                 records.push(record);
             }
@@ -378,13 +374,9 @@ impl<S: StateStore> DurableGroup<S> {
                 let gid = self.group_id().clone();
                 let epoch = self.store.get_reconcile_epoch(&gid)?;
                 let epoch_id = epoch.as_ref().map(|e| e.epoch_id).unwrap_or(0);
-                let window_lo = epoch
-                    .as_ref()
-                    .and_then(|e| e.window_lo_json.as_deref())
-                    .and_then(parse_identity_key);
+                let window_lo = epoch.as_ref().and_then(|e| e.window_lo.clone());
                 for ordering in orderings {
-                    let identity_json = identity_key(&ordering);
-                    let existing = self.store.get_identity_ledger(&gid, &identity_json)?;
+                    let existing = self.store.get_identity_ledger(&gid, &ordering)?;
                     if existing.is_none() {
                         if let Some(lo) = &window_lo {
                             if &ordering < lo {
@@ -394,7 +386,7 @@ impl<S: StateStore> DurableGroup<S> {
                         self.pending_ledger_inserts = self.pending_ledger_inserts.saturating_add(1);
                     }
                     self.pending_ledger.push(IdentityLedgerEntry {
-                        identity_json,
+                        identity: ordering,
                         first_seen_epoch: existing
                             .as_ref()
                             .map(|e| e.first_seen_epoch)
@@ -469,9 +461,8 @@ impl<S: StateStore> DurableGroup<S> {
             let mut quarantine = Vec::with_capacity(orderings.len());
             let mut ledger = Vec::with_capacity(orderings.len());
             for ordering in orderings {
-                let identity_json = identity_key(ordering);
                 quarantine.push(QuarantineEntry {
-                    identity_json: identity_json.clone(),
+                    identity: ordering.clone(),
                     reason: qreason.clone(),
                     attempts: *attempts,
                     quarantined_at_ms: now_ms,
@@ -479,7 +470,7 @@ impl<S: StateStore> DurableGroup<S> {
                     history: self.engine.take_attempt_history(ordering),
                 });
                 ledger.push(IdentityLedgerEntry {
-                    identity_json,
+                    identity: ordering.clone(),
                     first_seen_epoch: 0,
                     last_seen_epoch: 0,
                     state: IdentityLedgerState::Quarantined,
@@ -530,33 +521,29 @@ impl<S: StateStore> DurableGroup<S> {
     ) -> StoreResult<RedriveApply> {
         let ordering = parse_identity_key(identity_json).ok_or_else(|| {
             StoreError::Core(CoreError::InvalidArgument(
-                "identity_json is not an ordering value".into(),
+                "identity is not an ordering value".into(),
             ))
         })?;
-        let canonical = identity_key(&ordering);
         let gid = self.group_id().clone();
         let rows = self.store.list_quarantine(&gid)?;
-        let Some(row) = rows
-            .into_iter()
-            .find(|entry| parse_identity_key(&entry.identity_json).as_ref() == Some(&ordering))
-        else {
+        let Some(row) = rows.into_iter().find(|entry| entry.identity == ordering) else {
             return Ok(RedriveApply {
                 redriven: false,
                 fetch: None,
             });
         };
         if dry_run {
-            let _ = (canonical, actor);
+            let _ = actor;
             return Ok(RedriveApply {
                 redriven: true,
                 fetch: None,
             });
         }
-        self.store.delete_quarantine(&gid, &row.identity_json)?;
+        self.store.delete_quarantine(&gid, &row.identity)?;
         self.store.put_identity_ledger(
             &gid,
             &IdentityLedgerEntry {
-                identity_json: canonical.clone(),
+                identity: ordering.clone(),
                 first_seen_epoch: 0,
                 last_seen_epoch: 0,
                 state: IdentityLedgerState::Scheduled,
@@ -566,7 +553,7 @@ impl<S: StateStore> DurableGroup<S> {
         self.store.put_redrive_audit(
             &gid,
             &RedriveAuditEntry {
-                identity_json: canonical,
+                identity: ordering.clone(),
                 at_ms: unix_ms(),
                 previous_reason: format!("{:?}", row.reason),
                 actor: actor.to_string(),
@@ -587,6 +574,73 @@ impl<S: StateStore> DurableGroup<S> {
         })
     }
 
+    /// Queue a redrive for a group that is not running. Writes the ledger
+    /// `Scheduled` row, the audit row, and a `redrive_pending` row. The next
+    /// start replays the ledger row and deletes the pending marker. Does not
+    /// open an engine.
+    pub fn queue_stopped_redrive(
+        store: &S,
+        group_id: &GroupId,
+        identity_json: &str,
+        dry_run: bool,
+        actor: &str,
+    ) -> StoreResult<bool> {
+        let ordering = parse_identity_key(identity_json).ok_or_else(|| {
+            StoreError::Core(CoreError::InvalidArgument(
+                "identity is not an ordering value".into(),
+            ))
+        })?;
+        let rows = store.list_quarantine(group_id)?;
+        let Some(row) = rows.into_iter().find(|entry| entry.identity == ordering) else {
+            return Ok(false);
+        };
+        if dry_run {
+            let _ = actor;
+            return Ok(true);
+        }
+        store.delete_quarantine(group_id, &ordering)?;
+        store.put_identity_ledger(
+            group_id,
+            &IdentityLedgerEntry {
+                identity: ordering.clone(),
+                first_seen_epoch: 0,
+                last_seen_epoch: 0,
+                state: IdentityLedgerState::Scheduled,
+                attempts: 0,
+            },
+        )?;
+        store.put_redrive_audit(
+            group_id,
+            &RedriveAuditEntry {
+                identity: ordering.clone(),
+                at_ms: unix_ms(),
+                previous_reason: format!("{:?}", row.reason),
+                actor: actor.to_string(),
+                result: "scheduled".into(),
+            },
+        )?;
+        store.put_redrive_pending(
+            group_id,
+            &RedrivePending {
+                identity: ordering,
+                actor: actor.to_string(),
+                at_ms: unix_ms(),
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Drop pending redrive markers. Ledger `Scheduled` rows stay so open
+    /// replays them. Call this once the runtime has started.
+    pub fn clear_redrive_pending(&self) -> StoreResult<()> {
+        let rows = self.store.list_redrive_pending(self.group_id())?;
+        for row in rows {
+            self.store
+                .delete_redrive_pending(self.group_id(), &row.identity)?;
+        }
+        Ok(())
+    }
+
     /// Scheduled or delivering identities this synthetic engine cannot serve.
     /// The runtime loads them with `fetch_exact`.
     pub fn external_scheduled(&self) -> StoreResult<Vec<OrderingValue>> {
@@ -599,9 +653,7 @@ impl<S: StateStore> DurableGroup<S> {
             ) {
                 continue;
             }
-            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
-                continue;
-            };
+            let ordering = entry.identity;
             if self.engine.synthetic_record(&ordering).is_none() {
                 out.push(ordering);
             }
@@ -630,10 +682,7 @@ impl<S: StateStore> DurableGroup<S> {
         let gid = self.group_id().clone();
         let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
         let resume = if !epoch.completed && epoch.epoch_id > 0 {
-            match (
-                epoch.window_lo_json.as_deref().and_then(parse_identity_key),
-                epoch.window_hi_json.as_deref().and_then(parse_identity_key),
-            ) {
+            match (epoch.window_lo.clone(), epoch.window_hi.clone()) {
                 (Some(lo), Some(hi)) => Some((lo, hi)),
                 _ => None,
             }
@@ -646,7 +695,7 @@ impl<S: StateStore> DurableGroup<S> {
             let Some((lo_ov, hi_ov)) = lookback_for(&frontier_hi, &policy) else {
                 return Ok(None);
             };
-            let old_lo = epoch.window_lo_json.as_deref().and_then(parse_identity_key);
+            let old_lo = epoch.window_lo.clone();
             let mut kept = Vec::new();
             for mut band in epoch.bands.drain(..) {
                 if band.epochs_left <= 1 {
@@ -660,35 +709,27 @@ impl<S: StateStore> DurableGroup<S> {
             if let Some(old_lo) = old_lo {
                 if old_lo < lo_ov {
                     epoch.bands.push(crate::core::LateBand {
-                        lo_json: identity_key(&old_lo),
-                        hi_json: identity_key(&lo_ov),
+                        lo: old_lo,
+                        hi: lo_ov.clone(),
                         count: None,
                         epochs_left: policy.late_watch_epochs.max(1),
                     });
                 }
             }
             epoch.epoch_id = epoch.epoch_id.saturating_add(1);
-            epoch.window_hi_json = Some(identity_key(&hi_ov));
-            epoch.window_lo_json = Some(identity_key(&lo_ov));
-            epoch.continuation_json = None;
+            epoch.window_hi = Some(hi_ov.clone());
+            epoch.window_lo = Some(lo_ov.clone());
+            epoch.continuation = None;
             epoch.completed = false;
             epoch.rediscovered = 0;
             self.store.put_reconcile_epoch(&gid, &epoch)?;
             (lo_ov, hi_ov)
         };
-        let continuation: LogicalCursor = epoch
-            .continuation_json
-            .as_deref()
-            .and_then(parse_identity_key);
+        let continuation: LogicalCursor = epoch.continuation.clone();
         let bands = epoch
             .bands
             .iter()
-            .filter_map(|band| {
-                Some((
-                    parse_identity_key(&band.lo_json)?,
-                    parse_identity_key(&band.hi_json)?,
-                ))
-            })
+            .map(|band| (band.lo.clone(), band.hi.clone()))
             .collect();
         Ok(Some(ReconcilePrepare {
             window_lo: Some(lo_ov),
@@ -720,6 +761,14 @@ impl<S: StateStore> DurableGroup<S> {
         let quota = policy.as_ref().map(|p| p.ledger_quota).unwrap_or(u64::MAX);
         let on_quota = policy.as_ref().map(|p| p.on_quota).unwrap_or_default();
 
+        let returned: Vec<OrderingValue> = page
+            .records
+            .iter()
+            .map(|record| record.ordering.clone())
+            .collect();
+        let scan_start = epoch.continuation.clone();
+        let window_lo = epoch.window_lo.clone();
+        let window_hi = epoch.window_hi.clone();
         let mut entries = Vec::new();
         let mut records = Vec::new();
         let mut inserted = 0u64;
@@ -728,11 +777,10 @@ impl<S: StateStore> DurableGroup<S> {
                 self.note_quota_exhausted(&mut epoch, on_quota);
                 break;
             }
-            let key = identity_key(&record.ordering);
-            let existing = self.store.get_identity_ledger(&gid, &key)?;
+            let existing = self.store.get_identity_ledger(&gid, &record.ordering)?;
             // Only terminal ledger states skip; Scheduled/Delivering may
             // rediscover after a crash (at-least-once). Buffer/inflight dedupe
-            // happens inside ingest_rediscovery.
+            // happens inside ingest_rediscovery. SourceMissing is rescheduled.
             let skip = matches!(
                 existing.as_ref().map(|e| e.state),
                 Some(IdentityLedgerState::Acknowledged) | Some(IdentityLedgerState::Quarantined)
@@ -743,15 +791,21 @@ impl<S: StateStore> DurableGroup<S> {
             if existing.is_none() {
                 inserted = inserted.saturating_add(1);
             }
+            let attempts =
+                if existing.as_ref().map(|e| e.state) == Some(IdentityLedgerState::SourceMissing) {
+                    1
+                } else {
+                    existing.as_ref().map(|e| e.attempts.max(1)).unwrap_or(1)
+                };
             entries.push(IdentityLedgerEntry {
-                identity_json: key,
+                identity: record.ordering.clone(),
                 first_seen_epoch: existing
                     .as_ref()
                     .map(|e| e.first_seen_epoch)
                     .unwrap_or(epoch.epoch_id),
                 last_seen_epoch: epoch.epoch_id,
                 state: IdentityLedgerState::Scheduled,
-                attempts: existing.map(|e| e.attempts.max(1)).unwrap_or(1),
+                attempts,
             });
             records.push(record);
         }
@@ -763,14 +817,50 @@ impl<S: StateStore> DurableGroup<S> {
         check_crash(&self.crash, CrashPoint::AfterLedgerSchedule)?;
         let accepted = self.engine.ingest_rediscovery(records)?;
         epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
+        let scan_hi = if page.window_complete {
+            window_hi
+        } else {
+            returned.last().cloned()
+        };
+        if let Some(scan_hi) = scan_hi {
+            let ledger = self.store.list_identity_ledger(&gid)?;
+            let mut missing_rows = Vec::new();
+            for entry in ledger {
+                let id = &entry.identity;
+                let in_span = match &scan_start {
+                    Some(start) => id > start && id <= &scan_hi,
+                    None => window_lo.as_ref().is_some_and(|lo| id >= lo) && id <= &scan_hi,
+                };
+                if !in_span || returned.iter().any(|seen| seen == id) {
+                    continue;
+                }
+                if !matches!(
+                    entry.state,
+                    IdentityLedgerState::Scheduled
+                        | IdentityLedgerState::Acknowledged
+                        | IdentityLedgerState::Delivering
+                ) {
+                    continue;
+                }
+                epoch.source_missing = epoch.source_missing.saturating_add(1);
+                missing_rows.push(IdentityLedgerEntry {
+                    identity: id.clone(),
+                    first_seen_epoch: entry.first_seen_epoch,
+                    last_seen_epoch: epoch.epoch_id,
+                    state: IdentityLedgerState::SourceMissing,
+                    attempts: entry.attempts,
+                });
+            }
+            if !missing_rows.is_empty() {
+                self.store.put_identity_ledger_batch(&gid, &missing_rows)?;
+            }
+        }
         let mut late_delta = 0u64;
         for band_count in &page.band_counts {
-            let lo_json = identity_key(&band_count.lo);
-            let hi_json = identity_key(&band_count.hi);
             if let Some(band) = epoch
                 .bands
                 .iter_mut()
-                .find(|band| band.lo_json == lo_json && band.hi_json == hi_json)
+                .find(|band| band.lo == band_count.lo && band.hi == band_count.hi)
             {
                 if let Some(previous) = band.count {
                     if band_count.count > previous {
@@ -782,14 +872,14 @@ impl<S: StateStore> DurableGroup<S> {
         }
         epoch.late_beyond_window = epoch.late_beyond_window.saturating_add(late_delta);
         if let Some(cont) = page.continuation {
-            epoch.continuation_json = Some(identity_key(&cont));
+            epoch.continuation = Some(cont);
             epoch.completed = false;
         } else {
-            epoch.continuation_json = None;
+            epoch.continuation = None;
             epoch.completed = true;
         }
         if epoch.completed {
-            if let Some(lo) = epoch.window_lo_json.as_deref().and_then(parse_identity_key) {
+            if let Some(lo) = epoch.window_lo.clone() {
                 let pruned = self.prune_acknowledged_below(&lo)?;
                 epoch.ledger_rows = epoch.ledger_rows.saturating_sub(pruned);
             }
@@ -842,12 +932,9 @@ impl<S: StateStore> DurableGroup<S> {
             if entry.state != IdentityLedgerState::Acknowledged {
                 continue;
             }
-            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
-                continue;
-            };
+            let ordering = entry.identity;
             if ordering < *window_lo && ordering <= committed {
-                self.store
-                    .delete_identity_ledger(&gid, &entry.identity_json)?;
+                self.store.delete_identity_ledger(&gid, &ordering)?;
                 removed = removed.saturating_add(1);
             }
         }
@@ -1011,9 +1098,8 @@ impl<S: StateStore> DurableGroup<S> {
         let mut ledger = Vec::new();
         for (orderings, attempts) in rows {
             for ordering in orderings {
-                let identity_json = identity_key(ordering);
                 quarantine.push(QuarantineEntry {
-                    identity_json: identity_json.clone(),
+                    identity: ordering.clone(),
                     reason: QuarantineReason::LeaseExpired,
                     attempts: *attempts,
                     quarantined_at_ms: now_ms,
@@ -1021,7 +1107,7 @@ impl<S: StateStore> DurableGroup<S> {
                     history: self.engine.take_attempt_history(ordering),
                 });
                 ledger.push(IdentityLedgerEntry {
-                    identity_json,
+                    identity: ordering.clone(),
                     first_seen_epoch: 0,
                     last_seen_epoch: 0,
                     state: IdentityLedgerState::Quarantined,

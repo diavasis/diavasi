@@ -86,9 +86,9 @@ pub trait StateStore: Send + Sync {
     fn get_identity_ledger(
         &self,
         group_id: &GroupId,
-        identity_json: &str,
+        identity: &crate::core::OrderingValue,
     ) -> StoreResult<Option<IdentityLedgerEntry>> {
-        let _ = (group_id, identity_json);
+        let _ = (group_id, identity);
         Ok(None)
     }
 
@@ -117,12 +117,16 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Remove a quarantine row (after redrive resolution).
-    fn delete_quarantine(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
-        let _ = (group_id, identity_json);
+    fn delete_quarantine(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
         Ok(())
     }
 
-    /// List quarantine rows for a group, sorted by `identity_json`.
+    /// List quarantine rows for a group, sorted by identity.
     fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
         let _ = group_id;
         Ok(vec![])
@@ -135,8 +139,12 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Remove one ledger row.
-    fn delete_identity_ledger(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
-        let _ = (group_id, identity_json);
+    fn delete_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
         Ok(())
     }
 
@@ -203,6 +211,35 @@ pub trait StateStore: Send + Sync {
     /// Append a redrive audit row.
     fn put_redrive_audit(&self, group_id: &GroupId, entry: &RedriveAuditEntry) -> StoreResult<()> {
         let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Queue a redrive that a stopped group will apply on start.
+    fn put_redrive_pending(
+        &self,
+        group_id: &GroupId,
+        entry: &crate::core::RedrivePending,
+    ) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Pending redrives for a group.
+    fn list_redrive_pending(
+        &self,
+        group_id: &GroupId,
+    ) -> StoreResult<Vec<crate::core::RedrivePending>> {
+        let _ = group_id;
+        Ok(vec![])
+    }
+
+    /// Drop one pending redrive after the runtime has scheduled it.
+    fn delete_redrive_pending(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
         Ok(())
     }
 }

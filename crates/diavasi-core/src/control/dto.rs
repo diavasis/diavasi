@@ -305,12 +305,15 @@ pub struct DiagnosticsView {
     /// `active` or `quota_exhausted` when a reconcile epoch exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile_state: Option<String>,
+    /// Ledger identities a reconcile page walked past and did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_missing: Option<u64>,
 }
 
 /// `GET /v1/groups/{id}/quarantine`.
 ///
 /// ```json
-/// {"group_id": "orders", "entries": [{"identity_json": "[{\"I64\":42}]", "reason": "poison_nack", "attempts": 1, "quarantined_at_ms": 1700000000000, "history": [{"attempt_id": 7, "outcome": "poison", "at_ms": 1700000000000, "reason": "poison"}]}]}
+/// {"group_id": "orders", "entries": [{"identity": [{"I64": 42}], "reason": "poison_nack", "attempts": 1, "quarantined_at_ms": 1700000000000, "history": [{"attempt_id": 7, "outcome": "poison", "at_ms": 1700000000000, "reason": "poison"}]}]}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineListView {
@@ -322,17 +325,17 @@ pub struct QuarantineListView {
 
 /// `POST /v1/groups/{id}/quarantine/redrive`.
 ///
-/// `identity_json` is canonical ordering JSON. A Postgres `int8` key is
+/// `identity` is an ordering value. A Postgres `int8` key is
 /// `[{"I64":42}]`, not `[{"U64":42}]`. Malformed JSON is HTTP 400. A missing
 /// row returns `redriven: false`.
 ///
 /// ```json
-/// {"identity_json": "[{\"I64\":42}]", "dry_run": false}
+/// {"identity": [{"I64": 42}], "dry_run": false}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveRequest {
-    /// Canonical identity JSON (ordering atoms).
-    pub identity_json: String,
+    /// Record key. An ordering value, for example `[{"I64":42}]`.
+    pub identity: serde_json::Value,
     /// When true, report whether the identity is quarantined and change nothing.
     #[serde(default)]
     pub dry_run: bool,
@@ -341,14 +344,14 @@ pub struct RedriveRequest {
 /// Result of a redrive.
 ///
 /// ```json
-/// {"group_id": "orders", "identity_json": "[{\"I64\":42}]", "redriven": true}
+/// {"group_id": "orders", "identity": [{"I64": 42}], "redriven": true}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveView {
     /// Group id.
     pub group_id: String,
     /// Identity that was redriven.
-    pub identity_json: String,
+    pub identity: crate::core::OrderingValue,
     /// False when the identity was not in quarantine (idempotent no-op).
     pub redriven: bool,
 }

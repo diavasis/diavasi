@@ -41,7 +41,7 @@ Lateness is measured in the **validated order-key domain**, not wall clock. Inte
 ### Durable reconciliation
 
 - Dual cursor unchanged: forward `discovery_frontier` never regresses; committed cursor never regresses.
-- Schema 3 adds an identity ledger, reconcile epochs and continuations, a quarantine table, a redrive audit table, and a per-group lease epoch. The store keeps identity keys, not payloads.
+- Schema 3 adds an identity ledger, reconcile epochs and continuations, a quarantine table, a redrive audit table, a `redrive_pending` table, and a per-group lease epoch. Record keys in those rows are `OrderingValue`s. The redb key is `identity_key` of that value. The store keeps identity keys, not payloads. The table list is in `crates/diavasi-core/src/store/redb/keys.rs`.
 - Never mark an identity seen before it is durably scheduled for delivery (crash between discover and schedule must rediscover).
 - Rediscoveries inject into the delivery buffer without moving the forward frontier.
 - v0.14 checkpoints are **not** reinterpreted as reconciled history. Coverage requires a new `reconciled` run (fingerprint) or an explicit baseline reconcile epoch.
