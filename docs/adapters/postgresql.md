@@ -18,9 +18,11 @@ Delivery stays at-least-once. Unacked rows are read again after a crash. The dat
 - Text order is `COLLATE "C"`. An index serves that sort only when it is declared with the same collation, for example `CREATE UNIQUE INDEX ON events (name COLLATE "C", id)`. Without one, each read sorts the filtered table.
 - The connection password is the sealed secret. `sslmode` is `disable`, `require`, or `verify-full`; both TLS modes verify the server certificate against the public roots, or against `ca_pem` when it is set.
 
-## Consumption modes (v0.14)
+## Consumption modes (v0.14+)
 
-See [ADR 0014](../adr/0014-consumption-contracts.md). Default create is `best_effort` with `operator_asserted` provenance. `monotonic` requires catalog uniqueness and forbids `acknowledge_unsafe`. `sealed` needs an explicit finite boundary (`sealed_max_key` / `sealed_snapshot_id` or `source_boundary`). `reconciled` is rejected.
+See [ADR 0014](../adr/0014-consumption-contracts.md) and [ADR 0015](../adr/0015-reconciliation-and-recovery.md). Default create is `best_effort` with `operator_asserted` provenance. `monotonic` requires catalog uniqueness and forbids `acknowledge_unsafe`. `sealed` needs an explicit finite boundary (`sealed_max_key` / `sealed_snapshot_id` or `source_boundary`).
+
+`reconciled` is offered when the catalog proves a unique `order_by` prefix. Lookback is a **key-domain** window behind the discovery frontier (`lookback_keys`), not a wall-clock SLA. Rows that become visible outside that window are counted as `late_beyond_window` and are not silently discovered. Updates/deletes are evidence-only (`source_missing`); v0.15 rediscovers immutable inserts.
 
 ## Limitation
 

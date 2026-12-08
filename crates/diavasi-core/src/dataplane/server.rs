@@ -380,11 +380,19 @@ async fn drive_session(
                                         }
                                     }
                                 }
-                                Effect::Ack { batch_id } => {
+                                Effect::Ack {
+                                    batch_id,
+                                    attempt_id,
+                                } => {
                                     if let Some(consumer) = joined.as_ref() {
+                                        let attempt = if attempt_id == 0 {
+                                            None
+                                        } else {
+                                            Some(attempt_id)
+                                        };
                                         if let Err(e) = consumer
                                             .handle
-                                            .ack(BatchId::from_u64(batch_id))
+                                            .ack_attempt(BatchId::from_u64(batch_id), attempt)
                                             .await
                                         {
                                             tracing::warn!(
@@ -392,6 +400,42 @@ async fn drive_session(
                                                 consumer_id = %consumer.consumer.as_str(),
                                                 error = %e,
                                                 "ack failed"
+                                            );
+                                            session.close();
+                                            let _ = tx
+                                                .send(Ok(error_envelope(INTERNAL, e.to_string())))
+                                                .await;
+                                            failed = true;
+                                        }
+                                    }
+                                }
+                                Effect::Nack {
+                                    batch_id,
+                                    attempt_id,
+                                    poison,
+                                    reason,
+                                } => {
+                                    if let Some(consumer) = joined.as_ref() {
+                                        let attempt = if attempt_id == 0 {
+                                            None
+                                        } else {
+                                            Some(attempt_id)
+                                        };
+                                        if let Err(e) = consumer
+                                            .handle
+                                            .nack_attempt(
+                                                BatchId::from_u64(batch_id),
+                                                attempt,
+                                                poison,
+                                                reason,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                group_id = %consumer.handle.group_id(),
+                                                consumer_id = %consumer.consumer.as_str(),
+                                                error = %e,
+                                                "nack failed"
                                             );
                                             session.close();
                                             let _ = tx
@@ -564,5 +608,7 @@ fn batch_to_proto(batch: &Batch) -> RecordBatch {
                 payload: record.payload.clone(),
             })
             .collect(),
+        attempt_id: batch.attempt_id,
+        lease_deadline_unix_ms: batch.lease_deadline_unix_ms.unwrap_or(0),
     }
 }

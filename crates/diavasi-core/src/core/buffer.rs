@@ -116,6 +116,11 @@ impl BoundedBuffer {
         self.records.clear();
         self.bytes = 0;
     }
+
+    /// Iterate records currently held (for identity dedupe).
+    pub fn iter(&self) -> impl Iterator<Item = &Record> {
+        self.records.iter()
+    }
 }
 
 #[cfg(test)]

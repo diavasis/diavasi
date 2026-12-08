@@ -185,6 +185,7 @@ impl Lab {
                 source_spec: Some(spec),
                 consumption_mode: None,
                 source_boundary: None,
+                reconcile: None,
             })
             .await
             .unwrap();
@@ -322,6 +323,7 @@ async fn unsupported_kind_is_rejected_before_connect() {
             source_spec: Some(serde_json::json!({"collection": "docs"})),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -978,6 +980,7 @@ async fn unsafe_contract_requires_acknowledgement() {
             source_spec: Some(spec.clone()),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -998,6 +1001,7 @@ async fn unsafe_contract_requires_acknowledgement() {
             source_spec: Some(ack),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap();
@@ -1131,6 +1135,7 @@ async fn missing_collection_is_rejected() {
             source_spec: Some(serde_json::json!({"collection": "nope"})),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -1183,6 +1188,7 @@ async fn try_group(
             source_spec: Some(spec),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .map(|_| ())

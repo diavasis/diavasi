@@ -165,6 +165,7 @@ impl Lab {
                 source_spec: Some(spec),
                 consumption_mode: None,
                 source_boundary: None,
+                reconcile: None,
             })
             .await
             .unwrap();
@@ -813,6 +814,7 @@ async fn unsafe_contract_requires_acknowledgement() {
             source_spec: Some(spec.clone()),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();
@@ -833,6 +835,7 @@ async fn unsafe_contract_requires_acknowledgement() {
             source_spec: Some(ack),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap();
@@ -1183,6 +1186,7 @@ async fn try_group(
             source_spec: Some(spec),
             consumption_mode: None,
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .map(|_| ())
@@ -1355,6 +1359,230 @@ async fn late_visibility_best_effort_omits_behind_cursor() {
     outcome.unwrap();
 }
 
+/// Reconciled lookback rediscovers an in-window late commit that best_effort missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_visibility_reconciled_rediscovers_in_window() {
+    let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
+        return;
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        lab.admin
+            .execute(
+                &format!("INSERT INTO {} (id, note) VALUES (1, 'seed')", lab.table),
+                &[],
+            )
+            .await
+            .unwrap();
+        let spec = lab.spec(int_order("id", "int8"), &["note"], None);
+        // Create reconciled group with small lookback covering id=0 when frontier is 2.
+        let n = lab.table.rsplit('_').next().unwrap();
+        lab.service
+            .create_group(GroupCreateRequest {
+                group_id: "late_rec".into(),
+                total_records: 0,
+                payload_size: 0,
+                max_buffer_records: 64,
+                max_buffer_bytes: 1024 * 1024,
+                batch_max_records: 8,
+                batch_timeout_ms: 5_000,
+                ordering_contract: "postgres-keyset".into(),
+                connection_id: Some(format!("pg{n}")),
+                source_spec: Some(spec),
+                consumption_mode: Some(diavasi::core::ConsumptionMode::Reconciled),
+                source_boundary: None,
+                reconcile: Some(diavasi::core::ReconcilePolicy {
+                    lookback_keys: 10,
+                    scan_interval_ms: 200,
+                    ..diavasi::core::ReconcilePolicy::default()
+                }),
+            })
+            .await
+            .expect("reconciled create");
+        lab.service.start_group("late_rec").await.unwrap();
+        assert_eq!(
+            drain_i64_deadline(
+                &lab.service,
+                "late_rec",
+                "c0",
+                Some(1),
+                Duration::from_secs(10)
+            )
+            .await,
+            vec![1]
+        );
+
+        let url = database_url().unwrap();
+        let table = lab.table.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<()>();
+        let late_txn = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("late-visibility runtime");
+            runtime.block_on(async move {
+                let (endpoint, _) = PgEndpoint::from_database_url(&url).unwrap();
+                let client = connect(&endpoint).await.expect("late-visibility session");
+                client.batch_execute("BEGIN").await.unwrap();
+                client
+                    .execute(
+                        &format!("INSERT INTO {table} (id, note) VALUES (0, 'late')"),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let _ = ready_tx.send(());
+                match commit_rx.await {
+                    Ok(()) => {
+                        let _ = client.batch_execute("COMMIT").await;
+                    }
+                    Err(_) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                    }
+                }
+            });
+        });
+        ready_rx.await.expect("late txn became ready");
+
+        lab.admin
+            .execute(
+                &format!("INSERT INTO {} (id, note) VALUES (2, 'ahead')", lab.table),
+                &[],
+            )
+            .await
+            .unwrap();
+        leave_consumer(&lab.service, "late_rec", "c0").await;
+        let more = drain_i64_deadline(
+            &lab.service,
+            "late_rec",
+            "c1",
+            Some(1),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(more, vec![2]);
+
+        let _ = commit_tx.send(());
+        late_txn.join().expect("late txn thread");
+        leave_consumer(&lab.service, "late_rec", "c1").await;
+
+        // Trigger reconcile and wait for rediscovery of id=0.
+        lab.service
+            .reconcile(
+                "late_rec",
+                diavasi::control::ReconcileRequest { dry_run: false },
+            )
+            .await
+            .unwrap();
+        let after = drain_i64_deadline(
+            &lab.service,
+            "late_rec",
+            "c2",
+            Some(1),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(
+            after,
+            vec![0],
+            "reconciled lookback should rediscover in-window id=0"
+        );
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "late_visibility_reconciled_rediscovers_in_window timed out"
+    );
+    outcome.unwrap();
+}
+
+/// Outside the lookback window: late key is not rediscovered; below-window hint is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_visibility_outside_window_not_discovered() {
+    let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
+        return;
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(40), async {
+        lab.admin
+            .batch_execute(&format!(
+                "INSERT INTO {} (id, note) VALUES (100, 'seed'), (101, 'a'), (102, 'b')",
+                lab.table
+            ))
+            .await
+            .unwrap();
+        let spec = lab.spec(int_order("id", "int8"), &["note"], None);
+        let n = lab.table.rsplit('_').next().unwrap();
+        lab.service
+            .create_group(GroupCreateRequest {
+                group_id: "late_out".into(),
+                total_records: 0,
+                payload_size: 0,
+                max_buffer_records: 64,
+                max_buffer_bytes: 1024 * 1024,
+                batch_max_records: 8,
+                batch_timeout_ms: 5_000,
+                ordering_contract: "postgres-keyset".into(),
+                connection_id: Some(format!("pg{n}")),
+                source_spec: Some(spec),
+                consumption_mode: Some(diavasi::core::ConsumptionMode::Reconciled),
+                source_boundary: None,
+                reconcile: Some(diavasi::core::ReconcilePolicy {
+                    lookback_keys: 2,
+                    scan_interval_ms: 200,
+                    ..diavasi::core::ReconcilePolicy::default()
+                }),
+            })
+            .await
+            .expect("reconciled create");
+        lab.service.start_group("late_out").await.unwrap();
+        let got = drain_i64_deadline(
+            &lab.service,
+            "late_out",
+            "c0",
+            Some(3),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(got, vec![100, 101, 102]);
+
+        // Late insert far behind the frontier / lookback of 2 → outside window.
+        lab.admin
+            .execute(
+                &format!("INSERT INTO {} (id, note) VALUES (1, 'late')", lab.table),
+                &[],
+            )
+            .await
+            .unwrap();
+        leave_consumer(&lab.service, "late_out", "c0").await;
+        lab.service
+            .reconcile(
+                "late_out",
+                diavasi::control::ReconcileRequest { dry_run: false },
+            )
+            .await
+            .unwrap();
+        // Allow the reconcile page to apply.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let after =
+            drain_i64_deadline(&lab.service, "late_out", "c1", None, Duration::from_secs(8)).await;
+        assert!(
+            after.is_empty(),
+            "outside-window id=1 must not be rediscovered: {after:?}"
+        );
+        let diag = lab.service.diagnostics("late_out").await.unwrap();
+        assert!(
+            diag.late_beyond_window.unwrap_or(0) > 0,
+            "expected late_beyond_window hint, got {diag:?}"
+        );
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "late_visibility_outside_window_not_discovered timed out"
+    );
+    outcome.unwrap();
+}
+
 #[tokio::test]
 async fn monotonic_rejected_with_acknowledge_unsafe() {
     let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
@@ -1380,6 +1608,7 @@ async fn monotonic_rejected_with_acknowledge_unsafe() {
             source_spec: Some(spec),
             consumption_mode: Some(diavasi::core::ConsumptionMode::Monotonic),
             source_boundary: None,
+            reconcile: None,
         })
         .await
         .unwrap_err();

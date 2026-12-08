@@ -80,10 +80,10 @@ fn schema_open_reopen_idempotent() {
     let path = dir.path().join("diavasi.redb");
     {
         let store = RedbStore::create(&path).unwrap();
-        assert_eq!(store.schema_version(), 2);
+        assert_eq!(store.schema_version(), 3);
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 2);
+    assert_eq!(store.schema_version(), 3);
     assert!(store.list_groups().unwrap().is_empty());
 }
 
@@ -588,7 +588,7 @@ fn schema_version_too_new_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 99,
-                supported: 2
+                supported: 3
             }
         ),
         "{err:?}"
@@ -622,7 +622,7 @@ fn schema_version_too_old_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 0,
-                supported: 2
+                supported: 3
             }
         ),
         "{err:?}"
@@ -674,7 +674,7 @@ fn schema_v1_migrates_to_v2_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 2);
+    assert_eq!(store.schema_version(), 3);
     let group = store
         .get_group(&GroupId::new("legacy-g").unwrap())
         .unwrap()
@@ -997,4 +997,206 @@ fn crash_point_display_and_trait_defaults() {
     store
         .commit_progress_with_hook(&group, &cursor, &cursor, &|| Ok(()))
         .unwrap();
+}
+
+#[test]
+fn schema3_identity_quarantine_and_redrive() {
+    use crate::core::{
+        IdentityLedgerEntry, IdentityLedgerState, QuarantineEntry, QuarantineReason, identity_key,
+    };
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("q").unwrap();
+    let config = cfg("q", 4, 4, 1);
+    let mut g = DurableGroup::create(Arc::clone(&store), config, "synthetic-u64").unwrap();
+    g.start().unwrap();
+    g.engine_mut().set_max_delivery_attempts(1);
+    let worker = ConsumerId::new("w").unwrap();
+    g.join_consumer(worker.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    let batch = g.assign_batch(&worker).unwrap();
+    let outcome = g.nack_attempt(batch.id, None, true, "poison").unwrap();
+    assert!(matches!(
+        outcome,
+        crate::core::NackOutcome::Quarantine { .. }
+    ));
+    let listed = store.list_quarantine(&gid).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].reason, QuarantineReason::PoisonNack);
+    let key = listed[0].identity_json.clone();
+    let ledger = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
+    assert_eq!(ledger.state, IdentityLedgerState::Quarantined);
+
+    assert!(g.redrive(&key).unwrap());
+    assert!(store.list_quarantine(&gid).unwrap().is_empty());
+    let ledger = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
+    assert_eq!(ledger.state, IdentityLedgerState::Scheduled);
+    assert_eq!(ledger.attempts, 0);
+    assert!(!g.redrive(&key).unwrap());
+
+    // Direct ledger/epoch CRUD.
+    let epoch = crate::core::ReconcileEpoch {
+        epoch_id: 1,
+        window_hi_json: Some(identity_key(&OrderingValue::single_u64(4))),
+        window_lo_json: Some(identity_key(&OrderingValue::single_u64(1))),
+        continuation_json: None,
+        completed: true,
+        rediscovered: 2,
+        late_beyond_window: 1,
+    };
+    store.put_reconcile_epoch(&gid, &epoch).unwrap();
+    assert_eq!(
+        store
+            .get_reconcile_epoch(&gid)
+            .unwrap()
+            .unwrap()
+            .rediscovered,
+        2
+    );
+    let entry = IdentityLedgerEntry {
+        identity_json: identity_key(&OrderingValue::single_u64(99)),
+        first_seen_epoch: 1,
+        last_seen_epoch: 1,
+        state: IdentityLedgerState::Scheduled,
+        attempts: 1,
+    };
+    store.put_identity_ledger(&gid, &entry).unwrap();
+    assert!(store.count_identity_ledger(&gid).unwrap() >= 1);
+    let q = QuarantineEntry {
+        identity_json: entry.identity_json.clone(),
+        reason: QuarantineReason::MaxAttempts,
+        attempts: 3,
+        quarantined_at_ms: 1,
+        note: None,
+    };
+    store.put_quarantine(&gid, &q).unwrap();
+    store.delete_quarantine(&gid, &q.identity_json).unwrap();
+}
+
+#[test]
+fn reconcile_ledger_quota_stops_scheduling() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, ReconcileScanPage, RunMeta,
+        RunOutcome, SourceBoundary, identity_key,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let config = cfg("quota", 0, 32, 4);
+    let run = RunMeta {
+        run_id: "r1".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            lookback_keys: 100,
+            ledger_quota: 1,
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        config,
+        "synthetic-u64",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    g.apply_reconcile_policy_to_engine();
+    // Seed epoch so apply_reconcile_page has a home.
+    store
+        .put_reconcile_epoch(
+            &GroupId::new("quota").unwrap(),
+            &crate::core::ReconcileEpoch {
+                epoch_id: 1,
+                window_hi_json: Some(identity_key(&OrderingValue::single_u64(10))),
+                window_lo_json: Some(identity_key(&OrderingValue::single_u64(1))),
+                continuation_json: None,
+                completed: false,
+                rediscovered: 0,
+                late_beyond_window: 0,
+            },
+        )
+        .unwrap();
+    let page = ReconcileScanPage {
+        records: vec![
+            crate::core::Record {
+                ordering: OrderingValue::single_u64(1),
+                payload: Bytes::from_static(b"a"),
+            },
+            crate::core::Record {
+                ordering: OrderingValue::single_u64(2),
+                payload: Bytes::from_static(b"b"),
+            },
+        ],
+        continuation: None,
+        window_complete: true,
+        below_window_hint: 0,
+    };
+    let accepted = g.apply_reconcile_page(page).unwrap();
+    assert_eq!(accepted, 1, "ledger_quota=1 must stop after one schedule");
+}
+
+#[test]
+fn reconcile_property_in_window_keys_are_scheduled() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, ReconcileScanPage, RunMeta,
+        RunOutcome, SourceBoundary, lookback_window,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let config = cfg("prop", 0, 64, 8);
+    let run = RunMeta {
+        run_id: "r2".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy::default()),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        config,
+        "synthetic-u64",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    let frontier = OrderingValue::single_u64(10);
+    let (lo, hi) = lookback_window(&frontier, 5).unwrap();
+    assert_eq!(lo, OrderingValue::single_u64(6));
+    assert_eq!(hi, frontier);
+    store
+        .put_reconcile_epoch(
+            &GroupId::new("prop").unwrap(),
+            &crate::core::ReconcileEpoch {
+                epoch_id: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut records = Vec::new();
+    for id in 6..=10u64 {
+        records.push(crate::core::Record {
+            ordering: OrderingValue::single_u64(id),
+            payload: Bytes::from_static(b"x"),
+        });
+    }
+    let accepted = g
+        .apply_reconcile_page(ReconcileScanPage {
+            records,
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 3,
+        })
+        .unwrap();
+    assert_eq!(accepted, 5, "all in-window unseen keys scheduled");
+    let epoch = g.reconcile_epoch().unwrap().unwrap();
+    assert_eq!(epoch.late_beyond_window, 3);
+    assert!(epoch.completed);
 }

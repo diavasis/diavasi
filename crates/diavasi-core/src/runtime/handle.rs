@@ -77,8 +77,51 @@ impl GroupHandle {
 
     /// Complete a batch. Answered after its checkpoint is written, unless a checkpoint interval is set.
     pub async fn ack(&self, batch_id: BatchId) -> RuntimeResult<()> {
-        self.call(|reply| RuntimeCommand::Ack { batch_id, reply })
+        self.ack_attempt(batch_id, None).await
+    }
+
+    /// Complete a batch with optional attempt fencing.
+    pub async fn ack_attempt(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> RuntimeResult<()> {
+        self.call(|reply| RuntimeCommand::Ack {
+            batch_id,
+            attempt_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Nack a batch (requeue or quarantine).
+    pub async fn nack_attempt(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: String,
+    ) -> RuntimeResult<()> {
+        self.call(|reply| RuntimeCommand::Nack {
+            batch_id,
+            attempt_id,
+            poison,
+            reason,
+            reply,
+        })
+        .await
+    }
+
+    /// Request a reconcile scan tick for a reconciled group.
+    pub async fn reconcile_tick(&self) -> RuntimeResult<()> {
+        self.tx
+            .send_timeout(RuntimeCommand::ReconcileTick, DEFAULT_SEND_TIMEOUT)
             .await
+            .map_err(|e| match e {
+                mpsc::error::SendTimeoutError::Timeout(_) => RuntimeError::ChannelFull,
+                mpsc::error::SendTimeoutError::Closed(_) => RuntimeError::ChannelClosed,
+            })?;
+        Ok(())
     }
 
     /// The committed cursor in memory.

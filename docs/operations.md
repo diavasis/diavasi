@@ -79,4 +79,4 @@ A running server copies its store with `diavasi store backup <absolute path>` (`
 
 Without the API, stop the server (SIGTERM) before copying the store file; redb allows one writer and a copy of a running store may be torn. Keep the key apart from the backup: without the key the connection secrets cannot be opened.
 
-The store records a schema version. A server refuses a store with a version it does not support, newer or older; this release reads version 1.
+The store records a schema version. This release writes schema version 3 (identity ledger, reconcile epochs, quarantine). Opening a schema 1 or 2 store migrates it in place to 3 without moving committed cursors or reinterpreting groups as reconciled. Schema 0 and any version newer than this binary are refused.

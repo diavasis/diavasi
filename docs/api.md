@@ -37,7 +37,7 @@ curl -s -H "$AUTH" $DIAVASI_URL/v1/status
 ```
 
 ```json
-{"version": "0.14.0", "schema_version": 2, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+{"version": "0.15.0", "schema_version": 3, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
 ```
 
 ## Connections
@@ -103,7 +103,8 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/groups -d
 | `batch_timeout_ms` | At least 100. A batch not acked in time is delivered again. |
 | `ordering_contract` | Optional label, at most 1024 bytes. Stored and shown, not interpreted. Defaults to `synthetic-u64`, or to the connection's `kind`. |
 | `connection_id`, `source_spec` | Both or neither. The spec keys depend on the adapter; an unknown key or a wrong type is `400`, with the key named. |
-| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`. `reconciled` is `400`. |
+| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`, `reconciled`. `reconciled` requires adapter capability (Postgres unique order prefix, or synthetic) and an optional `reconcile` policy. |
+| `reconcile` | Optional policy when mode is `reconciled`: `lookback_keys`, `scan_interval_ms`, `ledger_quota`, `max_delivery_attempts`, retry backoff fields. Defaults apply for omitted fields. |
 | `source_boundary` | Optional finite boundary. Synthetic groups with `total_records` get a synthetic boundary. Sealed adapter groups need `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field. |
 
 A group as returned:
@@ -117,7 +118,7 @@ A group as returned:
  "source_boundary": {"kind": "none"}, "run_fingerprint": "…", "run_outcome": "active", "run_id": "…"}
 ```
 
-`lifecycle` agrees with `running`; see [operations.md](operations.md#lifecycle). Consumption fields follow [ADR 0014](adr/0014-consumption-contracts.md).
+`lifecycle` agrees with `running`; see [operations.md](operations.md#lifecycle). Consumption fields follow [ADR 0014](adr/0014-consumption-contracts.md) and [ADR 0015](adr/0015-reconciliation-and-recovery.md).
 
 Checkpoint:
 
@@ -127,6 +128,18 @@ Checkpoint:
 ```
 
 A cursor is `null` at the start of the stream, otherwise an array of tagged values in order-by order: `I64` for integers and timestamps (microseconds for Postgres, milliseconds for MongoDB dates), `U64` for synthetic ids and Redis stream id parts, `Bytes` for text and binary keys. `live_cursor` is `null` when the group is not running and can lead `durable_cursor` by one checkpoint interval. `discovery_frontier` is the furthest ingested discovery position (defaults to the durable cursor for legacy checkpoints).
+
+## Reconciliation and quarantine
+
+| Route | Returns |
+| --- | --- |
+| `POST /v1/groups/{id}/reconcile` | Start or continue a reconcile scan tick on a running `reconciled` group. Body: `{"dry_run": false}`. Dry-run returns the current epoch without scheduling. |
+| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows (`identity_json`, reason, attempts, timestamps). |
+| `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row so the next lookback can rediscover it. Body: `{"identity_json": "…"}`. Idempotent; never rewinds the committed cursor. |
+
+Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, and `late_beyond_window` when present.
+
+CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '…'`.
 
 ## Store backup
 
@@ -147,4 +160,4 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/store/bac
 
 ## Data plane
 
-Consumers do not use HTTP. They open `DataPlane.Consume` on `--data-bind` with TLS and the same bearer token. The session is in [ADR 0007](adr/0007-protocol-v1.md) and the SDKs in [clients/README.md](../clients/README.md).
+Consumers do not use HTTP. They open `DataPlane.Consume` on `--data-bind` with TLS and the same bearer token. The session is in [ADR 0007](adr/0007-protocol-v1.md) and the SDKs in [clients/README.md](../clients/README.md). Batches may carry `attempt_id` / lease deadline; clients may `Ack` or `Nack` with the same `attempt_id` (0 means legacy). See [ADR 0015](adr/0015-reconciliation-and-recovery.md).

@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    ConsumptionMode, GroupConfig, GroupLifecycle, GuaranteeProvenance, LogicalCursor, RunMeta,
-    RunOutcome, SourceBoundary,
+    ConsumptionMode, GroupConfig, GroupLifecycle, GuaranteeProvenance, LogicalCursor,
+    ReconcilePolicy, RunMeta, RunOutcome, SourceBoundary,
 };
 
 /// `POST /v1/connections`.
@@ -93,6 +93,9 @@ pub struct GroupCreateRequest {
     /// `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field.
     #[serde(default)]
     pub source_boundary: Option<SourceBoundary>,
+    /// Reconcile policy when `consumption_mode` is `reconciled` (defaults apply).
+    #[serde(default)]
+    pub reconcile: Option<ReconcilePolicy>,
 }
 
 /// A group as the API returns it. `lifecycle` agrees with `running`.
@@ -148,6 +151,9 @@ pub struct GroupView {
     /// Run id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Reconcile policy when mode is reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<ReconcilePolicy>,
 }
 
 /// `GET /v1/groups/{id}/checkpoint`.
@@ -183,12 +189,13 @@ pub fn apply_run_to_view(view: &mut GroupView, run: &RunMeta) {
     view.run_fingerprint = Some(run.fingerprint.clone());
     view.run_outcome = Some(run.outcome);
     view.run_id = Some(run.run_id.clone());
+    view.reconcile = run.reconcile.clone();
 }
 
 /// `GET /v1/status`.
 ///
 /// ```json
-/// {"version": "0.14.0", "schema_version": 2, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+/// {"version": "0.15.0", "schema_version": 3, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusView {
@@ -276,6 +283,68 @@ pub struct DiagnosticsView {
     pub last_stop_reason: Option<String>,
     /// True after the supervisor restarted the group in this process.
     pub recovered: bool,
+    /// Durable quarantine row count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_count: Option<u64>,
+    /// Latest reconcile epoch id when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_epoch_id: Option<u64>,
+    /// Rediscoveries in the latest epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_rediscovered: Option<u64>,
+    /// Late-beyond-window count in the latest epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_beyond_window: Option<u64>,
+    /// Identity ledger size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_entries: Option<u64>,
+}
+
+/// `GET /v1/groups/{id}/quarantine`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineListView {
+    /// Group id.
+    pub group_id: String,
+    /// Quarantine rows.
+    pub entries: Vec<crate::core::QuarantineEntry>,
+}
+
+/// `POST /v1/groups/{id}/quarantine/redrive`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedriveRequest {
+    /// Canonical identity JSON (ordering atoms).
+    pub identity_json: String,
+}
+
+/// Result of a redrive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedriveView {
+    /// Group id.
+    pub group_id: String,
+    /// Identity that was redriven.
+    pub identity_json: String,
+    /// False when the identity was not in quarantine (idempotent no-op).
+    pub redriven: bool,
+}
+
+/// `POST /v1/groups/{id}/reconcile` — start or continue a reconcile scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileRequest {
+    /// When true, only report current epoch without scheduling a tick.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Reconcile status / initiate response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileView {
+    /// Group id.
+    pub group_id: String,
+    /// Whether a tick was requested.
+    pub tick_requested: bool,
+    /// Current epoch, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<crate::core::ReconcileEpoch>,
 }
 
 /// `POST /v1/store/backup`.

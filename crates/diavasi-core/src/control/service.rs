@@ -13,7 +13,8 @@ use crate::store::{
 
 use super::dto::{
     BackupRequest, BackupView, CheckpointView, ConnectionCreateRequest, ConnectionView,
-    ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView, StatusView,
+    ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView, QuarantineListView,
+    ReconcileRequest, ReconcileView, RedriveRequest, RedriveView, StatusView,
     group_config_from_create,
 };
 use super::error::{ControlError, ControlResult};
@@ -367,6 +368,7 @@ impl ControlService {
             mode,
             boundary,
             &req.group_id,
+            req.reconcile.as_ref(),
         )
         .map_err(|e| {
             // Best-effort metric; lock contention should not hide the 400.
@@ -592,6 +594,93 @@ impl ControlService {
                 .and_then(|outcome| outcome.last_stop_reason.as_ref())
                 .map(ToString::to_string),
             recovered: outcome.map(|outcome| outcome.recovered).unwrap_or(false),
+            quarantine_count: Some(self.store.list_quarantine(&gid)?.len() as u64),
+            reconcile_epoch_id: self.store.get_reconcile_epoch(&gid)?.map(|e| e.epoch_id),
+            reconcile_rediscovered: self
+                .store
+                .get_reconcile_epoch(&gid)?
+                .map(|e| e.rediscovered),
+            late_beyond_window: self
+                .store
+                .get_reconcile_epoch(&gid)?
+                .map(|e| e.late_beyond_window),
+            ledger_entries: Some(self.store.count_identity_ledger(&gid)?),
+        })
+    }
+
+    /// `GET /v1/groups/{id}/quarantine`.
+    pub async fn list_quarantine(&self, id: &str) -> ControlResult<QuarantineListView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if self.store.get_group(&gid)?.is_none() {
+            return Err(ControlError::NotFound(format!("group not found: {id}")));
+        }
+        let mut entries = self.store.list_quarantine(&gid)?;
+        entries.sort_by(|a, b| a.identity_json.cmp(&b.identity_json));
+        Ok(QuarantineListView {
+            group_id: id.to_string(),
+            entries,
+        })
+    }
+
+    /// `POST /v1/groups/{id}/quarantine/redrive`.
+    pub async fn redrive(&self, id: &str, req: RedriveRequest) -> ControlResult<RedriveView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if self.store.get_group(&gid)?.is_none() {
+            return Err(ControlError::NotFound(format!("group not found: {id}")));
+        }
+        let before = self.store.list_quarantine(&gid)?;
+        let redriven = before.iter().any(|e| e.identity_json == req.identity_json);
+        if redriven {
+            self.store.delete_quarantine(&gid, &req.identity_json)?;
+            let ledger = crate::core::IdentityLedgerEntry {
+                identity_json: req.identity_json.clone(),
+                first_seen_epoch: 0,
+                last_seen_epoch: 0,
+                state: crate::core::IdentityLedgerState::Scheduled,
+                attempts: 0,
+            };
+            self.store.put_identity_ledger(&gid, &ledger)?;
+            // Nudge a running group to rescan.
+            if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
+                let _ = handle.reconcile_tick().await;
+            }
+        }
+        Ok(RedriveView {
+            group_id: id.to_string(),
+            identity_json: req.identity_json,
+            redriven,
+        })
+    }
+
+    /// `POST /v1/groups/{id}/reconcile`.
+    pub async fn reconcile(&self, id: &str, req: ReconcileRequest) -> ControlResult<ReconcileView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        let group = self
+            .store
+            .get_group(&gid)?
+            .ok_or_else(|| ControlError::NotFound(format!("group not found: {id}")))?;
+        let run = group.run_or_legacy();
+        if run.mode != crate::core::ConsumptionMode::Reconciled {
+            return Err(ControlError::BadRequest(
+                "reconcile requires consumption_mode=reconciled".into(),
+            ));
+        }
+        let mut tick_requested = false;
+        if !req.dry_run {
+            if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
+                handle.reconcile_tick().await?;
+                tick_requested = true;
+            } else {
+                return Err(ControlError::Conflict(
+                    "group must be running to start a reconcile scan".into(),
+                ));
+            }
+        }
+        let epoch = self.store.get_reconcile_epoch(&gid)?;
+        Ok(ReconcileView {
+            group_id: id.to_string(),
+            tick_requested,
+            epoch,
         })
     }
 
@@ -738,6 +827,7 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView 
         run_fingerprint: None,
         run_outcome: None,
         run_id: None,
+        reconcile: None,
     };
     super::dto::apply_run_to_view(&mut view, &run);
     view

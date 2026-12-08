@@ -44,6 +44,8 @@ fn golden_fixtures_round_trip() {
                 record_id: 9,
                 payload: bytes::Bytes::from_static(b"p"),
             }],
+            attempt_id: 0,
+            lease_deadline_unix_ms: 0,
         })
         .encode_to_vec(),
         FIXTURE_BATCH
@@ -99,7 +101,7 @@ fn session_rejects_duplicate_and_unknown_ack() {
 }
 
 #[test]
-fn session_flow_control_gates_assign_and_nack_is_rejected() {
+fn session_flow_control_gates_assign_and_nack_is_accepted() {
     let mut session = active_session();
     assert!(session.can_assign());
     session.note_assigned(1);
@@ -108,7 +110,8 @@ fn session_flow_control_gates_assign_and_nack_is_rejected() {
     assert!(!step.close);
     assert!(session.can_assign());
     let step = session.on_frame(&nack(1));
-    assert!(step.close);
+    assert!(!step.close);
+    assert_eq!(step.effects.len(), 1);
 }
 
 #[test]
@@ -187,6 +190,7 @@ async fn start_plane_inner(
         source_spec: None,
         consumption_mode: None,
         source_boundary: None,
+        reconcile: None,
     })
     .await
     .unwrap();

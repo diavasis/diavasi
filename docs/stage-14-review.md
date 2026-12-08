@@ -1,6 +1,6 @@
 # Stage 14 review: consumption correctness
 
-**Status:** complete for v0.14.0. Stop for review before Stage 15 (reconciliation research).
+**Status:** complete for v0.14.0. Stage 15 (reconciliation and recovery) shipped afterward; see [stage-15 review](stage-15-review.md).
 
 ## Delivered
 
@@ -26,7 +26,7 @@
 
 ## Intentionally not in Stage 14
 
-- Implementing `reconciled` / full reconciliation (v0.15+)
+- Implementing `reconciled` / full reconciliation (done in v0.15; see [stage-15 review](stage-15-review.md))
 - Gap-free backfill-and-follow across snapshot→live
 - S3 adapter
 - Exactly-once claims or silent upgrade of legacy groups to stronger labels

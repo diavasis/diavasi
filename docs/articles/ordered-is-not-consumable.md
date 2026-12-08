@@ -24,7 +24,7 @@ Replay after a crash re-reads from the committed cursor. It cannot invent rows t
 | `best_effort` | New eligible rows may appear behind the frontier. Default for legacy groups. |
 | `monotonic` | Under a validated uniqueness / producer contract, newly eligible rows do not appear behind the frontier. |
 | `sealed` | Completeness is relative to an explicit finite boundary only. |
-| `reconciled` | Reserved; create is rejected until a later release. |
+| `reconciled` | Bounded key-domain lookback (v0.15); see [reliable delivery is not reliable discovery](reliable-delivery-is-not-reliable-discovery.md). |
 
 Status surfaces the **effective** mode and **provenance** (`adapter_supported`, `operator_asserted`, `runtime_validated`). An operator assertion is not proof.
 

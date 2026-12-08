@@ -1,11 +1,13 @@
 //! Consumption contracts: mode, provenance, boundary, and run identity.
 //!
-//! See [ADR 0014](../../../../../docs/adr/0014-consumption-contracts.md).
+//! See [ADR 0014](../../../../../docs/adr/0014-consumption-contracts.md) and
+//! [ADR 0015](../../../../../docs/adr/0015-reconciliation-and-recovery.md).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::ordering::LogicalCursor;
+use super::reconcile::ReconcilePolicy;
 
 /// How strongly Diavasi claims discovery completeness for a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -18,7 +20,7 @@ pub enum ConsumptionMode {
     Monotonic,
     /// Stable immutable finite boundary; completeness is relative to that boundary.
     Sealed,
-    /// Reserved for v0.15. Create requests that ask for this are rejected.
+    /// Bounded key-domain lookback rediscovers late-visible inserts (ADR 0015).
     Reconciled,
 }
 
@@ -67,6 +69,8 @@ pub struct SourceCapabilities {
     pub monotonic: bool,
     /// Finite sealed boundary.
     pub sealed: bool,
+    /// Bounded lookback reconciliation (Postgres unique keyset, sealed synthetic).
+    pub reconciled: bool,
 }
 
 impl SourceCapabilities {
@@ -76,7 +80,7 @@ impl SourceCapabilities {
             ConsumptionMode::BestEffort => self.best_effort,
             ConsumptionMode::Monotonic => self.monotonic,
             ConsumptionMode::Sealed => self.sealed,
-            ConsumptionMode::Reconciled => false,
+            ConsumptionMode::Reconciled => self.reconciled,
         }
     }
 }
@@ -125,6 +129,8 @@ pub enum RunOutcome {
     Exhausted,
     /// Exhausted and every discovered record was acked.
     Completed,
+    /// Exhausted; quarantine remains (not a successful clean completion).
+    CompletedWithExceptions,
     /// Stopped by a contract or fatal error.
     Failed,
     /// Operator deleted or abandoned the run before completion.
@@ -139,6 +145,7 @@ impl RunOutcome {
             Self::Paused => "paused",
             Self::Exhausted => "exhausted",
             Self::Completed => "completed",
+            Self::CompletedWithExceptions => "completed_with_exceptions",
             Self::Failed => "failed",
             Self::Aborted => "aborted",
         }
@@ -150,7 +157,7 @@ impl RunOutcome {
 pub struct RunMeta {
     /// Stable id for this consumption identity (hex fingerprint prefix or uuid).
     pub run_id: String,
-    /// SHA-256 hex of canonical source + mode + boundary.
+    /// SHA-256 hex of canonical source + mode + boundary + reconcile policy.
     pub fingerprint: String,
     /// Effective consumption mode.
     pub mode: ConsumptionMode,
@@ -160,6 +167,9 @@ pub struct RunMeta {
     pub boundary: SourceBoundary,
     /// Terminal or active run outcome.
     pub outcome: RunOutcome,
+    /// Reconcile policy when mode is `reconciled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<ReconcilePolicy>,
 }
 
 impl RunMeta {
@@ -177,6 +187,7 @@ impl RunMeta {
             &source_spec.cloned(),
             ConsumptionMode::BestEffort,
             &boundary,
+            None,
         );
         Self {
             run_id: format!("legacy-{group_id}"),
@@ -185,6 +196,7 @@ impl RunMeta {
             provenance: GuaranteeProvenance::OperatorAsserted,
             boundary,
             outcome: RunOutcome::Active,
+            reconcile: None,
         }
     }
 }
@@ -202,9 +214,11 @@ pub struct FingerprintInput<'a> {
     pub mode: ConsumptionMode,
     /// Boundary.
     pub boundary: &'a SourceBoundary,
+    /// Reconcile policy when present.
+    pub reconcile: Option<&'a ReconcilePolicy>,
 }
 
-/// Canonical SHA-256 hex fingerprint of source/config/mode/boundary.
+/// Canonical SHA-256 hex fingerprint of source/config/mode/boundary/policy.
 pub fn run_fingerprint(input: &FingerprintInput<'_>) -> String {
     fingerprint_parts(
         input.kind,
@@ -212,6 +226,7 @@ pub fn run_fingerprint(input: &FingerprintInput<'_>) -> String {
         &input.source_spec.cloned(),
         input.mode,
         input.boundary,
+        input.reconcile,
     )
 }
 
@@ -221,6 +236,7 @@ fn fingerprint_parts(
     source_spec: &Option<serde_json::Value>,
     mode: ConsumptionMode,
     boundary: &SourceBoundary,
+    reconcile: Option<&ReconcilePolicy>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
@@ -237,6 +253,11 @@ fn fingerprint_parts(
     hasher.update([0]);
     let boundary_json = serde_json::to_string(boundary).unwrap_or_default();
     hasher.update(boundary_json.as_bytes());
+    hasher.update([0]);
+    let policy_json = reconcile
+        .map(|p| serde_json::to_string(p).unwrap_or_default())
+        .unwrap_or_default();
+    hasher.update(policy_json.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -256,6 +277,7 @@ mod tests {
             source_spec: Some(&serde_json::json!({"table": "t"})),
             mode: ConsumptionMode::BestEffort,
             boundary: &boundary,
+            reconcile: None,
         });
         let b = run_fingerprint(&FingerprintInput {
             kind: "postgres",
@@ -263,6 +285,7 @@ mod tests {
             source_spec: Some(&serde_json::json!({"table": "t"})),
             mode: ConsumptionMode::BestEffort,
             boundary: &boundary,
+            reconcile: None,
         });
         assert_eq!(a, b);
         let c = run_fingerprint(&FingerprintInput {
@@ -271,18 +294,27 @@ mod tests {
             source_spec: Some(&serde_json::json!({"table": "u"})),
             mode: ConsumptionMode::BestEffort,
             boundary: &boundary,
+            reconcile: None,
         });
         assert_ne!(a, c);
     }
 
     #[test]
-    fn reconciled_never_supported() {
+    fn reconciled_requires_capability_bit() {
         let caps = SourceCapabilities {
             best_effort: true,
             monotonic: true,
             sealed: true,
+            reconciled: false,
         };
         assert!(!caps.supports(ConsumptionMode::Reconciled));
+        assert!(
+            SourceCapabilities {
+                reconciled: true,
+                ..caps
+            }
+            .supports(ConsumptionMode::Reconciled)
+        );
     }
 
     #[test]
@@ -306,6 +338,7 @@ mod tests {
                     ConsumptionMode::Monotonic
                 },
                 boundary: &boundary,
+                reconcile: None,
             });
         }
         let elapsed = started.elapsed();

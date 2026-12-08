@@ -115,57 +115,27 @@ impl SourceError {
     }
 }
 
+/// One page from a reconcile lookback scan.
+#[derive(Debug, Clone, Default)]
+pub struct ReconcileScanPage {
+    /// Records observed in the window (payload included when scheduling delivery).
+    pub records: Vec<Record>,
+    /// Continuation cursor inside the window (`None` when the page finishes the window).
+    pub continuation: LogicalCursor,
+    /// True when this page finished the configured window.
+    pub window_complete: bool,
+    /// Bounded hint of source rows strictly below `window_lo` (not discovered).
+    /// Set when `window_complete`; adapters may cap the probe (e.g. 1000).
+    pub below_window_hint: u64,
+}
+
 /// An ordered source a group reads. Adapters implement it; the runtime calls
 /// it from one task at a time.
 ///
 /// `fetch_after` returns up to `limit` records strictly after `cursor`, in
-/// increasing [`OrderingValue`] order, and an empty vector when it has
-/// nothing new. `cursor` is `None` at the start of the stream. Return
-/// [`SourceError::Transient`] when the source could not be reached, and
-/// [`SourceError::Contract`] when the data is wrong: the first is retried
-/// with backoff, the second stops the group.
-///
-/// A source over rows already in memory, sorted by id:
-///
-/// ```
-/// use bytes::Bytes;
-/// use diavasi::core::{LogicalCursor, OrderingValue, Record, RecordSource, SourceError};
-/// use futures::future::BoxFuture;
-///
-/// struct VecSource {
-///     rows: Vec<(u64, Bytes)>,
-/// }
-///
-/// impl RecordSource for VecSource {
-///     fn fetch_after<'a>(
-///         &'a mut self,
-///         cursor: &'a LogicalCursor,
-///         limit: usize,
-///     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
-///         Box::pin(async move {
-///             let records = self
-///                 .rows
-///                 .iter()
-///                 .map(|(id, payload)| Record {
-///                     ordering: OrderingValue::single_u64(*id),
-///                     payload: payload.clone(),
-///                 })
-///                 .filter(|record| cursor.as_ref().is_none_or(|c| &record.ordering > c))
-///                 .take(limit)
-///                 .collect();
-///             Ok(records)
-///         })
-///     }
-/// }
-///
-/// # futures::executor::block_on(async {
-/// let mut source = VecSource {
-///     rows: (1..=3).map(|id| (id, Bytes::from(format!(r#"{{"id":{id}}}"#)))).collect(),
-/// };
-/// let page = source.fetch_after(&Some(OrderingValue::single_u64(1)), 10).await.unwrap();
-/// assert_eq!(page.len(), 2);
-/// # });
-/// ```
+/// increasing [`OrderingValue`] order. Return [`SourceError::Transient`] when
+/// the source could not be reached, and [`SourceError::Contract`] when the
+/// data is wrong.
 pub trait RecordSource: Send {
     /// Up to `limit` records strictly after `cursor`, in order.
     fn fetch_after<'a>(
@@ -173,6 +143,24 @@ pub trait RecordSource: Send {
         cursor: &'a LogicalCursor,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>>;
+
+    /// Bounded lookback scan for reconciled mode. Default: unsupported.
+    ///
+    /// `window_lo`/`window_hi` are inclusive bounds in key order. `continuation`
+    /// resumes after the last returned key within the window (`None` at start).
+    fn reconcile_scan<'a>(
+        &'a mut self,
+        _window_lo: &'a LogicalCursor,
+        _window_hi: &'a LogicalCursor,
+        _continuation: &'a LogicalCursor,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<ReconcileScanPage, SourceError>> {
+        Box::pin(async {
+            Err(SourceError::Contract(
+                "reconcile_scan is not supported by this source".into(),
+            ))
+        })
+    }
 }
 
 impl RecordSource for SyntheticSource {
@@ -183,6 +171,63 @@ impl RecordSource for SyntheticSource {
     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
         let records = SyntheticSource::fetch_after(self, cursor, limit);
         Box::pin(async move { Ok(records) })
+    }
+
+    fn reconcile_scan<'a>(
+        &'a mut self,
+        window_lo: &'a LogicalCursor,
+        window_hi: &'a LogicalCursor,
+        continuation: &'a LogicalCursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ReconcileScanPage, SourceError>> {
+        let lo = match window_lo {
+            Some(v) => match v.atoms() {
+                [super::ordering::OrderingAtom::U64(x)] => *x,
+                _ => 1,
+            },
+            None => 1,
+        };
+        let hi = match window_hi {
+            Some(v) => match v.atoms() {
+                [super::ordering::OrderingAtom::U64(x)] => (*x).min(self.total_records),
+                _ => self.total_records,
+            },
+            None => self.total_records,
+        };
+        let start = match continuation {
+            Some(v) => match v.atoms() {
+                [super::ordering::OrderingAtom::U64(x)] => x.saturating_add(1),
+                _ => lo,
+            },
+            None => lo,
+        }
+        .max(lo);
+        let mut records = Vec::new();
+        let mut id = start;
+        while records.len() < limit && id <= hi {
+            if let Some(r) = self.record_at(id) {
+                records.push(r);
+            }
+            id += 1;
+        }
+        let last = records.last().map(|r| r.ordering.clone());
+        let finished = id > hi || (records.is_empty() && start > hi);
+        let next = if finished { None } else { last };
+        let window_complete = finished || next.is_none();
+        // Synthetic ids are 1..=total; count how many exist strictly below lo.
+        let below_window_hint = if window_complete {
+            lo.saturating_sub(1).min(1_000)
+        } else {
+            0
+        };
+        Box::pin(async move {
+            Ok(ReconcileScanPage {
+                records,
+                continuation: next,
+                window_complete,
+                below_window_hint,
+            })
+        })
     }
 }
 
@@ -230,5 +275,31 @@ mod tests {
         let mut src = SyntheticSource::new(2, 1);
         let page = block_on(RecordSource::fetch_after(&mut src, &None, 10)).unwrap();
         assert_eq!(page.len(), 2);
+    }
+
+    #[test]
+    fn synthetic_reconcile_scan_pages_window() {
+        let mut src = SyntheticSource::new(20, 1);
+        let lo = Some(OrderingValue::single_u64(5));
+        let hi = Some(OrderingValue::single_u64(12));
+        let page = block_on(RecordSource::reconcile_scan(&mut src, &lo, &hi, &None, 3)).unwrap();
+        assert_eq!(page.records.len(), 3);
+        assert_eq!(page.records[0].ordering, OrderingValue::single_u64(5));
+        assert!(page.continuation.is_some());
+        assert!(!page.window_complete);
+        let page2 = block_on(RecordSource::reconcile_scan(
+            &mut src,
+            &lo,
+            &hi,
+            &page.continuation,
+            20,
+        ))
+        .unwrap();
+        assert_eq!(
+            page2.records.last().map(|r| r.ordering.clone()),
+            Some(OrderingValue::single_u64(12))
+        );
+        assert!(page2.window_complete);
+        assert!(page2.continuation.is_none());
     }
 }
