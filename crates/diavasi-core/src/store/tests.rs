@@ -753,6 +753,15 @@ fn next_batch_id_survives_ack_persist_and_reopen() {
     let b3 = g.assign_batch(&c).unwrap();
     // Recovered next_batch_id must not reuse 1/2.
     assert!(b3.id.as_u64() >= 3, "reused batch id {}", b3.id);
+    assert_ne!(
+        b1.attempt_id >> 32,
+        b3.attempt_id >> 32,
+        "a restart must fence the previous attempt id"
+    );
+    assert_eq!(
+        g.ack_attempt(b1.id, Some(b1.attempt_id)).unwrap(),
+        crate::core::AckOutcome::Stale
+    );
 }
 
 #[test]
@@ -1042,6 +1051,10 @@ fn schema3_identity_quarantine_and_redrive() {
         completed: true,
         rediscovered: 2,
         late_beyond_window: 1,
+        bands: Vec::new(),
+        dropped_bands: 0,
+        ledger_rows: 0,
+        quota_exhausted: false,
     };
     store.put_reconcile_epoch(&gid, &epoch).unwrap();
     assert_eq!(
@@ -1117,6 +1130,10 @@ fn reconcile_ledger_quota_stops_scheduling() {
                 completed: false,
                 rediscovered: 0,
                 late_beyond_window: 0,
+                bands: Vec::new(),
+                dropped_bands: 0,
+                ledger_rows: 0,
+                quota_exhausted: false,
             },
         )
         .unwrap();
@@ -1134,9 +1151,11 @@ fn reconcile_ledger_quota_stops_scheduling() {
         continuation: None,
         window_complete: true,
         below_window_hint: 0,
+        band_counts: Vec::new(),
     };
-    let accepted = g.apply_reconcile_page(page).unwrap();
+    let (accepted, late) = g.apply_reconcile_page(page).unwrap();
     assert_eq!(accepted, 1, "ledger_quota=1 must stop after one schedule");
+    assert_eq!(late, 0);
 }
 
 #[test]
@@ -1187,18 +1206,91 @@ fn reconcile_property_in_window_keys_are_scheduled() {
             payload: Bytes::from_static(b"x"),
         });
     }
-    let accepted = g
+    let (accepted, _) = g
         .apply_reconcile_page(ReconcileScanPage {
             records,
             continuation: None,
             window_complete: true,
-            below_window_hint: 3,
+            below_window_hint: 0,
+            band_counts: Vec::new(),
         })
         .unwrap();
     assert_eq!(accepted, 5, "all in-window unseen keys scheduled");
     let epoch = g.reconcile_epoch().unwrap().unwrap();
-    assert_eq!(epoch.late_beyond_window, 3);
+    assert_eq!(epoch.late_beyond_window, 0);
     assert!(epoch.completed);
+}
+
+#[test]
+fn band_recount_reports_only_new_rows() {
+    use crate::core::{
+        BandCount, ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, ReconcileScanPage,
+        Record, RunMeta, RunOutcome,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let run = RunMeta {
+        run_id: "band".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            lookback_keys: 2,
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("band", 0, 32, 4),
+        "synthetic-u64",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    let row = |id| Record {
+        ordering: OrderingValue::single_u64(id),
+        payload: Bytes::from_static(b"x"),
+    };
+    g.engine_mut().ingest(vec![row(11), row(12)]).unwrap();
+    assert!(
+        g.prepare_reconcile_scan()
+            .unwrap()
+            .unwrap()
+            .bands
+            .is_empty()
+    );
+    g.apply_reconcile_page(ReconcileScanPage {
+        records: vec![],
+        continuation: None,
+        window_complete: true,
+        below_window_hint: 0,
+        band_counts: vec![],
+    })
+    .unwrap();
+    g.engine_mut().ingest(vec![row(20), row(21)]).unwrap();
+    let prepared = g.prepare_reconcile_scan().unwrap().unwrap();
+    assert_eq!(prepared.bands.len(), 1);
+    let (lo, hi) = prepared.bands[0].clone();
+    let page = |count| ReconcileScanPage {
+        records: vec![],
+        continuation: None,
+        window_complete: true,
+        below_window_hint: 0,
+        band_counts: vec![BandCount {
+            lo: lo.clone(),
+            hi: hi.clone(),
+            count,
+        }],
+    };
+    let (_, late) = g.apply_reconcile_page(page(2)).unwrap();
+    assert_eq!(late, 0, "first count is the baseline");
+    let (_, late) = g.apply_reconcile_page(page(3)).unwrap();
+    assert_eq!(late, 1);
+    assert_eq!(g.reconcile_epoch().unwrap().unwrap().late_beyond_window, 1);
 }
 
 #[test]
@@ -1280,6 +1372,7 @@ fn crash_after_ledger_schedule_replays_on_open() {
             continuation: None,
             window_complete: true,
             below_window_hint: 0,
+            band_counts: Vec::new(),
         })
         .unwrap_err();
     assert!(matches!(

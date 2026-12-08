@@ -548,6 +548,7 @@ impl ControlService {
             Some(snap) => snap.committed.clone(),
             None => self.store.load_checkpoint(&gid)?,
         };
+        let epoch = self.store.get_reconcile_epoch(&gid)?;
         Ok(DiagnosticsView {
             group_id: id.to_string(),
             running,
@@ -595,16 +596,21 @@ impl ControlService {
                 .map(ToString::to_string),
             recovered: outcome.map(|outcome| outcome.recovered).unwrap_or(false),
             quarantine_count: Some(self.store.list_quarantine(&gid)?.len() as u64),
-            reconcile_epoch_id: self.store.get_reconcile_epoch(&gid)?.map(|e| e.epoch_id),
-            reconcile_rediscovered: self
-                .store
-                .get_reconcile_epoch(&gid)?
-                .map(|e| e.rediscovered),
-            late_beyond_window: self
-                .store
-                .get_reconcile_epoch(&gid)?
-                .map(|e| e.late_beyond_window),
-            ledger_entries: Some(self.store.count_identity_ledger(&gid)?),
+            reconcile_epoch_id: epoch.as_ref().map(|e| e.epoch_id),
+            reconcile_rediscovered: epoch.as_ref().map(|e| e.rediscovered),
+            late_beyond_window: epoch.as_ref().map(|e| e.late_beyond_window),
+            dropped_bands: epoch.as_ref().map(|e| e.dropped_bands),
+            ledger_entries: Some(match &epoch {
+                Some(epoch) if epoch.ledger_rows > 0 || epoch.epoch_id > 0 => epoch.ledger_rows,
+                _ => self.store.count_identity_ledger(&gid)?,
+            }),
+            reconcile_state: epoch.as_ref().map(|e| {
+                if e.quota_exhausted {
+                    "quota_exhausted".to_string()
+                } else {
+                    "active".to_string()
+                }
+            }),
         })
     }
 
@@ -674,6 +680,7 @@ impl ControlService {
         Ok(ReconcileView {
             group_id: id.to_string(),
             tick_requested,
+            queued: tick_requested,
             epoch,
         })
     }

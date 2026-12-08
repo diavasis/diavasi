@@ -134,6 +134,37 @@ pub trait StateStore: Send + Sync {
         Ok(vec![])
     }
 
+    /// Remove one ledger row.
+    fn delete_identity_ledger(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
+        let _ = (group_id, identity_json);
+        Ok(())
+    }
+
+    /// Lease epoch for attempt-id fencing. Zero when the group has never opened.
+    fn load_lease_epoch(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let _ = group_id;
+        Ok(0)
+    }
+
+    /// Persist the lease epoch.
+    fn store_lease_epoch(&self, group_id: &GroupId, epoch: u64) -> StoreResult<()> {
+        let _ = (group_id, epoch);
+        Ok(())
+    }
+
+    /// Checkpoint and ledger rows in one transaction.
+    fn commit_progress_and_ledger(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.commit_progress_with_hook(group, cursor, frontier, before_commit)?;
+        self.put_identity_ledger_batch(group.group_id(), ledger)
+    }
+
     /// Write ledger rows in one transaction. Default writes them one by one.
     fn put_identity_ledger_batch(
         &self,

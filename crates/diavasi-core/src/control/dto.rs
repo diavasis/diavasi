@@ -292,12 +292,19 @@ pub struct DiagnosticsView {
     /// Rediscoveries in the latest epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile_rediscovered: Option<u64>,
-    /// Late-beyond-window count in the latest epoch.
+    /// Cumulative rows that appeared in a watched band after its baseline count.
+    /// Deletes in that band can hide inserts. Bands older than `late_watch_epochs` are not counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_beyond_window: Option<u64>,
+    /// Watched bands dropped after `late_watch_epochs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_bands: Option<u64>,
     /// Identity ledger size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_entries: Option<u64>,
+    /// `active` or `quota_exhausted` when a reconcile epoch exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_state: Option<String>,
 }
 
 /// `GET /v1/groups/{id}/quarantine`.
@@ -345,6 +352,9 @@ pub struct ReconcileView {
     pub group_id: String,
     /// Whether a tick was requested.
     pub tick_requested: bool,
+    /// True when the scan was queued for the fetch slot. The scan may still be running.
+    #[serde(default)]
+    pub queued: bool,
     /// Current epoch, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<crate::core::ReconcileEpoch>,

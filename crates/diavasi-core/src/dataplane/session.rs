@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+use crate::core::is_safe_nack_reason;
 
 use super::error_codes::{BAD_STATE, BAD_VERSION, DUPLICATE_ACK, UNKNOWN_ACK};
 use super::pb::envelope::Body;
@@ -7,6 +9,8 @@ use super::{Envelope, PROTOCOL_VERSION, error_envelope, hello_ack};
 /// Unacked batches allowed on a stream before the client sends `FlowControl`.
 pub const DEFAULT_MAX_IN_FLIGHT: u32 = 1;
 const MAX_IN_FLIGHT_CAP: u32 = 1024;
+/// Recent NACK batch ids remembered so a duplicate NACK is a no-op.
+const RECENT_NACKS: usize = 64;
 
 /// Where a session is in the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,7 @@ pub struct Session {
     max_in_flight: u32,
     outstanding: HashSet<u64>,
     acked: HashSet<u64>,
+    nacked: VecDeque<u64>,
 }
 
 impl Default for Session {
@@ -89,6 +94,7 @@ impl Session {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             outstanding: HashSet::new(),
             acked: HashSet::new(),
+            nacked: VecDeque::new(),
         }
     }
 
@@ -223,9 +229,27 @@ impl Session {
     }
 
     fn on_nack(&mut self, batch_id: u64, attempt_id: u64, poison: bool, reason: String) -> Step {
+        if self.nacked.contains(&batch_id) {
+            return Step {
+                frames: Vec::new(),
+                effects: Vec::new(),
+                close: false,
+            };
+        }
         if !self.outstanding.remove(&batch_id) {
             self.phase = Phase::Closed;
             return close_step(UNKNOWN_ACK, "unknown nack");
+        }
+        if !is_safe_nack_reason(&reason) {
+            self.phase = Phase::Closed;
+            return close_step(
+                BAD_STATE,
+                "nack reason must be at most 64 bytes of [a-z0-9_.-]",
+            );
+        }
+        self.nacked.push_back(batch_id);
+        if self.nacked.len() > RECENT_NACKS {
+            self.nacked.pop_front();
         }
         Step {
             frames: Vec::new(),

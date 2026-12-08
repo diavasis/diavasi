@@ -11,8 +11,8 @@ use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 use crate::core::{IdentityLedgerEntry, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry};
 
 use super::keys::{
-    CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, META, QUARANTINE, RECONCILE_EPOCHS,
-    REDRIVE_AUDIT, SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
+    CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, LEASE_EPOCH, META, QUARANTINE,
+    RECONCILE_EPOCHS, REDRIVE_AUDIT, SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
 };
 
 /// What [`RedbStore::backup_to`] copied.
@@ -59,6 +59,7 @@ impl RedbStore {
             let _ = txn.open_table(RECONCILE_EPOCHS)?;
             let _ = txn.open_table(QUARANTINE)?;
             let _ = txn.open_table(REDRIVE_AUDIT)?;
+            let _ = txn.open_table(LEASE_EPOCH)?;
         }
         txn.commit()?;
         Ok(())
@@ -161,6 +162,7 @@ impl RedbStore {
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
+                let _ = txn.open_table(LEASE_EPOCH)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -176,6 +178,7 @@ impl RedbStore {
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
+                let _ = txn.open_table(LEASE_EPOCH)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -367,19 +370,17 @@ impl StateStore for RedbStore {
             epochs.remove(id.as_str())?;
             for table_def in [IDENTITY_LEDGER, QUARANTINE, REDRIVE_AUDIT] {
                 let mut table = txn.open_table(table_def)?;
+                let (start, end) = prefix_bounds(&prefix);
                 let keys: Vec<String> = table
-                    .iter()?
-                    .filter_map(|item| {
-                        item.ok().and_then(|(k, _)| {
-                            let key = k.value().to_string();
-                            key.starts_with(&prefix).then_some(key)
-                        })
-                    })
+                    .range(start.as_str()..end.as_str())?
+                    .filter_map(|item| item.ok().map(|(k, _)| k.value().to_string()))
                     .collect();
                 for key in keys {
                     table.remove(key.as_str())?;
                 }
             }
+            let mut leases = txn.open_table(LEASE_EPOCH)?;
+            leases.remove(id.as_str())?;
         }
         txn.commit()?;
         Ok(())
@@ -499,12 +500,11 @@ impl StateStore for RedbStore {
             Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(0),
             Err(e) => return Err(e.into()),
         };
+        let (start, end) = prefix_bounds(&prefix);
         let mut n = 0u64;
-        for item in table.iter()? {
-            let (k, _) = item?;
-            if k.value().starts_with(&prefix) {
-                n += 1;
-            }
+        for item in table.range(start.as_str()..end.as_str())? {
+            let _ = item?;
+            n += 1;
         }
         Ok(n)
     }
@@ -564,12 +564,11 @@ impl StateStore for RedbStore {
             Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
             Err(e) => return Err(e.into()),
         };
+        let (start, end) = prefix_bounds(&prefix);
         let mut out = Vec::new();
-        for item in table.iter()? {
-            let (k, v) = item?;
-            if k.value().starts_with(&prefix) {
-                out.push(Self::decode(v.value())?);
-            }
+        for item in table.range(start.as_str()..end.as_str())? {
+            let (_, v) = item?;
+            out.push(Self::decode(v.value())?);
         }
         out.sort_by(|a: &QuarantineEntry, b: &QuarantineEntry| {
             a.identity_json.cmp(&b.identity_json)
@@ -585,14 +584,84 @@ impl StateStore for RedbStore {
             Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
             Err(e) => return Err(e.into()),
         };
+        let (start, end) = prefix_bounds(&prefix);
         let mut out = Vec::new();
-        for item in table.iter()? {
-            let (k, v) = item?;
-            if k.value().starts_with(&prefix) {
-                out.push(Self::decode(v.value())?);
-            }
+        for item in table.range(start.as_str()..end.as_str())? {
+            let (_, v) = item?;
+            out.push(Self::decode(v.value())?);
         }
         Ok(out)
+    }
+
+    fn delete_identity_ledger(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
+        let key = composite_key(group_id.as_str(), identity_json);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(IDENTITY_LEDGER)?;
+            table.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn load_lease_epoch(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(LEASE_EPOCH) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(table
+            .get(group_id.as_str())?
+            .map(|v| v.value())
+            .unwrap_or(0))
+    }
+
+    fn store_lease_epoch(&self, group_id: &GroupId, epoch: u64) -> StoreResult<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(LEASE_EPOCH)?;
+            table.insert(group_id.as_str(), epoch)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn commit_progress_and_ledger(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        let group_bytes = Self::encode(group)?;
+        let checkpoint_bytes = Self::encode(&CheckpointRecord::with_frontier(
+            cursor.clone(),
+            frontier.clone(),
+        ))?;
+        let key = group.group_id().as_str();
+        let txn = self.db.begin_write()?;
+        {
+            let mut groups = txn.open_table(GROUPS)?;
+            if groups.get(key)?.is_none() {
+                return Err(StoreError::GroupNotFound(key.to_string()));
+            }
+            groups.insert(key, group_bytes.as_slice())?;
+            let mut checkpoints = txn.open_table(CHECKPOINTS)?;
+            checkpoints.insert(key, checkpoint_bytes.as_slice())?;
+            if !ledger.is_empty() {
+                let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
+                for entry in ledger {
+                    let row_key = composite_key(key, &entry.identity_json);
+                    let bytes = Self::encode(entry)?;
+                    ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
+                }
+            }
+        }
+        before_commit()?;
+        txn.commit()?;
+        Ok(())
     }
 
     fn put_identity_ledger_batch(
@@ -674,4 +743,10 @@ impl StateStore for RedbStore {
         txn.commit()?;
         Ok(())
     }
+}
+
+/// Inclusive start and exclusive end for keys `{group}\0...`.
+fn prefix_bounds(prefix: &str) -> (String, String) {
+    let id = prefix.trim_end_matches('\0');
+    (format!("{id}\0"), format!("{id}\u{1}"))
 }

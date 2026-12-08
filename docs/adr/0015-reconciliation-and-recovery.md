@@ -26,7 +26,7 @@ Operators need an opt-in path that rediscovers late-visible inserts inside a **d
 
 ### Lateness clock
 
-Lateness is measured in the **validated order-key domain**, not wall clock. A lookback of N keys (or a key delta on a single integer/bytea prefix) is not a time SLA. Assumptions: ASC unique order prefix; producers may insert behind the max observed key due to commit visibility; skew and multi-writer races outside the window are reported as `late_beyond_window`, not silently discovered.
+Lateness is measured in the **validated order-key domain**, not wall clock. Integer keys use `lookback_keys`. A `timestamptz` key uses `lookback_ms`. Composite keys, `text`, `bytea`, and `uuid` are rejected. When the window advances, rows in the band that left the window are counted and recounted for `late_watch_epochs`. A higher recount is `late_beyond_window`. Deletes in that band can hide inserts. Rows older than the watched bands are not detected.
 
 ### Identity and version
 
@@ -36,7 +36,7 @@ Lateness is measured in the **validated order-key domain**, not wall clock. A lo
 
 ### First adapter
 
-**Postgres** when catalog proves a unique `order_by` prefix and a reconcile policy is present. Synthetic may offer sealed full-rescan within `1..=total`. Redis and Scylla do not offer `reconciled` in v0.15.
+**Postgres** when catalog proves a unique `order_by` prefix and a reconcile policy is present. Synthetic uses the same integer lookback as a test source; its rows are not late, so a rescan does not prove lateness. Redis and Scylla do not offer `reconciled` in v0.15.
 
 ### Durable reconciliation
 

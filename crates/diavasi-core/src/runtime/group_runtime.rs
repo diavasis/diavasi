@@ -84,9 +84,37 @@ enum FetchRequest {
         window_hi: LogicalCursor,
         continuation: LogicalCursor,
         limit: usize,
+        bands: Vec<(OrderingValue, OrderingValue)>,
     },
     /// Load specific identities, including keys outside the lookback window.
     Exact { keys: Vec<OrderingValue> },
+}
+
+fn begin_reconcile<S: StateStore>(
+    durable: &mut DurableGroup<S>,
+    requests: &mpsc::Sender<FetchRequest>,
+    group_label: &str,
+) -> bool {
+    let prepared = match durable.prepare_reconcile_scan() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(group_id = %group_label, error = %err, "reconcile prepare failed");
+            return false;
+        }
+    };
+    let Some(prepared) = prepared else {
+        return false;
+    };
+    let limit = durable.engine().buffer_free_records().clamp(1, 256);
+    requests
+        .try_send(FetchRequest::Reconcile {
+            window_lo: prepared.window_lo,
+            window_hi: prepared.window_hi,
+            continuation: prepared.continuation,
+            limit,
+            bands: prepared.bands,
+        })
+        .is_ok()
 }
 
 /// When the next fetch may start. An empty read doubles the wait up to
@@ -165,6 +193,8 @@ where
     let join = tokio::spawn(async move {
         let mut fetch_in_flight = false;
         let mut reconcile_in_flight = false;
+        let mut pending_reconcile = false;
+        let mut reconcile_turn = false;
         // A command taken from the mailbox while collecting acks, handled next.
         let mut stashed: Option<RuntimeCommand> = None;
         let mut last_checkpoint = Instant::now();
@@ -311,6 +341,18 @@ where
                             }
                             let _ = reply.send(result);
                         }
+                        if durable.take_quota_just_exhausted() {
+                            observe.record_quota_exhausted(&group_label);
+                        }
+                        if durable.take_quota_stop() {
+                            tracing::warn!(
+                                group_id = %group_label,
+                                "pausing group because the ledger quota was reached"
+                            );
+                            durable.engine_mut().pause().map_err(RuntimeError::from)?;
+                            durable.snapshot_to_store()?;
+                            return Ok(GroupExit::Paused);
+                        }
                     }
                     RuntimeCommand::Nack {
                         batch_id,
@@ -355,62 +397,55 @@ where
                         let _ = reply.send(result);
                     }
                     RuntimeCommand::ReconcileTick => {
-                        if reconcile_in_flight || fetch_in_flight {
+                        pending_reconcile = true;
+                        if reconcile_in_flight || fetch_in_flight || reconcile_turn {
                             continue;
                         }
                         let Some(requests) = &fetch_requests else {
                             continue;
                         };
-                        let prepared = match durable.prepare_reconcile_scan() {
-                            Ok(v) => v,
-                            Err(err) => {
-                                tracing::warn!(
-                                    group_id = %group_label,
-                                    error = %err,
-                                    "reconcile prepare failed"
-                                );
-                                continue;
-                            }
-                        };
-                        let Some((window_lo, window_hi, continuation, _)) = prepared else {
-                            continue;
-                        };
-                        let limit = durable.engine().buffer_free_records().clamp(1, 256);
-                        let request = FetchRequest::Reconcile {
-                            window_lo,
-                            window_hi,
-                            continuation,
-                            limit,
-                        };
-                        reconcile_in_flight = requests.try_send(request).is_ok();
+                        if begin_reconcile(&mut durable, requests, &group_label) {
+                            reconcile_in_flight = true;
+                            pending_reconcile = false;
+                            reconcile_turn = true;
+                        }
                     }
                     RuntimeCommand::ReconcileFetched { result } => {
                         reconcile_in_flight = false;
                         match result {
-                            Ok(page) => {
-                                let late = page.below_window_hint;
-                                match durable.apply_reconcile_page(page) {
-                                    Ok(n) => {
-                                        if n > 0 {
-                                            observe.record_rediscovery(
-                                                &group_label,
-                                                &adapter,
-                                                n as u64,
-                                            );
-                                        }
-                                        if late > 0 {
-                                            observe.record_late_beyond_window(&group_label, late);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            group_id = %group_label,
-                                            error = %err,
-                                            "reconcile apply failed"
+                            Ok(page) => match durable.apply_reconcile_page(page) {
+                                Ok((n, late)) => {
+                                    if n > 0 {
+                                        observe.record_rediscovery(
+                                            &group_label,
+                                            &adapter,
+                                            n as u64,
                                         );
                                     }
+                                    if late > 0 {
+                                        observe.record_late_beyond_window(&group_label, late);
+                                    }
+                                    if durable.take_quota_just_exhausted() {
+                                        observe.record_quota_exhausted(&group_label);
+                                    }
+                                    if durable.take_quota_stop() {
+                                        tracing::warn!(
+                                            group_id = %group_label,
+                                            "pausing group because the ledger quota was reached"
+                                        );
+                                        durable.engine_mut().pause().map_err(RuntimeError::from)?;
+                                        durable.snapshot_to_store()?;
+                                        return Ok(GroupExit::Paused);
+                                    }
                                 }
-                            }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        group_id = %group_label,
+                                        error = %err,
+                                        "reconcile apply failed"
+                                    );
+                                }
+                            },
                             Err(err) => {
                                 observe.record_adapter_error(&group_label, &adapter);
                                 tracing::warn!(
@@ -468,6 +503,17 @@ where
                         if fetch_in_flight || !pacing.ready(now) {
                             continue;
                         }
+                        if pending_reconcile && !reconcile_turn && !reconcile_in_flight {
+                            if let Some(requests) = &fetch_requests {
+                                if begin_reconcile(&mut durable, requests, &group_label) {
+                                    reconcile_in_flight = true;
+                                    pending_reconcile = false;
+                                    reconcile_turn = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        reconcile_turn = false;
                         let slots = durable.engine().buffer_free_records();
                         if slots == 0 {
                             continue;
@@ -551,7 +597,7 @@ where
                     RuntimeCommand::Tick => {
                         if !checkpoint_interval.is_zero()
                             && last_checkpoint.elapsed() >= checkpoint_interval
-                            && durable.has_unpersisted_progress()
+                            && durable.needs_persist()
                         {
                             let started = Instant::now();
                             match durable.persist_progress() {
@@ -789,13 +835,24 @@ fn spawn_fetcher(
                     window_hi,
                     continuation,
                     limit,
+                    bands,
                 } => {
-                    let result = source
-                        .reconcile_scan(&window_lo, &window_hi, &continuation, limit)
-                        .instrument(
-                            tracing::debug_span!("group_reconcile", group_id = %group_label),
-                        )
-                        .await;
+                    let result = async {
+                        let mut page = source
+                            .reconcile_scan(&window_lo, &window_hi, &continuation, limit)
+                            .await?;
+                        if !bands.is_empty() {
+                            let counts = source.count_bands(&bands).await?;
+                            page.band_counts = bands
+                                .into_iter()
+                                .zip(counts)
+                                .map(|((lo, hi), count)| crate::core::BandCount { lo, hi, count })
+                                .collect();
+                        }
+                        Ok(page)
+                    }
+                    .instrument(tracing::debug_span!("group_reconcile", group_id = %group_label))
+                    .await;
                     let reply = RuntimeCommand::ReconcileFetched { result };
                     if owner.send(reply).await.is_err() {
                         break;

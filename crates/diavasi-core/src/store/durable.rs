@@ -4,8 +4,9 @@ use std::time::Instant;
 use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreError, CoreResult, GroupConfig, GroupEngine,
     GroupId, GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
-    OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcileScanPage,
-    RedriveAuditEntry, RunMeta, identity_key, lookback_window, parse_identity_key,
+    OnQuota, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcilePrepare,
+    ReconcileScanPage, RedriveAuditEntry, RunMeta, identity_key, is_safe_nack_reason, lookback_for,
+    parse_identity_key,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
@@ -70,6 +71,14 @@ pub struct DurableGroup<S: StateStore> {
     crash: CrashHook,
     /// The committed cursor as last written to the store.
     persisted: LogicalCursor,
+    /// Ledger updates waiting for the next checkpoint transaction.
+    pending_ledger: Vec<IdentityLedgerEntry>,
+    /// How many of `pending_ledger` are new rows, for the O(1) counter.
+    pending_ledger_inserts: u64,
+    /// Set when `on_quota` is stop and the quota was just reached.
+    quota_stop: bool,
+    /// Set on the transition into quota exhaustion, for one metric sample.
+    quota_just_exhausted: bool,
 }
 
 impl<S: StateStore> DurableGroup<S> {
@@ -110,7 +119,9 @@ impl<S: StateStore> DurableGroup<S> {
         run: Option<RunMeta>,
     ) -> StoreResult<Self> {
         let ordering_contract = ordering_contract.into();
-        let engine = GroupEngine::new(config)?;
+        let mut engine = GroupEngine::new(config)?;
+        store.store_lease_epoch(&engine.config().group_id, 1)?;
+        engine.set_lease_epoch(1);
         let run = match run {
             Some(run) => run,
             None => {
@@ -151,6 +162,10 @@ impl<S: StateStore> DurableGroup<S> {
             run,
             crash: no_crash(),
             persisted: None,
+            pending_ledger: Vec::new(),
+            pending_ledger_inserts: 0,
+            quota_stop: false,
+            quota_just_exhausted: false,
         })
     }
 
@@ -168,6 +183,9 @@ impl<S: StateStore> DurableGroup<S> {
             next_batch_id: group.next_batch_id,
         };
         let mut engine = GroupEngine::recover_from(snapshot)?;
+        let lease = store.load_lease_epoch(group_id)?.saturating_add(1).max(1);
+        store.store_lease_epoch(group_id, lease)?;
+        engine.set_lease_epoch(lease);
         for entry in store.list_quarantine(group_id)? {
             if let Some(ordering) = parse_identity_key(&entry.identity_json) {
                 engine.note_quarantined(ordering);
@@ -183,6 +201,10 @@ impl<S: StateStore> DurableGroup<S> {
             run,
             crash: no_crash(),
             persisted,
+            pending_ledger: Vec::new(),
+            pending_ledger_inserts: 0,
+            quota_stop: false,
+            quota_just_exhausted: false,
         };
         opened.replay_scheduled()?;
         Ok(opened)
@@ -316,7 +338,11 @@ impl<S: StateStore> DurableGroup<S> {
         self.ack_attempt_in_memory(batch_id, None)
     }
 
-    /// Apply an ack with optional attempt fencing (no store write).
+    /// Apply an ack with optional attempt fencing.
+    ///
+    /// Ledger updates are queued and written by [`Self::persist_progress`] in
+    /// the same transaction as the checkpoint. Keys below the completed
+    /// window are not given a new ledger row.
     pub fn ack_attempt_in_memory(
         &mut self,
         batch_id: BatchId,
@@ -329,15 +355,24 @@ impl<S: StateStore> DurableGroup<S> {
         {
             if let Some(orderings) = orderings {
                 let gid = self.group_id().clone();
-                let epoch_id = self
-                    .store
-                    .get_reconcile_epoch(&gid)?
-                    .map(|e| e.epoch_id)
-                    .unwrap_or(0);
+                let epoch = self.store.get_reconcile_epoch(&gid)?;
+                let epoch_id = epoch.as_ref().map(|e| e.epoch_id).unwrap_or(0);
+                let window_lo = epoch
+                    .as_ref()
+                    .and_then(|e| e.window_lo_json.as_deref())
+                    .and_then(parse_identity_key);
                 for ordering in orderings {
                     let identity_json = identity_key(&ordering);
                     let existing = self.store.get_identity_ledger(&gid, &identity_json)?;
-                    let entry = IdentityLedgerEntry {
+                    if existing.is_none() {
+                        if let Some(lo) = &window_lo {
+                            if &ordering < lo {
+                                continue;
+                            }
+                        }
+                        self.pending_ledger_inserts = self.pending_ledger_inserts.saturating_add(1);
+                    }
+                    self.pending_ledger.push(IdentityLedgerEntry {
                         identity_json,
                         first_seen_epoch: existing
                             .as_ref()
@@ -346,8 +381,7 @@ impl<S: StateStore> DurableGroup<S> {
                         last_seen_epoch: epoch_id,
                         state: IdentityLedgerState::Acknowledged,
                         attempts: existing.map(|e| e.attempts).unwrap_or(1),
-                    };
-                    self.store.put_identity_ledger(&gid, &entry)?;
+                    });
                 }
             }
         }
@@ -363,6 +397,11 @@ impl<S: StateStore> DurableGroup<S> {
         poison: bool,
         reason: &str,
     ) -> StoreResult<NackOutcome> {
+        if !is_safe_nack_reason(reason) {
+            return Err(StoreError::Core(CoreError::InvalidArgument(
+                "nack reason must be at most 64 bytes of [a-z0-9_.-]".into(),
+            )));
+        }
         let outcome = self.engine.nack_attempt(batch_id, attempt_id, poison)?;
         if let NackOutcome::Quarantine {
             attempts,
@@ -524,9 +563,7 @@ impl<S: StateStore> DurableGroup<S> {
     /// Begin or continue a reconcile epoch. Returns window bounds and
     /// continuation when a scan page should run; `None` when reconcile is
     /// inactive for this group.
-    pub fn prepare_reconcile_scan(
-        &mut self,
-    ) -> StoreResult<Option<(LogicalCursor, LogicalCursor, LogicalCursor, u64)>> {
+    pub fn prepare_reconcile_scan(&mut self) -> StoreResult<Option<ReconcilePrepare>> {
         let Some(policy) = self.run.reconcile.clone() else {
             return Ok(None);
         };
@@ -553,16 +590,36 @@ impl<S: StateStore> DurableGroup<S> {
         let (lo_ov, hi_ov) = if let Some(bounds) = resume {
             bounds
         } else {
-            let Some((lo_ov, hi_ov)) = lookback_window(&frontier_hi, policy.lookback_keys) else {
+            let Some((lo_ov, hi_ov)) = lookback_for(&frontier_hi, &policy) else {
                 return Ok(None);
             };
+            let old_lo = epoch.window_lo_json.as_deref().and_then(parse_identity_key);
+            let mut kept = Vec::new();
+            for mut band in epoch.bands.drain(..) {
+                if band.epochs_left <= 1 {
+                    epoch.dropped_bands = epoch.dropped_bands.saturating_add(1);
+                } else {
+                    band.epochs_left -= 1;
+                    kept.push(band);
+                }
+            }
+            epoch.bands = kept;
+            if let Some(old_lo) = old_lo {
+                if old_lo < lo_ov {
+                    epoch.bands.push(crate::core::LateBand {
+                        lo_json: identity_key(&old_lo),
+                        hi_json: identity_key(&lo_ov),
+                        count: None,
+                        epochs_left: policy.late_watch_epochs.max(1),
+                    });
+                }
+            }
             epoch.epoch_id = epoch.epoch_id.saturating_add(1);
             epoch.window_hi_json = Some(identity_key(&hi_ov));
             epoch.window_lo_json = Some(identity_key(&lo_ov));
             epoch.continuation_json = None;
             epoch.completed = false;
             epoch.rediscovered = 0;
-            epoch.late_beyond_window = 0;
             self.store.put_reconcile_epoch(&gid, &epoch)?;
             (lo_ov, hi_ov)
         };
@@ -570,32 +627,44 @@ impl<S: StateStore> DurableGroup<S> {
             .continuation_json
             .as_deref()
             .and_then(parse_identity_key);
-        Ok(Some((
-            Some(lo_ov),
-            Some(hi_ov),
+        let bands = epoch
+            .bands
+            .iter()
+            .filter_map(|band| {
+                Some((
+                    parse_identity_key(&band.lo_json)?,
+                    parse_identity_key(&band.hi_json)?,
+                ))
+            })
+            .collect();
+        Ok(Some(ReconcilePrepare {
+            window_lo: Some(lo_ov),
+            window_hi: Some(hi_ov),
             continuation,
-            policy.lookback_keys,
-        )))
+            lookback_keys: policy.lookback_keys,
+            bands,
+        }))
     }
 
     /// Apply one reconcile page. Ledger `Scheduled` rows are durable before
     /// the records enter the buffer, so a crash replays them on open.
     /// Returns how many records were newly scheduled into the buffer.
-    pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<usize> {
+    pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<(usize, u64)> {
         let gid = self.group_id().clone();
         let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
-        let ledger_count = self.store.count_identity_ledger(&gid)?;
-        let quota = self
-            .run
-            .reconcile
-            .as_ref()
-            .map(|p| p.ledger_quota)
-            .unwrap_or(u64::MAX);
+        if epoch.ledger_rows == 0 {
+            epoch.ledger_rows = self.store.count_identity_ledger(&gid)?;
+        }
+        let policy = self.run.reconcile.clone();
+        let quota = policy.as_ref().map(|p| p.ledger_quota).unwrap_or(u64::MAX);
+        let on_quota = policy.as_ref().map(|p| p.on_quota).unwrap_or_default();
 
         let mut entries = Vec::new();
         let mut records = Vec::new();
+        let mut inserted = 0u64;
         for record in page.records {
-            if ledger_count.saturating_add(entries.len() as u64) >= quota {
+            if epoch.ledger_rows.saturating_add(inserted) >= quota {
+                self.note_quota_exhausted(&mut epoch, on_quota);
                 break;
             }
             let key = identity_key(&record.ordering);
@@ -610,6 +679,9 @@ impl<S: StateStore> DurableGroup<S> {
             if skip {
                 continue;
             }
+            if existing.is_none() {
+                inserted = inserted.saturating_add(1);
+            }
             entries.push(IdentityLedgerEntry {
                 identity_json: key,
                 first_seen_epoch: existing
@@ -622,6 +694,7 @@ impl<S: StateStore> DurableGroup<S> {
             });
             records.push(record);
         }
+        epoch.ledger_rows = epoch.ledger_rows.saturating_add(inserted);
 
         if !entries.is_empty() {
             self.store.put_identity_ledger_batch(&gid, &entries)?;
@@ -629,11 +702,24 @@ impl<S: StateStore> DurableGroup<S> {
         check_crash(&self.crash, CrashPoint::AfterLedgerSchedule)?;
         let accepted = self.engine.ingest_rediscovery(records)?;
         epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
-        if page.window_complete && page.below_window_hint > 0 {
-            epoch.late_beyond_window = epoch
-                .late_beyond_window
-                .saturating_add(page.below_window_hint);
+        let mut late_delta = 0u64;
+        for band_count in &page.band_counts {
+            let lo_json = identity_key(&band_count.lo);
+            let hi_json = identity_key(&band_count.hi);
+            if let Some(band) = epoch
+                .bands
+                .iter_mut()
+                .find(|band| band.lo_json == lo_json && band.hi_json == hi_json)
+            {
+                if let Some(previous) = band.count {
+                    if band_count.count > previous {
+                        late_delta = late_delta.saturating_add(band_count.count - previous);
+                    }
+                }
+                band.count = Some(band_count.count);
+            }
         }
+        epoch.late_beyond_window = epoch.late_beyond_window.saturating_add(late_delta);
         if let Some(cont) = page.continuation {
             epoch.continuation_json = Some(identity_key(&cont));
             epoch.completed = false;
@@ -641,8 +727,70 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.continuation_json = None;
             epoch.completed = true;
         }
+        if epoch.completed {
+            if let Some(lo) = epoch.window_lo_json.as_deref().and_then(parse_identity_key) {
+                let pruned = self.prune_acknowledged_below(&lo)?;
+                epoch.ledger_rows = epoch.ledger_rows.saturating_sub(pruned);
+            }
+        }
         self.store.put_reconcile_epoch(&gid, &epoch)?;
-        Ok(accepted)
+        Ok((accepted, late_delta))
+    }
+
+    fn note_quota_exhausted(&mut self, epoch: &mut ReconcileEpoch, on_quota: OnQuota) {
+        if epoch.quota_exhausted {
+            return;
+        }
+        epoch.quota_exhausted = true;
+        self.quota_just_exhausted = true;
+        tracing::warn!(
+            group_id = %self.group_id(),
+            quota = epoch.ledger_rows,
+            "reconcile ledger quota exhausted"
+        );
+        if on_quota == OnQuota::Stop {
+            self.quota_stop = true;
+        }
+    }
+
+    /// True once, when this process first noticed the ledger quota was exhausted.
+    pub fn take_quota_just_exhausted(&mut self) -> bool {
+        let hit = self.quota_just_exhausted;
+        self.quota_just_exhausted = false;
+        hit
+    }
+
+    /// True once when policy says to pause the group because the quota was reached.
+    pub fn take_quota_stop(&mut self) -> bool {
+        let stop = self.quota_stop;
+        self.quota_stop = false;
+        stop
+    }
+
+    /// Delete acknowledged ledger rows that are below the window and at or
+    /// below the committed cursor. Scheduled rows stay so a rediscovery can
+    /// still be delivered.
+    fn prune_acknowledged_below(&mut self, window_lo: &OrderingValue) -> StoreResult<u64> {
+        let Some(committed) = self.engine.committed_cursor().clone() else {
+            return Ok(0);
+        };
+        let gid = self.group_id().clone();
+        let entries = self.store.list_identity_ledger(&gid)?;
+        let mut removed = 0u64;
+        for entry in entries {
+            if entry.state != IdentityLedgerState::Acknowledged {
+                continue;
+            }
+            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
+                continue;
+            };
+            if ordering < *window_lo && ordering <= committed {
+                self.store
+                    .delete_identity_ledger(&gid, &entry.identity_json)?;
+                removed = removed.saturating_add(1);
+            }
+        }
+        Ok(removed)
     }
 
     /// Record identities observed outside the lookback window (not discovered).
@@ -677,25 +825,74 @@ impl<S: StateStore> DurableGroup<S> {
         self.engine.committed_cursor() != &self.persisted
     }
 
-    /// Write the group record and committed cursor in one transaction when
-    /// the cursor moved since the last write. Returns whether it wrote.
+    /// True when a checkpoint or queued ledger rows still need a store write.
+    pub fn needs_persist(&self) -> bool {
+        self.has_unpersisted_progress() || !self.pending_ledger.is_empty()
+    }
+
+    /// Write the checkpoint and any queued ledger rows in one transaction.
+    /// Returns whether it wrote.
     pub fn persist_progress(&mut self) -> StoreResult<bool> {
-        if !self.has_unpersisted_progress() {
+        let cursor_moved = self.has_unpersisted_progress();
+        if !cursor_moved && self.pending_ledger.is_empty() {
             return Ok(false);
         }
+        if cursor_moved {
+            check_crash(&self.crash, CrashPoint::BeforeCheckpointCompute)?;
+            check_crash(&self.crash, CrashPoint::BeforeTxnBegin)?;
+        }
+        let ledger = std::mem::take(&mut self.pending_ledger);
+        let inserts = self.pending_ledger_inserts;
+        self.pending_ledger_inserts = 0;
         let cursor = self.engine.committed_cursor().clone();
         let frontier = self.engine.fetched_cursor().clone();
-        check_crash(&self.crash, CrashPoint::BeforeCheckpointCompute)?;
-        let group = self.current_group_record();
-        check_crash(&self.crash, CrashPoint::BeforeTxnBegin)?;
-        let crash = Arc::clone(&self.crash);
-        self.store
-            .commit_progress_with_hook(&group, &cursor, &frontier, &|| {
-                check_crash(&crash, CrashPoint::BeforeTxnCommit)
-            })?;
-        self.persisted = cursor;
-        check_crash(&self.crash, CrashPoint::AfterTxnCommit)?;
+        let write = if cursor_moved {
+            let group = self.current_group_record();
+            let crash = Arc::clone(&self.crash);
+            self.store
+                .commit_progress_and_ledger(&group, &cursor, &frontier, &ledger, &|| {
+                    check_crash(&crash, CrashPoint::BeforeTxnCommit)
+                })
+        } else {
+            self.store
+                .put_identity_ledger_batch(self.group_id(), &ledger)
+        };
+        if let Err(err) = write {
+            self.pending_ledger = ledger;
+            self.pending_ledger_inserts = inserts;
+            return Err(err);
+        }
+        if cursor_moved {
+            self.persisted = cursor;
+            check_crash(&self.crash, CrashPoint::AfterTxnCommit)?;
+        }
+        self.account_ledger_inserts(inserts)?;
         Ok(true)
+    }
+
+    fn account_ledger_inserts(&mut self, inserts: u64) -> StoreResult<()> {
+        if inserts == 0 {
+            return Ok(());
+        }
+        let gid = self.group_id().clone();
+        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
+        epoch.ledger_rows = epoch.ledger_rows.saturating_add(inserts);
+        let quota = self
+            .run
+            .reconcile
+            .as_ref()
+            .map(|p| p.ledger_quota)
+            .unwrap_or(u64::MAX);
+        let on_quota = self
+            .run
+            .reconcile
+            .as_ref()
+            .map(|p| p.on_quota)
+            .unwrap_or_default();
+        if epoch.ledger_rows >= quota {
+            self.note_quota_exhausted(&mut epoch, on_quota);
+        }
+        self.store.put_reconcile_epoch(&gid, &epoch)
     }
 
     /// Persist current group record + committed cursor (lifecycle changes,
@@ -722,8 +919,52 @@ impl<S: StateStore> DurableGroup<S> {
         }
     }
 
-    /// See [`GroupEngine::tick`].
-    pub fn tick(&mut self, now: Instant) -> CoreResult<usize> {
-        self.engine.tick(now)
+    /// See [`GroupEngine::tick`]. Lease exhaustion is stored as
+    /// [`QuarantineReason::LeaseExpired`] in the same transaction as the cursor.
+    pub fn tick(&mut self, now: Instant) -> StoreResult<usize> {
+        let outcome = self.engine.tick_outcome(now)?;
+        if !outcome.quarantine.is_empty() {
+            self.persist_lease_expired(&outcome.quarantine)?;
+        }
+        Ok(outcome.requeued)
+    }
+
+    fn persist_lease_expired(&mut self, rows: &[(Vec<OrderingValue>, u32)]) -> StoreResult<()> {
+        let now_ms = unix_ms();
+        let mut quarantine = Vec::new();
+        let mut ledger = Vec::new();
+        for (orderings, attempts) in rows {
+            for ordering in orderings {
+                let identity_json = identity_key(ordering);
+                quarantine.push(QuarantineEntry {
+                    identity_json: identity_json.clone(),
+                    reason: QuarantineReason::LeaseExpired,
+                    attempts: *attempts,
+                    quarantined_at_ms: now_ms,
+                    note: None,
+                });
+                ledger.push(IdentityLedgerEntry {
+                    identity_json,
+                    first_seen_epoch: 0,
+                    last_seen_epoch: 0,
+                    state: IdentityLedgerState::Quarantined,
+                    attempts: *attempts,
+                });
+            }
+        }
+        let cursor = self.engine.committed_cursor().clone();
+        let frontier = self.engine.fetched_cursor().clone();
+        let group = self.current_group_record();
+        let crash = Arc::clone(&self.crash);
+        self.store.commit_quarantine_progress(
+            &group,
+            &cursor,
+            &frontier,
+            &quarantine,
+            &ledger,
+            &|| check_crash(&crash, CrashPoint::BeforeTxnCommit),
+        )?;
+        self.persisted = cursor;
+        Ok(())
     }
 }

@@ -1,8 +1,8 @@
 //! Validate requested consumption modes against adapter capabilities.
 
 use crate::core::{
-    ConsumptionMode, FingerprintInput, GuaranteeProvenance, ReconcilePolicy, RunMeta,
-    SourceBoundary, SourceCapabilities, run_fingerprint,
+    ConsumptionMode, FingerprintInput, GuaranteeProvenance, ReconcileDomain, ReconcilePolicy,
+    RunMeta, SourceBoundary, SourceCapabilities, run_fingerprint,
 };
 
 /// Result of validating a create/open contract request.
@@ -31,7 +31,8 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
             best_effort: true,
             monotonic: true,
             sealed: true,
-            // Sealed synthetic can full-rescan within 1..=total.
+            // Synthetic uses the same integer lookback as Postgres. It is a test
+            // source: its rows are not late, so a rescan does not prove lateness.
             reconciled: true,
         },
         "postgres" => {
@@ -117,37 +118,60 @@ pub fn resolve_boundary(
     Ok(SourceBoundary::None)
 }
 
-/// Parse reconcile policy from create JSON (optional object `reconcile`).
+/// The request policy, or the default. `source_spec.reconcile` is not read.
 pub fn parse_reconcile_policy(
-    source_spec: Option<&serde_json::Value>,
+    _source_spec: Option<&serde_json::Value>,
     explicit: Option<&ReconcilePolicy>,
 ) -> ReconcilePolicy {
-    if let Some(p) = explicit {
-        return p.clone();
+    explicit.cloned().unwrap_or_default()
+}
+
+/// Classify `order_by` for reconciled mode.
+///
+/// One integer column or a synthetic source is [`ReconcileDomain::IntegerKey`].
+/// One `timestamptz` column is [`ReconcileDomain::TimestampMicros`]. Composite
+/// keys, `text`, `bytea`, and `uuid` are rejected with the column and type.
+pub fn classify_reconcile_domain(
+    kind: &str,
+    source_spec: Option<&serde_json::Value>,
+) -> Result<ReconcileDomain, ContractValidationError> {
+    if kind == "synthetic" {
+        return Ok(ReconcileDomain::IntegerKey);
     }
-    let mut policy = ReconcilePolicy::default();
-    let Some(spec) = source_spec.and_then(|s| s.get("reconcile")) else {
-        return policy;
-    };
-    if let Some(n) = spec.get("lookback_keys").and_then(|v| v.as_u64()) {
-        policy.lookback_keys = n.max(1);
+    let cols = source_spec
+        .and_then(|spec| spec.get("order_by"))
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| {
+            ContractValidationError("reconciled mode requires a single order_by column".into())
+        })?;
+    if cols.len() != 1 {
+        let names = cols.iter().map(column_name).collect::<Vec<_>>().join(", ");
+        return Err(ContractValidationError(format!(
+            "reconciled mode does not support composite key ({names})"
+        )));
     }
-    if let Some(n) = spec.get("scan_interval_ms").and_then(|v| v.as_u64()) {
-        policy.scan_interval_ms = n.max(100);
+    let name = column_name(&cols[0]);
+    let ty = cols[0]
+        .get("type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    match ty {
+        "int2" | "int4" | "int8" => Ok(ReconcileDomain::IntegerKey),
+        "timestamptz" => Ok(ReconcileDomain::TimestampMicros),
+        _ => Err(ContractValidationError(format!(
+            "reconciled mode does not support column {name} of type {ty}"
+        ))),
     }
-    if let Some(n) = spec.get("ledger_quota").and_then(|v| v.as_u64()) {
-        policy.ledger_quota = n.max(1);
-    }
-    if let Some(n) = spec.get("max_delivery_attempts").and_then(|v| v.as_u64()) {
-        policy.max_delivery_attempts = n.clamp(1, 10_000) as u32;
-    }
-    if let Some(n) = spec.get("retry_backoff_ms").and_then(|v| v.as_u64()) {
-        policy.retry_backoff_ms = n.max(1);
-    }
-    if let Some(n) = spec.get("retry_backoff_max_ms").and_then(|v| v.as_u64()) {
-        policy.retry_backoff_max_ms = n.max(policy.retry_backoff_ms);
-    }
-    policy
+}
+
+fn column_name(value: &serde_json::Value) -> String {
+    value
+        .get("column")
+        .or_else(|| value.get("field"))
+        .or_else(|| value.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("order_by")
+        .to_string()
 }
 
 /// Validate mode + boundary for create.
@@ -187,8 +211,35 @@ pub fn validate_contract(
         ));
     }
 
+    if source_spec.and_then(|spec| spec.get("reconcile")).is_some() {
+        return Err(ContractValidationError(
+            "reconcile belongs on the group request, not source_spec".into(),
+        ));
+    }
+    if reconcile.is_some() && mode != ConsumptionMode::Reconciled {
+        return Err(ContractValidationError(
+            "reconcile requires consumption_mode=reconciled".into(),
+        ));
+    }
     let policy = if mode == ConsumptionMode::Reconciled {
-        Some(parse_reconcile_policy(source_spec, reconcile))
+        let mut policy = parse_reconcile_policy(source_spec, reconcile);
+        let domain = classify_reconcile_domain(kind, source_spec)?;
+        policy.domain = Some(domain);
+        if domain == ReconcileDomain::TimestampMicros {
+            let column = source_spec
+                .and_then(|spec| spec.get("order_by"))
+                .and_then(|value| value.as_array())
+                .and_then(|cols| cols.first())
+                .map(column_name)
+                .unwrap_or_else(|| "order_by".into());
+            if policy.lookback_ms.unwrap_or(0) == 0 {
+                return Err(ContractValidationError(format!(
+                    "lookback_ms is required for column {column} of type timestamptz"
+                )));
+            }
+        }
+        policy.validate().map_err(ContractValidationError)?;
+        Some(policy)
     } else {
         None
     };
@@ -267,7 +318,9 @@ mod tests {
         let run = validate_contract(
             "postgres",
             Some("pg"),
-            Some(&serde_json::json!({"table": "t"})),
+            Some(
+                &serde_json::json!({"table": "t", "order_by": [{"column": "id", "type": "int8"}]}),
+            ),
             ConsumptionMode::Reconciled,
             SourceBoundary::None,
             "g",
@@ -307,6 +360,151 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.0.contains("not supported"));
+    }
+
+    #[test]
+    fn rejects_composite_text_and_timestamp_without_duration() {
+        let composite = serde_json::json!({
+            "order_by": [
+                {"column": "created_at", "type": "timestamptz"},
+                {"column": "id", "type": "int8"}
+            ]
+        });
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&composite),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("composite"), "{err}");
+        assert!(err.0.contains("created_at"), "{err}");
+
+        let text = serde_json::json!({"order_by": [{"column": "name", "type": "text"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&text),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("name"), "{err}");
+        assert!(err.0.contains("text"), "{err}");
+
+        let bytea = serde_json::json!({"order_by": [{"column": "key", "type": "bytea"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&bytea),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("bytea"), "{err}");
+
+        let ts = serde_json::json!({"order_by": [{"column": "created_at", "type": "timestamptz"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&ts),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("lookback_ms"), "{err}");
+        assert!(err.0.contains("created_at"), "{err}");
+
+        let ok = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&ts),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                lookback_ms: Some(5_000),
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.run.reconcile.unwrap().domain,
+            Some(ReconcileDomain::TimestampMicros)
+        );
+    }
+
+    #[test]
+    fn rejects_reconcile_on_the_wrong_mode_and_in_source_spec() {
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&serde_json::json!({"order_by": [{"column": "id", "type": "int8"}]})),
+            ConsumptionMode::BestEffort,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy::default()),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("consumption_mode=reconciled"), "{err}");
+
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&serde_json::json!({
+                "order_by": [{"column": "id", "type": "int8"}],
+                "reconcile": {"lookback_keys": 10}
+            })),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("source_spec"), "{err}");
+    }
+
+    #[test]
+    fn rejects_zero_quota_and_zero_lookback() {
+        let spec = serde_json::json!({"order_by": [{"column": "id", "type": "int8"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&spec),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                ledger_quota: 0,
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("ledger_quota"), "{err}");
+
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&spec),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                lookback_keys: 0,
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("lookback_keys"), "{err}");
     }
 
     #[test]

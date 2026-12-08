@@ -185,6 +185,7 @@ impl RecordSource for PostgresSource {
                     continuation: None,
                     window_complete: true,
                     below_window_hint: 0,
+                    band_counts: Vec::new(),
                 });
             }
             let Some(lo) = window_lo else {
@@ -215,19 +216,30 @@ impl RecordSource for PostgresSource {
                 .collect::<Result<Vec<_>, _>>()?;
             let last = records.last().map(|r| r.ordering.clone());
             let window_complete = records.len() < limit;
-            let below_window_hint = if window_complete {
-                below_window_count(&self.client, &self.spec, lo)
-                    .await
-                    .unwrap_or(0)
-            } else {
-                0
-            };
             Ok(ReconcileScanPage {
                 continuation: if window_complete { None } else { last },
                 records,
                 window_complete,
-                below_window_hint,
+                below_window_hint: 0,
+                band_counts: Vec::new(),
             })
+        })
+    }
+
+    fn count_bands<'a>(
+        &'a mut self,
+        bands: &'a [(diavasi::core::OrderingValue, diavasi::core::OrderingValue)],
+    ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
+        Box::pin(async move {
+            let mut counts = Vec::with_capacity(bands.len());
+            for (lo, hi) in bands {
+                counts.push(
+                    count_band(&self.client, &self.spec, lo, hi)
+                        .await
+                        .map_err(SourceError::Transient)?,
+                );
+            }
+            Ok(counts)
         })
     }
 
@@ -430,49 +442,33 @@ fn reconcile_sql(spec: &SourceSpec, with_continuation: bool) -> String {
     )
 }
 
-/// Bounded count of rows strictly below `window_lo` (cap 1000). Used as a
-/// `late_beyond_window` hint when a reconcile epoch finishes its window.
-async fn below_window_count(
+/// Count rows in the half-open band `[lo, hi)`. Errors are returned to the caller.
+async fn count_band(
     client: &Client,
     spec: &SourceSpec,
     lo: &OrderingValue,
+    hi: &OrderingValue,
 ) -> Result<u64, String> {
-    if lo.atoms().len() != spec.order_by.len() {
-        return Err("below-window probe width does not match order_by".into());
+    if spec.order_by.len() != 1 {
+        return Err("band count supports a single order column".into());
     }
-    let order_exprs: Vec<String> = spec
-        .order_by
-        .iter()
-        .map(|col| {
-            let quoted = quote_ident(&col.name);
-            if col.ty.collated() {
-                format!("{quoted} COLLATE \"C\"")
-            } else {
-                quoted
-            }
-        })
-        .collect();
-    let placeholders: Vec<String> = (0..spec.order_by.len())
-        .map(|i| format!("${}", i + 1))
-        .collect();
-    let mut predicates = Vec::new();
+    if lo.atoms().len() != 1 || hi.atoms().len() != 1 {
+        return Err("band count width does not match order_by".into());
+    }
+    let quoted = quote_ident(&spec.order_by[0].name);
+    let mut predicates = vec![format!("{quoted} >= $1 AND {quoted} < $2")];
     if let Some(filter) = &spec.filter {
         predicates.push(format!("({filter})"));
     }
-    predicates.push(format!(
-        "({}) < ({})",
-        order_exprs.join(", "),
-        placeholders.join(", ")
-    ));
     let sql = format!(
-        "SELECT COUNT(*)::bigint FROM (SELECT 1 FROM {} WHERE {} LIMIT 1000) t",
+        "SELECT COUNT(*)::bigint FROM {} WHERE {}",
         spec.quoted_table(),
         predicates.join(" AND ")
     );
-    let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
-    for (col, atom) in spec.order_by.iter().zip(lo.atoms()) {
-        params.push(atom_param(col.ty, atom)?);
-    }
+    let params: Vec<Box<dyn ToSql + Sync + Send>> = vec![
+        atom_param(spec.order_by[0].ty, &lo.atoms()[0])?,
+        atom_param(spec.order_by[0].ty, &hi.atoms()[0])?,
+    ];
     let refs: Vec<&(dyn ToSql + Sync)> = params
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))

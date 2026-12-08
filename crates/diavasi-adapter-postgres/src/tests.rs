@@ -1496,7 +1496,60 @@ async fn late_visibility_reconciled_rediscovers_in_window() {
     outcome.unwrap();
 }
 
-/// Outside the lookback window: late key is not rediscovered; below-window hint is recorded.
+async fn wait_reconcile_epoch(
+    service: &diavasi::control::ControlService,
+    group: &str,
+    min_epoch: u64,
+    limit: Duration,
+) -> u64 {
+    let started = std::time::Instant::now();
+    loop {
+        let _ = service
+            .reconcile(group, diavasi::control::ReconcileRequest { dry_run: false })
+            .await;
+        let epoch = service
+            .diagnostics(group)
+            .await
+            .unwrap()
+            .reconcile_epoch_id
+            .unwrap_or(0);
+        if epoch >= min_epoch {
+            return epoch;
+        }
+        if started.elapsed() > limit {
+            panic!("epoch {epoch} did not reach {min_epoch}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_late_delta(
+    service: &diavasi::control::ControlService,
+    group: &str,
+    limit: Duration,
+) -> u64 {
+    let started = std::time::Instant::now();
+    loop {
+        let _ = service
+            .reconcile(group, diavasi::control::ReconcileRequest { dry_run: false })
+            .await;
+        let late = service
+            .diagnostics(group)
+            .await
+            .unwrap()
+            .late_beyond_window
+            .unwrap_or(0);
+        if late > 0 {
+            return late;
+        }
+        if started.elapsed() > limit {
+            return 0;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A row inserted into a band that has already left the window is reported, not delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_visibility_outside_window_not_discovered() {
     let Some(lab) = Lab::open("id int8 primary key, note text not null").await else {
@@ -1505,7 +1558,7 @@ async fn late_visibility_outside_window_not_discovered() {
     let outcome = tokio::time::timeout(Duration::from_secs(40), async {
         lab.admin
             .batch_execute(&format!(
-                "INSERT INTO {} (id, note) VALUES (100, 'seed'), (101, 'a'), (102, 'b')",
+                "INSERT INTO {} (id, note) VALUES (11, 'a'), (12, 'b')",
                 lab.table
             ))
             .await
@@ -1539,40 +1592,76 @@ async fn late_visibility_outside_window_not_discovered() {
             &lab.service,
             "late_out",
             "c0",
-            Some(3),
+            Some(2),
             Duration::from_secs(15),
         )
         .await;
-        assert_eq!(got, vec![100, 101, 102]);
+        assert_eq!(got, vec![11, 12]);
+        let epoch_at_frontier =
+            wait_reconcile_epoch(&lab.service, "late_out", 1, Duration::from_secs(8)).await;
+        assert_eq!(
+            lab.service
+                .diagnostics("late_out")
+                .await
+                .unwrap()
+                .late_beyond_window
+                .unwrap_or(0),
+            0,
+            "no late rows before the window advances"
+        );
 
-        // Late insert far behind the frontier / lookback of 2 → outside window.
+        lab.admin
+            .batch_execute(&format!(
+                "INSERT INTO {} (id, note) VALUES (20, 'c'), (21, 'd')",
+                lab.table
+            ))
+            .await
+            .unwrap();
+        leave_consumer(&lab.service, "late_out", "c0").await;
+        let advanced = drain_i64_deadline(
+            &lab.service,
+            "late_out",
+            "c1",
+            Some(2),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(advanced, vec![20, 21]);
+        // Two epochs after the frontier moves: one may finish the old window,
+        // the next records the band baseline.
+        let _epoch_after_advance = wait_reconcile_epoch(
+            &lab.service,
+            "late_out",
+            epoch_at_frontier + 2,
+            Duration::from_secs(8),
+        )
+        .await;
+        assert_eq!(
+            lab.service
+                .diagnostics("late_out")
+                .await
+                .unwrap()
+                .late_beyond_window
+                .unwrap_or(0),
+            0,
+            "the first count of a band is a baseline"
+        );
+
         lab.admin
             .execute(
-                &format!("INSERT INTO {} (id, note) VALUES (1, 'late')", lab.table),
+                &format!("INSERT INTO {} (id, note) VALUES (15, 'late')", lab.table),
                 &[],
             )
             .await
             .unwrap();
-        leave_consumer(&lab.service, "late_out", "c0").await;
-        lab.service
-            .reconcile(
-                "late_out",
-                diavasi::control::ReconcileRequest { dry_run: false },
-            )
-            .await
-            .unwrap();
-        // Allow the reconcile page to apply.
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let late = wait_late_delta(&lab.service, "late_out", Duration::from_secs(8)).await;
+        assert!(late > 0, "band recount should see id 15");
+        leave_consumer(&lab.service, "late_out", "c1").await;
         let after =
-            drain_i64_deadline(&lab.service, "late_out", "c1", None, Duration::from_secs(8)).await;
+            drain_i64_deadline(&lab.service, "late_out", "c2", None, Duration::from_secs(4)).await;
         assert!(
-            after.is_empty(),
-            "outside-window id=1 must not be rediscovered: {after:?}"
-        );
-        let diag = lab.service.diagnostics("late_out").await.unwrap();
-        assert!(
-            diag.late_beyond_window.unwrap_or(0) > 0,
-            "expected late_beyond_window hint, got {diag:?}"
+            !after.contains(&15),
+            "id 15 is outside the current window: {after:?}"
         );
     })
     .await;

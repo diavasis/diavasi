@@ -89,7 +89,8 @@ message RecordBatch {
   repeated Record records = 2;
   // Delivery attempt id for fencing (v0.15). Zero means legacy / unspecified.
   uint64 attempt_id = 3;
-  // Optional soft-lease deadline as unix milliseconds. Zero means unspecified.
+  // Approximate soft-lease deadline as unix milliseconds. Zero means unspecified.
+  // Expiry is detected on the next tick, so this clock is not the lease itself.
   uint64 lease_deadline_unix_ms = 4;
 }
 
@@ -109,7 +110,8 @@ message Nack {
   uint64 attempt_id = 2;
   // When true, route toward quarantine after accounting (poison).
   bool poison = 3;
-  // Optional short reason code (not a payload).
+  // Optional reason code. At most 64 bytes matching [a-z0-9_.-]. Empty is allowed.
+  // Anything else is rejected. This is not a place for payloads or free text.
   string reason = 4;
 }
 

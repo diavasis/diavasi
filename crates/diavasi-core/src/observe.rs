@@ -91,6 +91,7 @@ struct Inner {
     stale_acks: IntCounterVec,
     rediscoveries: IntCounterVec,
     late_beyond_window: IntCounterVec,
+    quota_exhausted: IntCounterVec,
     quarantine_entries: IntGaugeVec,
     contract_failures: IntCounterVec,
     contract_validation_failures: IntCounterVec,
@@ -220,6 +221,11 @@ impl Observe {
             "Source keys reported outside the configured reconcile lookback window",
             &["group_id"],
         );
+        let quota_exhausted = counter_vec(
+            "diavasi_group_ledger_quota_exhausted_total",
+            "Times a group reached its reconcile ledger quota",
+            &["group_id"],
+        );
         let quarantine_entries = gauge_vec(
             "diavasi_group_quarantine_entries",
             "Durable quarantine rows for a group",
@@ -246,6 +252,7 @@ impl Observe {
             stale_acks.clone().boxed(),
             rediscoveries.clone().boxed(),
             late_beyond_window.clone().boxed(),
+            quota_exhausted.clone().boxed(),
             quarantine_entries.clone().boxed(),
             contract_failures.clone().boxed(),
             contract_validation_failures.clone().boxed(),
@@ -278,6 +285,7 @@ impl Observe {
                 stale_acks,
                 rediscoveries,
                 late_beyond_window,
+                quota_exhausted,
                 quarantine_entries,
                 contract_failures,
                 contract_validation_failures,
@@ -394,6 +402,11 @@ impl Observe {
                 .with_label_values(&[group])
                 .inc_by(n);
         }
+    }
+
+    /// The ledger quota stopped further reconcile scheduling.
+    pub fn record_quota_exhausted(&self, group: &str) {
+        self.inner.quota_exhausted.with_label_values(&[group]).inc();
     }
 
     /// Update the quarantine gauge for a group.

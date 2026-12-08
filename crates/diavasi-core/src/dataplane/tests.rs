@@ -112,6 +112,12 @@ fn session_flow_control_gates_assign_and_nack_is_accepted() {
     let step = session.on_frame(&nack(1));
     assert!(!step.close);
     assert_eq!(step.effects.len(), 1);
+    let again = session.on_frame(&nack(1));
+    assert!(!again.close, "a duplicate nack is a no-op");
+    assert!(again.effects.is_empty());
+    session.note_assigned(2);
+    let bad = session.on_frame(&super::nack_poison(2, 0, "Not A Code"));
+    assert!(bad.close, "a reason outside [a-z0-9_.-] is rejected");
 }
 
 #[test]

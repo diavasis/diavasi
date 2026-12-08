@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use super::reconcile::ReconcilePolicy;
 use super::reconcile::retry_delay_ms;
 
@@ -86,6 +89,16 @@ pub struct GroupSnapshot {
     pub next_batch_id: u64,
 }
 
+/// What [`GroupEngine::tick`] did with timed-out leases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickOutcome {
+    /// Batches returned to the buffer.
+    pub requeued: usize,
+    /// Assignments that exhausted `max_delivery_attempts` on lease timeout.
+    /// Each item is the ordering keys and the attempt count.
+    pub quarantine: Vec<(Vec<OrderingValue>, u32)>,
+}
+
 /// One consumer group's state and rules, without I/O.
 ///
 /// Fetch fills the buffer from the source, `assign_batch` moves records from
@@ -144,6 +157,10 @@ pub struct GroupEngine {
     retry_backoff_max_ms: u64,
     /// Assignments waiting for backoff before returning to the buffer.
     delayed: VecDeque<(Instant, Assignment)>,
+    /// Persisted generation mixed into `attempt_id`. Zero keeps the counter alone.
+    lease_epoch: u64,
+    /// Jitter for retry delays. Seeded so tests can reproduce a schedule.
+    rng: StdRng,
 }
 
 impl GroupEngine {
@@ -177,7 +194,20 @@ impl GroupEngine {
             retry_backoff_ms: 0,
             retry_backoff_max_ms: 30_000,
             delayed: VecDeque::new(),
+            lease_epoch: 0,
+            rng: StdRng::from_entropy(),
         })
+    }
+
+    /// Mix `epoch` into new attempt ids as the high 32 bits. `epoch` 0 leaves
+    /// attempt ids as the plain counter, which unit tests rely on.
+    pub fn set_lease_epoch(&mut self, epoch: u64) {
+        self.lease_epoch = epoch;
+    }
+
+    /// Replace the retry RNG. Tests pass a fixed seed.
+    pub fn seed_retry_rng(&mut self, seed: u64) {
+        self.rng = StdRng::seed_from_u64(seed);
     }
 
     /// Override max delivery attempts (reconciled policy).
@@ -469,7 +499,7 @@ impl GroupEngine {
         }
     }
 
-    fn retry_after(&self, attempts: u32) -> Duration {
+    fn retry_after(&mut self, attempts: u32) -> Duration {
         if self.retry_backoff_ms == 0 {
             return Duration::ZERO;
         }
@@ -478,7 +508,14 @@ impl GroupEngine {
             retry_backoff_max_ms: self.retry_backoff_max_ms,
             ..ReconcilePolicy::default()
         };
-        Duration::from_millis(retry_delay_ms(&policy, attempts.max(1)))
+        let base = retry_delay_ms(&policy, attempts.max(1));
+        let span = base / 4;
+        let jitter = if span == 0 {
+            0
+        } else {
+            self.rng.gen_range(0..=span)
+        };
+        Duration::from_millis(base.saturating_add(jitter).min(self.retry_backoff_max_ms))
     }
 
     /// Queue for backoff, or requeue immediately when delay is zero.
@@ -555,8 +592,13 @@ impl GroupEngine {
         }
         let batch_id = BatchId::from_u64(self.next_batch_id);
         self.next_batch_id = self.next_batch_id.saturating_add(1);
-        let attempt_id = self.next_attempt_id;
+        let counter = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let attempt_id = if self.lease_epoch == 0 {
+            counter
+        } else {
+            (self.lease_epoch << 32) | (counter & 0xffff_ffff)
+        };
         let mut max_attempts = 1u32;
         for record in &records {
             let count = self
@@ -615,11 +657,11 @@ impl GroupEngine {
         attempt_id: Option<u64>,
     ) -> CoreResult<AckOutcome> {
         self.ensure_dispatch()?;
-        let Some(assignment) = self.inflight.get(batch_id).cloned() else {
+        let Some(current) = self.inflight.get(batch_id).map(|a| a.attempt_id) else {
             return Ok(AckOutcome::Stale);
         };
         if let Some(want) = attempt_id {
-            if want != 0 && want != assignment.attempt_id {
+            if want != 0 && want != current {
                 return Ok(AckOutcome::Stale);
             }
         }
@@ -643,29 +685,18 @@ impl GroupEngine {
         poison: bool,
     ) -> CoreResult<NackOutcome> {
         self.ensure_dispatch()?;
-        let Some(assignment) = self.inflight.get(batch_id).cloned() else {
+        let Some(current) = self.inflight.get(batch_id).map(|a| a.attempt_id) else {
             return Ok(NackOutcome::Stale);
         };
         if let Some(want) = attempt_id {
-            if want != 0 && want != assignment.attempt_id {
+            if want != 0 && want != current {
                 return Ok(NackOutcome::Stale);
             }
         }
         let assignment = self.inflight.take(batch_id).expect("checked");
         let attempts = assignment.delivery_attempts;
         if poison || attempts >= self.max_delivery_attempts {
-            let mut forward = Vec::new();
-            let mut orderings = Vec::new();
-            for record in assignment.records {
-                self.delivery_attempts.remove(&record.ordering);
-                let was_rediscovered = self.rediscovered.remove(&record.ordering);
-                self.quarantined.insert(record.ordering.clone());
-                if !was_rediscovered {
-                    forward.push(record.ordering.clone());
-                }
-                orderings.push(record.ordering);
-            }
-            self.commit.complete(forward);
+            let (orderings, attempts) = self.quarantine_assignment(assignment);
             return Ok(NackOutcome::Quarantine {
                 attempts,
                 orderings,
@@ -689,11 +720,21 @@ impl GroupEngine {
     /// id, with `assigned_at` reset, so a slow worker's late ack still counts.
     /// A NACKed batch never returns to inflight; see [`Self::nack_attempt`].
     pub fn tick(&mut self, now: Instant) -> CoreResult<usize> {
+        Ok(self.tick_outcome(now)?.requeued)
+    }
+
+    /// See [`Self::tick`]. Also returns leases that exhausted their attempt budget.
+    pub fn tick_outcome(&mut self, now: Instant) -> CoreResult<TickOutcome> {
         self.ensure_dispatch()?;
         let mut requeued = self.release_delayed(now);
         requeued += self.drain_pending();
         let timed_out = self.inflight.take_timed_out(now, self.config.batch_timeout);
+        let mut quarantine = Vec::new();
         for assignment in timed_out {
+            if assignment.delivery_attempts >= self.max_delivery_attempts {
+                quarantine.push(self.quarantine_assignment(assignment));
+                continue;
+            }
             let delay = self.retry_after(assignment.delivery_attempts);
             if !delay.is_zero() {
                 self.delayed.push_back((now + delay, assignment));
@@ -713,7 +754,28 @@ impl GroupEngine {
         }
         requeued += self.release_delayed(now);
         requeued += self.drain_pending();
-        Ok(requeued)
+        Ok(TickOutcome {
+            requeued,
+            quarantine,
+        })
+    }
+
+    /// Mark an assignment quarantined and advance the commit cursor past forward keys.
+    fn quarantine_assignment(&mut self, assignment: Assignment) -> (Vec<OrderingValue>, u32) {
+        let attempts = assignment.delivery_attempts;
+        let mut forward = Vec::new();
+        let mut orderings = Vec::new();
+        for record in assignment.records {
+            self.delivery_attempts.remove(&record.ordering);
+            let was_rediscovered = self.rediscovered.remove(&record.ordering);
+            self.quarantined.insert(record.ordering.clone());
+            if !was_rediscovered {
+                forward.push(record.ordering.clone());
+            }
+            orderings.push(record.ordering);
+        }
+        self.commit.complete(forward);
+        (orderings, attempts)
     }
 
     /// Place assignments back in the buffer. Returns how many fit and the
@@ -1127,6 +1189,13 @@ mod tests {
         let first = engine.assign_batch(&c).unwrap();
         assert!(first.attempt_id > 0);
         engine.requeue_batch(first.id);
+        assert_eq!(
+            engine
+                .ack_attempt(first.id, Some(first.attempt_id))
+                .unwrap(),
+            AckOutcome::Stale,
+            "the batch id from before the requeue is gone"
+        );
         let second = engine.assign_batch(&c).unwrap();
         assert_ne!(first.attempt_id, second.attempt_id);
         assert_eq!(
@@ -1208,6 +1277,33 @@ mod tests {
         let b = engine.assign_batch(&c).unwrap();
         let outcome = engine.nack_attempt(b.id, None, true).unwrap();
         assert!(matches!(outcome, NackOutcome::Quarantine { .. }));
+    }
+
+    #[test]
+    fn lease_timeout_quarantines_at_max_attempts() {
+        let mut engine = GroupEngine::new(cfg(1, 10, 1)).unwrap();
+        engine.set_max_delivery_attempts(1);
+        engine.config.batch_timeout = Duration::from_millis(1);
+        engine.start().unwrap();
+        let c = ConsumerId::new("c1").unwrap();
+        engine.join_consumer(c.clone()).unwrap();
+        engine.poll_fetch().unwrap();
+        let batch = engine.assign_batch(&c).unwrap();
+        let outcome = engine
+            .tick_outcome(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(outcome.requeued, 0);
+        assert_eq!(outcome.quarantine.len(), 1);
+        assert_eq!(outcome.quarantine[0].1, 1);
+        assert_eq!(
+            outcome.quarantine[0].0,
+            vec![batch.records[0].ordering.clone()]
+        );
+        assert_eq!(engine.inflight_len(), 0);
+        assert_eq!(
+            engine.committed_cursor(),
+            &Some(batch.records[0].ordering.clone())
+        );
     }
 
     #[test]

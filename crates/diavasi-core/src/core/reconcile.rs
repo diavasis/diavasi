@@ -2,7 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ordering::OrderingValue;
+use super::ordering::{LogicalCursor, OrderingValue};
+
+/// One prepared reconcile page: the window to scan and the bands to recount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcilePrepare {
+    /// Inclusive low key of the lookback window.
+    pub window_lo: LogicalCursor,
+    /// Inclusive high key of the lookback window.
+    pub window_hi: LogicalCursor,
+    /// Resume after this key, or `None` at the start of the window.
+    pub continuation: LogicalCursor,
+    /// Integer lookback copied from the policy. Timestamp groups still scan by `lookback_ms`.
+    pub lookback_keys: u64,
+    /// Half-open bands `[lo, hi)` to count on this page.
+    pub bands: Vec<(OrderingValue, OrderingValue)>,
+}
 
 /// Opt-in lookback and retention for `reconciled` mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +40,55 @@ pub struct ReconcilePolicy {
     /// Max backoff cap, in milliseconds.
     #[serde(default = "default_retry_backoff_max_ms")]
     pub retry_backoff_max_ms: u64,
+    /// Lookback duration for a timestamp key, in milliseconds.
+    /// Required when the domain is [`ReconcileDomain::TimestampMicros`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_ms: Option<u64>,
+    /// How many completed epochs to keep recounting a band after it leaves the window.
+    #[serde(
+        default = "default_late_watch_epochs",
+        skip_serializing_if = "is_default_late_watch"
+    )]
+    pub late_watch_epochs: u32,
+    /// Key domain this policy was validated against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<ReconcileDomain>,
+    /// What to do when the ledger reaches `ledger_quota`. Not part of the run fingerprint.
+    #[serde(default, skip_serializing_if = "is_report_quota")]
+    pub on_quota: OnQuota,
+}
+
+/// Action when the identity ledger reaches its quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnQuota {
+    /// Keep the group running, stop scheduling new ledger rows, and report `quota_exhausted`.
+    #[default]
+    Report,
+    /// Pause the group. A restart does not resume it until an operator starts it.
+    Stop,
+}
+
+fn is_report_quota(value: &OnQuota) -> bool {
+    *value == OnQuota::Report
+}
+
+/// What a reconciled group can scan behind its frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileDomain {
+    /// A single `int2`, `int4`, `int8`, or synthetic id. Lookback is `lookback_keys`.
+    IntegerKey,
+    /// A single `timestamptz`, stored as microseconds. Lookback is `lookback_ms`.
+    TimestampMicros,
+}
+
+fn default_late_watch_epochs() -> u32 {
+    10
+}
+
+fn is_default_late_watch(value: &u32) -> bool {
+    *value == default_late_watch_epochs()
 }
 
 fn default_lookback_keys() -> u64 {
@@ -55,7 +119,41 @@ impl Default for ReconcilePolicy {
             max_delivery_attempts: default_max_delivery_attempts(),
             retry_backoff_ms: default_retry_backoff_ms(),
             retry_backoff_max_ms: default_retry_backoff_max_ms(),
+            lookback_ms: None,
+            late_watch_epochs: default_late_watch_epochs(),
+            domain: None,
+            on_quota: OnQuota::Report,
         }
+    }
+}
+
+impl ReconcilePolicy {
+    /// Reject values that would silently disable reconciliation.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.lookback_keys == 0 {
+            return Err("lookback_keys must be at least 1".into());
+        }
+        if self.ledger_quota == 0 {
+            return Err("ledger_quota must be at least 1".into());
+        }
+        if self.max_delivery_attempts == 0 {
+            return Err("max_delivery_attempts must be at least 1".into());
+        }
+        if self.scan_interval_ms < 100 {
+            return Err("scan_interval_ms must be at least 100".into());
+        }
+        if self.retry_backoff_max_ms < self.retry_backoff_ms {
+            return Err("retry_backoff_max_ms must be >= retry_backoff_ms".into());
+        }
+        if self.late_watch_epochs == 0 {
+            return Err("late_watch_epochs must be at least 1".into());
+        }
+        if self.domain == Some(ReconcileDomain::TimestampMicros)
+            && self.lookback_ms.unwrap_or(0) == 0
+        {
+            return Err("lookback_ms must be at least 1 for a timestamp key".into());
+        }
+        Ok(())
     }
 }
 
@@ -77,8 +175,35 @@ pub struct ReconcileEpoch {
     pub completed: bool,
     /// Count of identities rediscovered in this epoch.
     pub rediscovered: u64,
-    /// Count of keys observed beyond the configured window (reported, not discovered).
+    /// Cumulative count of rows that appeared in a watched band after its baseline count.
+    /// Deletes in the same band can hide inserts. Bands older than `late_watch_epochs` are not watched.
     pub late_beyond_window: u64,
+    /// Bands whose row counts are recounted on each completed epoch.
+    #[serde(default)]
+    pub bands: Vec<LateBand>,
+    /// Bands dropped because they aged out of `late_watch_epochs`.
+    #[serde(default)]
+    pub dropped_bands: u64,
+    /// Ledger rows for this group. Maintained on write and prune so quota checks do not scan.
+    #[serde(default)]
+    pub ledger_rows: u64,
+    /// True once scheduling stopped because `ledger_quota` was reached.
+    #[serde(default)]
+    pub quota_exhausted: bool,
+}
+
+/// A fixed key range counted once when it left the window, then recounted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateBand {
+    /// Inclusive low key, canonical identity JSON.
+    pub lo_json: String,
+    /// Exclusive high key, canonical identity JSON.
+    pub hi_json: String,
+    /// Last count. `None` until the baseline count is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// Completed epochs remaining before this band is dropped.
+    pub epochs_left: u32,
 }
 
 /// Durable state for one record identity under reconciliation.
@@ -122,6 +247,8 @@ pub enum QuarantineReason {
     PoisonNack,
     /// Source no longer has the record while it was still outstanding.
     SourceMissing,
+    /// The soft lease timed out `max_delivery_attempts` times.
+    LeaseExpired,
 }
 
 /// Durable quarantine row.
@@ -165,15 +292,48 @@ pub fn parse_identity_key(key: &str) -> Option<OrderingValue> {
     serde_json::from_str(key).ok()
 }
 
-/// Compute retry delay with exponential backoff and deterministic jitter from attempt.
+/// Exponential backoff before jitter. The engine adds a seeded random jitter up to `base / 4`.
 pub fn retry_delay_ms(policy: &ReconcilePolicy, attempt: u32) -> u64 {
     let exp = attempt.saturating_sub(1).min(16);
-    let base = policy
+    policy
         .retry_backoff_ms
         .saturating_mul(1u64 << exp)
-        .min(policy.retry_backoff_max_ms);
-    let jitter = (u64::from(attempt).wrapping_mul(37)) % (base / 4).max(1);
-    base.saturating_add(jitter).min(policy.retry_backoff_max_ms)
+        .min(policy.retry_backoff_max_ms)
+}
+
+/// A NACK reason stored on a quarantine row: at most 64 bytes of `[a-z0-9_.-]`.
+pub fn is_safe_nack_reason(reason: &str) -> bool {
+    reason.len() <= 64
+        && reason
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Inclusive lookback window for `policy`'s domain.
+///
+/// Integer keys use `lookback_keys`. Timestamp keys use `lookback_ms` converted
+/// to microseconds. Returns `None` when the frontier is not a single integer.
+pub fn lookback_for(
+    frontier: &OrderingValue,
+    policy: &ReconcilePolicy,
+) -> Option<(OrderingValue, OrderingValue)> {
+    if policy.domain == Some(ReconcileDomain::TimestampMicros) {
+        let micros = policy.lookback_ms?.saturating_mul(1_000);
+        let atoms = frontier.atoms();
+        let super::ordering::OrderingAtom::I64(hi) = atoms.first()? else {
+            return None;
+        };
+        if atoms.len() != 1 {
+            return None;
+        }
+        let delta = i64::try_from(micros).unwrap_or(i64::MAX);
+        let lo = hi.saturating_sub(delta);
+        return Some((
+            OrderingValue::new(vec![super::ordering::OrderingAtom::I64(lo)]).ok()?,
+            OrderingValue::new(vec![super::ordering::OrderingAtom::I64(*hi)]).ok()?,
+        ));
+    }
+    lookback_window(frontier, policy.lookback_keys)
 }
 
 /// Compute inclusive lookback window behind a frontier for a single u64 key.

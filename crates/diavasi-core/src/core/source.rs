@@ -126,7 +126,21 @@ pub struct ReconcileScanPage {
     pub window_complete: bool,
     /// Bounded hint of source rows strictly below `window_lo` (not discovered).
     /// Set when `window_complete`; adapters may cap the probe (e.g. 1000).
+    /// Late detection uses [`Self::band_counts`] instead of this hint.
     pub below_window_hint: u64,
+    /// Recounts of fixed bands `[lo, hi)`.
+    pub band_counts: Vec<BandCount>,
+}
+
+/// One recount of a fixed key band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandCount {
+    /// Inclusive low key.
+    pub lo: OrderingValue,
+    /// Exclusive high key.
+    pub hi: OrderingValue,
+    /// Rows in `[lo, hi)`.
+    pub count: u64,
 }
 
 /// An ordered source a group reads. Adapters implement it; the runtime calls
@@ -173,6 +187,22 @@ pub trait RecordSource: Send {
             Err(SourceError::Contract(
                 "fetch_exact is not supported by this source".into(),
             ))
+        })
+    }
+
+    /// Count rows in each half-open band. Empty input returns an empty vec.
+    fn count_bands<'a>(
+        &'a mut self,
+        bands: &'a [(OrderingValue, OrderingValue)],
+    ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
+        Box::pin(async move {
+            if bands.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err(SourceError::Contract(
+                    "count_bands is not supported by this source".into(),
+                ))
+            }
         })
     }
 }
@@ -229,19 +259,42 @@ impl RecordSource for SyntheticSource {
         let next = if finished { None } else { last };
         let window_complete = finished || next.is_none();
         // Synthetic ids are 1..=total; count how many exist strictly below lo.
-        let below_window_hint = if window_complete {
-            lo.saturating_sub(1).min(1_000)
-        } else {
-            0
-        };
         Box::pin(async move {
             Ok(ReconcileScanPage {
                 records,
                 continuation: next,
                 window_complete,
-                below_window_hint,
+                below_window_hint: 0,
+                band_counts: Vec::new(),
             })
         })
+    }
+
+    fn count_bands<'a>(
+        &'a mut self,
+        bands: &'a [(OrderingValue, OrderingValue)],
+    ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
+        let mut counts = Vec::with_capacity(bands.len());
+        for (lo, hi) in bands {
+            let lo_id = match lo.atoms() {
+                [super::ordering::OrderingAtom::U64(id)] => *id,
+                _ => 0,
+            };
+            let hi_id = match hi.atoms() {
+                [super::ordering::OrderingAtom::U64(id)] => *id,
+                _ => 0,
+            };
+            let mut n = 0u64;
+            let mut id = lo_id;
+            while id < hi_id {
+                if (1..=self.total_records).contains(&id) {
+                    n += 1;
+                }
+                id += 1;
+            }
+            counts.push(n);
+        }
+        Box::pin(async move { Ok(counts) })
     }
 
     fn fetch_exact<'a>(
