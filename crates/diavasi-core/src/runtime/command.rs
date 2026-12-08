@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use crate::core::{Batch, BatchId, ConsumerId, GroupLifecycle, LogicalCursor, Record, SourceError};
+use crate::core::{
+    Batch, BatchId, ConsumerId, GroupLifecycle, LogicalCursor, OrderingValue, Record, SourceError,
+};
 
 use super::error::RuntimeResult;
 
@@ -48,6 +50,15 @@ pub enum RuntimeCommand {
         /// Receives the result after the checkpoint is written (see `checkpoint_interval`).
         reply: oneshot::Sender<RuntimeResult<()>>,
     },
+    /// Clear a quarantine row and schedule the identity again.
+    Redrive {
+        /// Identity JSON, parsed and re-canonicalized by the owner.
+        identity_json: String,
+        /// Report only. The store and the engine stay unchanged.
+        dry_run: bool,
+        /// Receives whether the identity was quarantined.
+        reply: oneshot::Sender<RuntimeResult<bool>>,
+    },
     /// Nack a batch (requeue or quarantine).
     Nack {
         /// The batch to nack.
@@ -67,6 +78,13 @@ pub enum RuntimeCommand {
     ReconcileFetched {
         /// Records observed in the window.
         result: Result<crate::core::ReconcileScanPage, SourceError>,
+    },
+    /// `fetch_exact` finished for a redrive or a startup replay.
+    ExactFetched {
+        /// The requested identities.
+        keys: Vec<OrderingValue>,
+        /// The records those identities currently have, or why the read failed.
+        result: Result<Vec<Record>, SourceError>,
     },
     /// Read positions, counts, and consumers in one call.
     LiveSnapshot {

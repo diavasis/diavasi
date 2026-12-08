@@ -1,4 +1,6 @@
-use crate::core::{GroupId, IdentityLedgerEntry, LogicalCursor, QuarantineEntry, ReconcileEpoch};
+use crate::core::{
+    GroupId, IdentityLedgerEntry, LogicalCursor, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry,
+};
 
 use super::error::StoreResult;
 use super::types::{ConnectionRecord, GroupRecord};
@@ -124,5 +126,52 @@ pub trait StateStore: Send + Sync {
     fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
         let _ = group_id;
         Ok(vec![])
+    }
+
+    /// Ledger rows for one group.
+    fn list_identity_ledger(&self, group_id: &GroupId) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let _ = group_id;
+        Ok(vec![])
+    }
+
+    /// Write ledger rows in one transaction. Default writes them one by one.
+    fn put_identity_ledger_batch(
+        &self,
+        group_id: &GroupId,
+        entries: &[IdentityLedgerEntry],
+    ) -> StoreResult<()> {
+        for entry in entries {
+            self.put_identity_ledger(group_id, entry)?;
+        }
+        Ok(())
+    }
+
+    /// Quarantine rows, ledger updates, and the checkpoint in one transaction.
+    ///
+    /// The default writes each piece separately. [`RedbStore`](super::RedbStore)
+    /// commits them together so a crash leaves both effects or neither.
+    fn commit_quarantine_progress(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        quarantine: &[QuarantineEntry],
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        let group_id = group.group_id();
+        for entry in quarantine {
+            self.put_quarantine(group_id, entry)?;
+        }
+        for entry in ledger {
+            self.put_identity_ledger(group_id, entry)?;
+        }
+        self.commit_progress_with_hook(group, cursor, frontier, before_commit)
+    }
+
+    /// Append a redrive audit row.
+    fn put_redrive_audit(&self, group_id: &GroupId, entry: &RedriveAuditEntry) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
     }
 }

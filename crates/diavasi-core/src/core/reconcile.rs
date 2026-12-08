@@ -140,6 +140,21 @@ pub struct QuarantineEntry {
     pub note: Option<String>,
 }
 
+/// One redrive of a quarantined identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedriveAuditEntry {
+    /// Canonical identity JSON.
+    pub identity_json: String,
+    /// Wall time of the redrive, milliseconds since the unix epoch.
+    pub at_ms: u64,
+    /// Quarantine reason before the row was cleared.
+    pub previous_reason: String,
+    /// Who requested the redrive (`api` or `cli`).
+    pub actor: String,
+    /// `scheduled` when the identity was queued, `dry_run` when nothing was written.
+    pub result: String,
+}
+
 /// Encode an ordering value as a stable ledger key.
 pub fn identity_key(ordering: &OrderingValue) -> String {
     serde_json::to_string(ordering).unwrap_or_else(|_| "null".into())

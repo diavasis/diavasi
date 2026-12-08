@@ -628,23 +628,17 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let before = self.store.list_quarantine(&gid)?;
-        let redriven = before.iter().any(|e| e.identity_json == req.identity_json);
-        if redriven {
-            self.store.delete_quarantine(&gid, &req.identity_json)?;
-            let ledger = crate::core::IdentityLedgerEntry {
-                identity_json: req.identity_json.clone(),
-                first_seen_epoch: 0,
-                last_seen_epoch: 0,
-                state: crate::core::IdentityLedgerState::Scheduled,
-                attempts: 0,
-            };
-            self.store.put_identity_ledger(&gid, &ledger)?;
-            // Nudge a running group to rescan.
-            if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
-                let _ = handle.reconcile_tick().await;
-            }
-        }
+        let redriven = if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
+            handle
+                .redrive(req.identity_json.clone(), req.dry_run)
+                .await
+                .map_err(ControlError::from)?
+        } else {
+            let mut durable = crate::store::DurableGroup::open(Arc::clone(&self.store), &gid)?;
+            durable
+                .redrive_with(&req.identity_json, req.dry_run, "api")?
+                .redriven
+        };
         Ok(RedriveView {
             group_id: id.to_string(),
             identity_json: req.identity_json,

@@ -6,8 +6,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::Instrument;
 
 use crate::core::{
-    AckOutcome, Batch, BatchId, ConsumerId, CoreError, LogicalCursor, RecordSource, RunOutcome,
-    SourceError,
+    AckOutcome, Batch, BatchId, ConsumerId, CoreError, LogicalCursor, OrderingValue, RecordSource,
+    RunOutcome, SourceError,
 };
 use crate::observe::Observe;
 use crate::store::{DurableGroup, StateStore, StoreError};
@@ -85,6 +85,8 @@ enum FetchRequest {
         continuation: LogicalCursor,
         limit: usize,
     },
+    /// Load specific identities, including keys outside the lookback window.
+    Exact { keys: Vec<OrderingValue> },
 }
 
 /// When the next fetch may start. An empty read doubles the wait up to
@@ -178,6 +180,12 @@ where
             }
             durable.apply_reconcile_policy_to_engine();
             durable.snapshot_to_store()?;
+            if let Some(requests) = &fetch_requests {
+                let keys = durable.external_scheduled()?;
+                if !keys.is_empty() {
+                    let _ = requests.try_send(FetchRequest::Exact { keys });
+                }
+            }
             loop {
                 let cmd = match stashed.take() {
                     Some(cmd) => cmd,
@@ -325,6 +333,27 @@ where
                         }
                         let _ = reply.send(result);
                     }
+                    RuntimeCommand::Redrive {
+                        identity_json,
+                        dry_run,
+                        reply,
+                    } => {
+                        let result = durable.redrive_with(&identity_json, dry_run, "api");
+                        let result = match result {
+                            Ok(applied) => {
+                                if let Some(ordering) = applied.fetch.clone() {
+                                    if let Some(requests) = &fetch_requests {
+                                        let _ = requests.try_send(FetchRequest::Exact {
+                                            keys: vec![ordering],
+                                        });
+                                    }
+                                }
+                                Ok(applied.redriven)
+                            }
+                            Err(err) => Err(RuntimeError::from(err)),
+                        };
+                        let _ = reply.send(result);
+                    }
                     RuntimeCommand::ReconcileTick => {
                         if reconcile_in_flight || fetch_in_flight {
                             continue;
@@ -393,6 +422,25 @@ where
                             }
                         }
                     }
+                    RuntimeCommand::ExactFetched { keys: _, result } => match result {
+                        Ok(records) => {
+                            if let Err(err) = durable.engine_mut().ingest_rediscovery(records) {
+                                tracing::warn!(
+                                    group_id = %group_label,
+                                    error = %err,
+                                    "redrive inject failed"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            observe.record_adapter_error(&group_label, &adapter);
+                            tracing::warn!(
+                                group_id = %group_label,
+                                error = %err,
+                                "fetch_exact failed"
+                            );
+                        }
+                    },
                     RuntimeCommand::LiveSnapshot { reply } => {
                         let eng = durable.engine();
                         let _ = reply.send(Ok(LiveSnapshot {
@@ -614,10 +662,7 @@ fn mark_run_completed<S: StateStore>(
     }
     let mut run = durable.run().clone();
     if matches!(run.outcome, RunOutcome::Exhausted | RunOutcome::Active) {
-        let quarantined = durable
-            .list_quarantine()
-            .map(|q| !q.is_empty())
-            .unwrap_or(false);
+        let quarantined = !durable.list_quarantine()?.is_empty();
         run.outcome = if quarantined {
             RunOutcome::CompletedWithExceptions
         } else {
@@ -752,6 +797,13 @@ fn spawn_fetcher(
                         )
                         .await;
                     let reply = RuntimeCommand::ReconcileFetched { result };
+                    if owner.send(reply).await.is_err() {
+                        break;
+                    }
+                }
+                FetchRequest::Exact { keys } => {
+                    let result = source.fetch_exact(&keys).await;
+                    let reply = RuntimeCommand::ExactFetched { keys, result };
                     if owner.send(reply).await.is_err() {
                         break;
                     }

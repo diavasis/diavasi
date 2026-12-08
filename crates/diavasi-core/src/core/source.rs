@@ -161,6 +161,20 @@ pub trait RecordSource: Send {
             ))
         })
     }
+
+    /// Load records for these identities, including keys outside the lookback window.
+    /// Default: the source does not support exact fetch.
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        let _ = keys;
+        Box::pin(async {
+            Err(SourceError::Contract(
+                "fetch_exact is not supported by this source".into(),
+            ))
+        })
+    }
 }
 
 impl RecordSource for SyntheticSource {
@@ -228,6 +242,21 @@ impl RecordSource for SyntheticSource {
                 below_window_hint,
             })
         })
+    }
+
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        let mut records = Vec::new();
+        for key in keys {
+            if let [super::ordering::OrderingAtom::U64(id)] = key.atoms() {
+                if let Some(record) = self.record_at(*id) {
+                    records.push(record);
+                }
+            }
+        }
+        Box::pin(async move { Ok(records) })
     }
 }
 

@@ -1200,3 +1200,135 @@ fn reconcile_property_in_window_keys_are_scheduled() {
     assert_eq!(epoch.late_beyond_window, 3);
     assert!(epoch.completed);
 }
+
+#[test]
+fn quarantine_checkpoint_crash_leaves_neither() {
+    let (dir, store) = temp_store();
+    let gid = GroupId::new("qcrash").unwrap();
+    let mut g = DurableGroup::create(Arc::clone(&store), cfg("qcrash", 3, 10, 1), "synthetic-u64")
+        .unwrap()
+        .with_crash_hook(abort_at(CrashPoint::BeforeTxnCommit));
+    g.start().unwrap();
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    let batch = g.assign_batch(&c).unwrap();
+    let err = g.nack_attempt(batch.id, None, true, "poison").unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::SimulatedCrash(CrashPoint::BeforeTxnCommit)
+    ));
+    drop(g);
+    drop(store);
+    let store = reopen(&dir);
+    assert!(store.list_quarantine(&gid).unwrap().is_empty());
+    assert_eq!(store.load_checkpoint(&gid).unwrap(), None);
+}
+
+#[test]
+fn restart_skips_quarantined_key() {
+    let (dir, store) = temp_store();
+    let gid = GroupId::new("qskip").unwrap();
+    let mut g =
+        DurableGroup::create(Arc::clone(&store), cfg("qskip", 3, 10, 1), "synthetic-u64").unwrap();
+    g.start().unwrap();
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    let batch = g.assign_batch(&c).unwrap();
+    g.nack_attempt(batch.id, None, true, "poison").unwrap();
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(1)));
+    drop(g);
+    drop(store);
+    let store = reopen(&dir);
+    assert_eq!(store.list_quarantine(&gid).unwrap().len(), 1);
+    let mut g = DurableGroup::open(Arc::clone(&store), &gid).unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    let next = g.assign_batch(&c).unwrap();
+    assert_eq!(next.records[0].ordering, OrderingValue::single_u64(2));
+}
+
+#[test]
+fn crash_after_ledger_schedule_replays_on_open() {
+    use crate::core::{ReconcileScanPage, Record, identity_key};
+    use bytes::Bytes;
+    let (dir, store) = temp_store();
+    let gid = GroupId::new("replay").unwrap();
+    let mut g = DurableGroup::create(
+        Arc::clone(&store),
+        cfg("replay", 100, 128, 10),
+        "synthetic-u64",
+    )
+    .unwrap()
+    .with_crash_hook(abort_at(CrashPoint::AfterLedgerSchedule));
+    g.start().unwrap();
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    assert_eq!(g.poll_fetch().unwrap(), 100);
+    while g.engine().buffer_len() > 0 || g.engine().inflight_len() > 0 {
+        let batch = g.assign_batch(&c).unwrap();
+        g.ack(batch.id).unwrap();
+    }
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(100)));
+    let err = g
+        .apply_reconcile_page(ReconcileScanPage {
+            records: vec![Record {
+                ordering: OrderingValue::single_u64(15),
+                payload: Bytes::from_static(b"late"),
+            }],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::SimulatedCrash(CrashPoint::AfterLedgerSchedule)
+    ));
+    let key = identity_key(&OrderingValue::single_u64(15));
+    let row = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
+    assert_eq!(row.state, crate::core::IdentityLedgerState::Scheduled);
+    drop(g);
+    drop(store);
+    let store = reopen(&dir);
+    let mut g = DurableGroup::open(store, &gid).unwrap();
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(100)));
+    g.join_consumer(c.clone()).unwrap();
+    let batch = g.assign_batch(&c).unwrap();
+    assert_eq!(batch.records[0].ordering, OrderingValue::single_u64(15));
+    g.ack(batch.id).unwrap();
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(100)));
+}
+
+#[test]
+fn redrive_resets_attempt_budget_and_replays() {
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("rd").unwrap();
+    let mut g =
+        DurableGroup::create(Arc::clone(&store), cfg("rd", 2, 8, 1), "synthetic-u64").unwrap();
+    g.start().unwrap();
+    g.engine_mut().set_max_delivery_attempts(3);
+    g.engine_mut().set_retry_backoff(0, 1);
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    for _ in 0..3 {
+        let batch = g.assign_batch(&c).unwrap();
+        let _ = g.nack_attempt(batch.id, None, false, "").unwrap();
+    }
+    assert_eq!(store.list_quarantine(&gid).unwrap().len(), 1);
+    let key = store.list_quarantine(&gid).unwrap()[0]
+        .identity_json
+        .clone();
+    assert!(g.redrive_with(&key, true, "api").unwrap().redriven);
+    assert_eq!(store.list_quarantine(&gid).unwrap().len(), 1);
+    assert!(g.redrive(&key).unwrap());
+    assert!(store.list_quarantine(&gid).unwrap().is_empty());
+    let batch = g.assign_batch(&c).unwrap();
+    assert_eq!(batch.records[0].ordering, OrderingValue::single_u64(1));
+    assert!(matches!(
+        g.nack_attempt(batch.id, None, false, "").unwrap(),
+        crate::core::NackOutcome::Requeued { attempts: 1 }
+    ));
+}

@@ -314,6 +314,9 @@ pub struct QuarantineListView {
 pub struct RedriveRequest {
     /// Canonical identity JSON (ordering atoms).
     pub identity_json: String,
+    /// When true, report whether the identity is quarantined and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Result of a redrive.

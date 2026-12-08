@@ -48,7 +48,8 @@ pub use lifecycle::GroupLifecycle;
 pub use ordering::{LogicalCursor, OrderingAtom, OrderingValue};
 pub use reconcile::{
     IdentityLedgerEntry, IdentityLedgerState, QuarantineEntry, QuarantineReason, ReconcileEpoch,
-    ReconcilePolicy, identity_key, lookback_window, parse_identity_key, retry_delay_ms,
+    ReconcilePolicy, RedriveAuditEntry, identity_key, lookback_window, parse_identity_key,
+    retry_delay_ms,
 };
 pub use record::{Batch, Record};
 pub use source::{ReconcileScanPage, RecordSource, SourceError, SyntheticSource};

@@ -8,11 +8,11 @@ use crate::store::error::{StoreError, StoreResult};
 use crate::store::trait_::StateStore;
 use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 
-use crate::core::{IdentityLedgerEntry, QuarantineEntry, ReconcileEpoch};
+use crate::core::{IdentityLedgerEntry, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry};
 
 use super::keys::{
     CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, META, QUARANTINE, RECONCILE_EPOCHS,
-    SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
+    REDRIVE_AUDIT, SCHEMA_VERSION, SCHEMA_VERSION_KEY, composite_key,
 };
 
 /// What [`RedbStore::backup_to`] copied.
@@ -58,6 +58,7 @@ impl RedbStore {
             let _ = txn.open_table(IDENTITY_LEDGER)?;
             let _ = txn.open_table(RECONCILE_EPOCHS)?;
             let _ = txn.open_table(QUARANTINE)?;
+            let _ = txn.open_table(REDRIVE_AUDIT)?;
         }
         txn.commit()?;
         Ok(())
@@ -159,6 +160,7 @@ impl RedbStore {
                 let _ = txn.open_table(IDENTITY_LEDGER)?;
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
+                let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -173,6 +175,7 @@ impl RedbStore {
                 let _ = txn.open_table(IDENTITY_LEDGER)?;
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
+                let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -362,7 +365,7 @@ impl StateStore for RedbStore {
             checkpoints.remove(id.as_str())?;
             let mut epochs = txn.open_table(RECONCILE_EPOCHS)?;
             epochs.remove(id.as_str())?;
-            for table_def in [IDENTITY_LEDGER, QUARANTINE] {
+            for table_def in [IDENTITY_LEDGER, QUARANTINE, REDRIVE_AUDIT] {
                 let mut table = txn.open_table(table_def)?;
                 let keys: Vec<String> = table
                     .iter()?
@@ -572,5 +575,103 @@ impl StateStore for RedbStore {
             a.identity_json.cmp(&b.identity_json)
         });
         Ok(out)
+    }
+
+    fn list_identity_ledger(&self, group_id: &GroupId) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let prefix = format!("{}\0", group_id.as_str());
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(IDENTITY_LEDGER) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            if k.value().starts_with(&prefix) {
+                out.push(Self::decode(v.value())?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn put_identity_ledger_batch(
+        &self,
+        group_id: &GroupId,
+        entries: &[IdentityLedgerEntry],
+    ) -> StoreResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(IDENTITY_LEDGER)?;
+            for entry in entries {
+                let key = composite_key(group_id.as_str(), &entry.identity_json);
+                let bytes = Self::encode(entry)?;
+                table.insert(key.as_str(), bytes.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn commit_quarantine_progress(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        quarantine: &[QuarantineEntry],
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        let group_bytes = Self::encode(group)?;
+        let checkpoint_bytes = Self::encode(&CheckpointRecord::with_frontier(
+            cursor.clone(),
+            frontier.clone(),
+        ))?;
+        let key = group.group_id().as_str();
+        let txn = self.db.begin_write()?;
+        {
+            let mut groups = txn.open_table(GROUPS)?;
+            if groups.get(key)?.is_none() {
+                return Err(StoreError::GroupNotFound(key.to_string()));
+            }
+            groups.insert(key, group_bytes.as_slice())?;
+            let mut checkpoints = txn.open_table(CHECKPOINTS)?;
+            checkpoints.insert(key, checkpoint_bytes.as_slice())?;
+            let mut quarantine_table = txn.open_table(QUARANTINE)?;
+            for entry in quarantine {
+                let row_key = composite_key(key, &entry.identity_json);
+                let bytes = Self::encode(entry)?;
+                quarantine_table.insert(row_key.as_str(), bytes.as_slice())?;
+            }
+            let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
+            for entry in ledger {
+                let row_key = composite_key(key, &entry.identity_json);
+                let bytes = Self::encode(entry)?;
+                ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
+            }
+        }
+        before_commit()?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn put_redrive_audit(&self, group_id: &GroupId, entry: &RedriveAuditEntry) -> StoreResult<()> {
+        let key = format!(
+            "{}\0{:020}\0{}",
+            group_id.as_str(),
+            entry.at_ms,
+            entry.identity_json
+        );
+        let bytes = Self::encode(entry)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(REDRIVE_AUDIT)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 }

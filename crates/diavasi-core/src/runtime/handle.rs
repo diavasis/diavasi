@@ -112,6 +112,16 @@ impl GroupHandle {
         .await
     }
 
+    /// Clear a quarantine row and schedule that identity again.
+    pub async fn redrive(&self, identity_json: String, dry_run: bool) -> RuntimeResult<bool> {
+        self.call(|reply| RuntimeCommand::Redrive {
+            identity_json,
+            dry_run,
+            reply,
+        })
+        .await
+    }
+
     /// Request a reconcile scan tick for a reconciled group.
     pub async fn reconcile_tick(&self) -> RuntimeResult<()> {
         self.tx

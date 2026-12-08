@@ -230,6 +230,47 @@ impl RecordSource for PostgresSource {
             })
         })
     }
+
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [diavasi::core::OrderingValue],
+    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            if self.spec.order_by.len() != 1 {
+                return Err(SourceError::Contract(
+                    "fetch_exact supports a single order column".into(),
+                ));
+            }
+            let col = &self.spec.order_by[0];
+            let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::with_capacity(keys.len());
+            let mut placeholders = Vec::with_capacity(keys.len());
+            for (index, ordering) in keys.iter().enumerate() {
+                let Some(atom) = ordering.atoms().first() else {
+                    return Err(SourceError::Contract(
+                        "fetch_exact identity is empty".into(),
+                    ));
+                };
+                params.push(atom_param(col.ty, atom).map_err(SourceError::Contract)?);
+                placeholders.push(format!("${}", index + 1));
+            }
+            let sql = fetch_exact_sql(&self.spec, &placeholders);
+            let refs: Vec<&(dyn ToSql + Sync)> = params
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let rows = self
+                .client
+                .query(&sql, &refs)
+                .await
+                .map_err(|err| SourceError::Transient(error_chain(&err)))?;
+            rows.iter()
+                .map(|row| decode_row(&self.layout, row).map_err(SourceError::Contract))
+                .collect()
+        })
+    }
 }
 
 /// The read and its parameters for `cursor`. Used by tests; the source runs
@@ -246,6 +287,33 @@ fn build_query(
 
 /// `SELECT` of the order and payload columns, filtered, after the cursor
 /// when `with_cursor`, in order, with the limit as the last parameter.
+fn fetch_exact_sql(spec: &SourceSpec, placeholders: &[String]) -> String {
+    let mut select = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in spec
+        .order_by
+        .iter()
+        .map(|col| &col.name)
+        .chain(spec.payload.iter())
+    {
+        if seen.insert(name.clone()) {
+            select.push(quote_ident(name));
+        }
+    }
+    let col = quote_ident(&spec.order_by[0].name);
+    let mut sql = format!(
+        "SELECT {} FROM {} WHERE {} IN ({})",
+        select.join(", "),
+        spec.quoted_table(),
+        col,
+        placeholders.join(", ")
+    );
+    if let Some(filter) = &spec.filter {
+        sql.push_str(&format!(" AND ({filter})"));
+    }
+    sql
+}
+
 fn query_sql(spec: &SourceSpec, with_cursor: bool) -> String {
     let mut select = Vec::new();
     let mut seen = std::collections::HashSet::new();

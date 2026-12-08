@@ -2,16 +2,33 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::core::{
-    AckOutcome, Batch, BatchId, ConsumerId, CoreResult, GroupConfig, GroupEngine, GroupId,
-    GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
-    QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcileScanPage, RunMeta, identity_key,
-    lookback_window, parse_identity_key,
+    AckOutcome, Batch, BatchId, ConsumerId, CoreError, CoreResult, GroupConfig, GroupEngine,
+    GroupId, GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
+    OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcileScanPage,
+    RedriveAuditEntry, RunMeta, identity_key, lookback_window, parse_identity_key,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
 use super::error::{StoreError, StoreResult};
 use super::trait_::StateStore;
 use super::types::GroupRecord;
+
+/// Result of [`DurableGroup::redrive_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedriveApply {
+    /// True when the identity was quarantined (or would be, for a dry run).
+    pub redriven: bool,
+    /// An identity the engine could not build locally. The runtime loads it
+    /// with `fetch_exact`.
+    pub fetch: Option<OrderingValue>,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// A [`GroupEngine`] whose committed cursor is written to a [`StateStore`].
 ///
@@ -150,9 +167,14 @@ impl<S: StateStore> DurableGroup<S> {
             committed_cursor: cursor,
             next_batch_id: group.next_batch_id,
         };
-        let engine = GroupEngine::recover_from(snapshot)?;
+        let mut engine = GroupEngine::recover_from(snapshot)?;
+        for entry in store.list_quarantine(group_id)? {
+            if let Some(ordering) = parse_identity_key(&entry.identity_json) {
+                engine.note_quarantined(ordering);
+            }
+        }
         let run = group.run_or_legacy();
-        Ok(Self {
+        let mut opened = Self {
             engine,
             store,
             ordering_contract: group.ordering_contract,
@@ -161,7 +183,35 @@ impl<S: StateStore> DurableGroup<S> {
             run,
             crash: no_crash(),
             persisted,
-        })
+        };
+        opened.replay_scheduled()?;
+        Ok(opened)
+    }
+
+    /// Inject ledger `Scheduled` and `Delivering` rows the synthetic source can serve.
+    ///
+    /// External sources are replayed by `fetch_exact` once the runtime has the reader.
+    pub fn replay_scheduled(&mut self) -> StoreResult<usize> {
+        let entries = self.store.list_identity_ledger(self.group_id())?;
+        let mut records = Vec::new();
+        for entry in entries {
+            if !matches!(
+                entry.state,
+                IdentityLedgerState::Scheduled | IdentityLedgerState::Delivering
+            ) {
+                continue;
+            }
+            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
+                continue;
+            };
+            if let Some(record) = self.engine.synthetic_record(&ordering) {
+                records.push(record);
+            }
+        }
+        if records.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.engine.ingest_rediscovery(records)?)
     }
 
     /// Consumption run metadata.
@@ -333,26 +383,38 @@ impl<S: StateStore> DurableGroup<S> {
             } else {
                 Some(reason.to_string())
             };
-            let gid = self.group_id().clone();
+            let mut quarantine = Vec::with_capacity(orderings.len());
+            let mut ledger = Vec::with_capacity(orderings.len());
             for ordering in orderings {
                 let identity_json = identity_key(ordering);
-                let entry = QuarantineEntry {
+                quarantine.push(QuarantineEntry {
                     identity_json: identity_json.clone(),
                     reason: qreason.clone(),
                     attempts: *attempts,
                     quarantined_at_ms: now_ms,
                     note: note.clone(),
-                };
-                self.store.put_quarantine(&gid, &entry)?;
-                let ledger = IdentityLedgerEntry {
+                });
+                ledger.push(IdentityLedgerEntry {
                     identity_json,
                     first_seen_epoch: 0,
                     last_seen_epoch: 0,
                     state: IdentityLedgerState::Quarantined,
                     attempts: *attempts,
-                };
-                self.store.put_identity_ledger(&gid, &ledger)?;
+                });
             }
+            let cursor = self.engine.committed_cursor().clone();
+            let frontier = self.engine.fetched_cursor().clone();
+            let group = self.current_group_record();
+            let crash = Arc::clone(&self.crash);
+            self.store.commit_quarantine_progress(
+                &group,
+                &cursor,
+                &frontier,
+                &quarantine,
+                &ledger,
+                &|| check_crash(&crash, CrashPoint::BeforeTxnCommit),
+            )?;
+            self.persisted = cursor;
         }
         Ok(outcome)
     }
@@ -362,24 +424,101 @@ impl<S: StateStore> DurableGroup<S> {
         self.store.list_quarantine(self.group_id())
     }
 
-    /// Redrive a quarantined identity: clear quarantine so the next reconcile
-    /// can rediscover it. Never rewinds the committed cursor.
+    /// Redrive a quarantined identity. Clears the row, resets the attempt
+    /// budget, writes an audit row, and injects a synthetic record when this
+    /// engine can serve it. External identities come back in `fetch` for
+    /// `fetch_exact`. Never rewinds the committed cursor.
     pub fn redrive(&mut self, identity_json: &str) -> StoreResult<bool> {
+        Ok(self.redrive_with(identity_json, false, "store")?.redriven)
+    }
+
+    /// See [`Self::redrive`]. `dry_run` reports whether the identity is
+    /// quarantined and writes nothing.
+    pub fn redrive_with(
+        &mut self,
+        identity_json: &str,
+        dry_run: bool,
+        actor: &str,
+    ) -> StoreResult<RedriveApply> {
+        let ordering = parse_identity_key(identity_json).ok_or_else(|| {
+            StoreError::Core(CoreError::InvalidArgument(
+                "identity_json is not an ordering value".into(),
+            ))
+        })?;
+        let canonical = identity_key(&ordering);
         let gid = self.group_id().clone();
-        let before = self.store.list_quarantine(&gid)?;
-        if !before.iter().any(|e| e.identity_json == identity_json) {
-            return Ok(false);
-        }
-        self.store.delete_quarantine(&gid, identity_json)?;
-        let ledger = IdentityLedgerEntry {
-            identity_json: identity_json.to_string(),
-            first_seen_epoch: 0,
-            last_seen_epoch: 0,
-            state: IdentityLedgerState::Scheduled,
-            attempts: 0,
+        let rows = self.store.list_quarantine(&gid)?;
+        let Some(row) = rows
+            .into_iter()
+            .find(|entry| parse_identity_key(&entry.identity_json).as_ref() == Some(&ordering))
+        else {
+            return Ok(RedriveApply {
+                redriven: false,
+                fetch: None,
+            });
         };
-        self.store.put_identity_ledger(&gid, &ledger)?;
-        Ok(true)
+        if dry_run {
+            let _ = (canonical, actor);
+            return Ok(RedriveApply {
+                redriven: true,
+                fetch: None,
+            });
+        }
+        self.store.delete_quarantine(&gid, &row.identity_json)?;
+        self.store.put_identity_ledger(
+            &gid,
+            &IdentityLedgerEntry {
+                identity_json: canonical.clone(),
+                first_seen_epoch: 0,
+                last_seen_epoch: 0,
+                state: IdentityLedgerState::Scheduled,
+                attempts: 0,
+            },
+        )?;
+        self.store.put_redrive_audit(
+            &gid,
+            &RedriveAuditEntry {
+                identity_json: canonical,
+                at_ms: unix_ms(),
+                previous_reason: format!("{:?}", row.reason),
+                actor: actor.to_string(),
+                result: "scheduled".into(),
+            },
+        )?;
+        self.engine.forget_quarantine(&ordering);
+        if let Some(record) = self.engine.synthetic_record(&ordering) {
+            self.engine.ingest_rediscovery(vec![record])?;
+            return Ok(RedriveApply {
+                redriven: true,
+                fetch: None,
+            });
+        }
+        Ok(RedriveApply {
+            redriven: true,
+            fetch: Some(ordering),
+        })
+    }
+
+    /// Scheduled or delivering identities this synthetic engine cannot serve.
+    /// The runtime loads them with `fetch_exact`.
+    pub fn external_scheduled(&self) -> StoreResult<Vec<OrderingValue>> {
+        let entries = self.store.list_identity_ledger(self.group_id())?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if !matches!(
+                entry.state,
+                IdentityLedgerState::Scheduled | IdentityLedgerState::Delivering
+            ) {
+                continue;
+            }
+            let Some(ordering) = parse_identity_key(&entry.identity_json) else {
+                continue;
+            };
+            if self.engine.synthetic_record(&ordering).is_none() {
+                out.push(ordering);
+            }
+        }
+        Ok(out)
     }
 
     /// Begin or continue a reconcile epoch. Returns window bounds and
@@ -439,8 +578,9 @@ impl<S: StateStore> DurableGroup<S> {
         )))
     }
 
-    /// Apply one reconcile page: inject, then mark ledger (crash before mark
-    /// rediscovers). Returns how many records were newly scheduled.
+    /// Apply one reconcile page. Ledger `Scheduled` rows are durable before
+    /// the records enter the buffer, so a crash replays them on open.
+    /// Returns how many records were newly scheduled into the buffer.
     pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<usize> {
         let gid = self.group_id().clone();
         let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
@@ -452,9 +592,10 @@ impl<S: StateStore> DurableGroup<S> {
             .map(|p| p.ledger_quota)
             .unwrap_or(u64::MAX);
 
-        let mut to_schedule = Vec::new();
+        let mut entries = Vec::new();
+        let mut records = Vec::new();
         for record in page.records {
-            if ledger_count.saturating_add(to_schedule.len() as u64) >= quota {
+            if ledger_count.saturating_add(entries.len() as u64) >= quota {
                 break;
             }
             let key = identity_key(&record.ordering);
@@ -469,14 +610,7 @@ impl<S: StateStore> DurableGroup<S> {
             if skip {
                 continue;
             }
-            to_schedule.push((key, existing, record));
-        }
-
-        let records: Vec<_> = to_schedule.iter().map(|(_, _, r)| r.clone()).collect();
-        let accepted = self.engine.ingest_rediscovery(records)?;
-        for (key, existing, record) in to_schedule.into_iter().take(accepted) {
-            let _ = record;
-            let entry = IdentityLedgerEntry {
+            entries.push(IdentityLedgerEntry {
                 identity_json: key,
                 first_seen_epoch: existing
                     .as_ref()
@@ -485,9 +619,15 @@ impl<S: StateStore> DurableGroup<S> {
                 last_seen_epoch: epoch.epoch_id,
                 state: IdentityLedgerState::Scheduled,
                 attempts: existing.map(|e| e.attempts.max(1)).unwrap_or(1),
-            };
-            self.store.put_identity_ledger(&gid, &entry)?;
+            });
+            records.push(record);
         }
+
+        if !entries.is_empty() {
+            self.store.put_identity_ledger_batch(&gid, &entries)?;
+        }
+        check_crash(&self.crash, CrashPoint::AfterLedgerSchedule)?;
+        let accepted = self.engine.ingest_rediscovery(records)?;
         epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
         if page.window_complete && page.below_window_hint > 0 {
             epoch.late_beyond_window = epoch
