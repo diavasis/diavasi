@@ -1,6 +1,25 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    static CRASH_BEFORE_SCHEMA_VERSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The next schema migration in this thread opens the v3 tables, then returns
+/// before writing `schema_version`. The write transaction is dropped, so the
+/// file stays on the old version. Used to test an interrupted migration.
+#[cfg(test)]
+pub(crate) fn arm_migration_crash() {
+    CRASH_BEFORE_SCHEMA_VERSION.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_migration_crash() -> bool {
+    CRASH_BEFORE_SCHEMA_VERSION.with(|flag| flag.replace(false))
+}
+
 use ::redb::{Database, ReadableTable};
 
 use crate::core::{GroupId, LogicalCursor};
@@ -104,6 +123,19 @@ impl RedbStore {
         Ok(())
     }
 
+    /// Tables for schema 3 are already open in the caller's write transaction.
+    /// Returning here drops that transaction, so a crash between table creation
+    /// and the version write leaves the previous schema version on disk.
+    fn abort_migration_before_version_write() -> StoreResult<()> {
+        #[cfg(test)]
+        if take_migration_crash() {
+            return Err(StoreError::SimulatedCrash(
+                crate::store::CrashPoint::BeforeTxnCommit,
+            ));
+        }
+        Ok(())
+    }
+
     /// Migrate an older on-disk schema up to [`SCHEMA_VERSION`].
     fn migrate_schema(&self, from: u32) -> StoreResult<()> {
         if from > SCHEMA_VERSION {
@@ -169,6 +201,7 @@ impl RedbStore {
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let _ = txn.open_table(REDRIVE_PENDING)?;
                 let _ = txn.open_table(LEASE_EPOCH)?;
+                Self::abort_migration_before_version_write()?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }
@@ -186,6 +219,7 @@ impl RedbStore {
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let _ = txn.open_table(REDRIVE_PENDING)?;
                 let _ = txn.open_table(LEASE_EPOCH)?;
+                Self::abort_migration_before_version_write()?;
                 let mut meta = txn.open_table(META)?;
                 meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
             }

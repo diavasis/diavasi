@@ -1844,3 +1844,562 @@ fn stopped_redrive_writes_pending_and_start_clears_it() {
     let batch = g.assign_batch(&c).unwrap();
     assert_eq!(batch.records[0].ordering, identity);
 }
+
+/// Schema version and whether `identity_ledger` exists. One open: a second
+/// `Database::open` in this process fails while the first file lock is held.
+fn v2_file_facts(path: &std::path::Path) -> (u32, bool) {
+    use ::redb::{Database, TableDefinition};
+    const META: TableDefinition<'_, &str, u32> = TableDefinition::new("meta");
+    const LEDGER: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("identity_ledger");
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let version = {
+        let meta = txn.open_table(META).unwrap();
+        let guard = meta.get("schema_version").unwrap().unwrap();
+        guard.value()
+    };
+    let ledger = match txn.open_table(LEDGER) {
+        Ok(_) => true,
+        Err(::redb::TableError::TableDoesNotExist(_)) => false,
+        Err(err) => panic!("{err}"),
+    };
+    drop(txn);
+    drop(db);
+    (version, ledger)
+}
+
+fn v014_probe() -> std::path::PathBuf {
+    use std::process::Command;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src = workspace.join("target/v0.14.0-src");
+        if !src.join("Cargo.toml").exists() {
+            let status = Command::new("git")
+                .args(["worktree", "add", "--detach"])
+                .arg(&src)
+                .arg("v0.14.0")
+                .current_dir(workspace)
+                .status()
+                .expect("git worktree");
+            assert!(status.success(), "git worktree add v0.14.0 failed");
+        }
+        let example = src.join("crates/diavasi-core/examples/v014_probe.rs");
+        std::fs::create_dir_all(example.parent().unwrap()).unwrap();
+        std::fs::write(&example, include_str!("../../tests/fixtures/v014_probe.rs")).unwrap();
+        let build = Command::new("cargo")
+            .args(["build", "-p", "diavasi-core", "--example", "v014_probe"])
+            .current_dir(&src)
+            .env("RUSTUP_TOOLCHAIN", "1.97.1")
+            .output()
+            .expect("cargo build v0.14 probe");
+        assert!(
+            build.status.success(),
+            "v0.14 probe build failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let bin = src.join("target/debug/examples/v014_probe");
+        assert!(bin.is_file(), "missing {}", bin.display());
+        bin
+    })
+    .clone()
+}
+
+fn run_probe(cmd: &str, path: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(v014_probe())
+        .arg(cmd)
+        .arg(path)
+        .output()
+        .expect("run v0.14 probe")
+}
+
+/// Review §7 item 8. A store written by the v0.14.0 library migrates to schema 3
+/// with its cursor and run kept. A crash after the v3 tables are opened and
+/// before `schema_version` is written leaves schema 2, which that same v0.14
+/// binary still opens. The v0.14 binary refuses a schema 3 file.
+#[test]
+fn v014_binary_migrates_and_fails_closed_on_schema_3() {
+    use crate::core::{ConsumptionMode, RunOutcome};
+    use crate::store::arm_migration_crash;
+    let probe_dir = tempfile::tempdir().unwrap();
+    let v2_path = probe_dir.path().join("from-v014.redb");
+    let wrote = run_probe("write-v2", &v2_path);
+    assert!(
+        wrote.status.success(),
+        "write-v2\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
+    );
+    assert_eq!(v2_file_facts(&v2_path), (2, false));
+
+    arm_migration_crash();
+    let interrupted = match RedbStore::open(&v2_path) {
+        Err(err) => err,
+        Ok(_) => panic!("expected the migration to abort before commit"),
+    };
+    assert!(
+        matches!(
+            interrupted,
+            StoreError::SimulatedCrash(crate::store::CrashPoint::BeforeTxnCommit)
+        ),
+        "{interrupted:?}"
+    );
+    assert_eq!(
+        v2_file_facts(&v2_path),
+        (2, false),
+        "an uncommitted migration must not leave schema 3 tables"
+    );
+    let still_v2 = run_probe("open", &v2_path);
+    assert!(
+        still_v2.status.success(),
+        "v0.14 should still open the interrupted file\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&still_v2.stdout),
+        String::from_utf8_lossy(&still_v2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&still_v2.stdout).contains("opened schema 2"),
+        "{}",
+        String::from_utf8_lossy(&still_v2.stdout)
+    );
+
+    let store = RedbStore::open(&v2_path).unwrap();
+    let gid = GroupId::new("v2g").unwrap();
+    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.count_identity_ledger(&gid).unwrap(), 0);
+    let group = store.get_group(&gid).unwrap().unwrap();
+    let run = group.run.expect("v0.14 run meta");
+    assert_eq!(run.run_id, "legacy-v2g");
+    assert_eq!(run.mode, ConsumptionMode::BestEffort);
+    assert_eq!(run.outcome, RunOutcome::Active);
+    assert!(run.reconcile.is_none());
+    assert_eq!(
+        store.load_checkpoint(&gid).unwrap(),
+        Some(OrderingValue::single_u64(7))
+    );
+    assert_eq!(group.next_batch_id, 8);
+    let opened = DurableGroup::open(Arc::new(store), &gid).unwrap();
+    assert_eq!(
+        opened.committed_cursor(),
+        &Some(OrderingValue::single_u64(7))
+    );
+    drop(opened);
+
+    let schema3 = probe_dir.path().join("schema3.redb");
+    drop(RedbStore::create(&schema3).unwrap());
+    let refused = run_probe("open", &schema3);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("schema version mismatch: found 3, supported 2"),
+        "{err}"
+    );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefBand {
+    lo: u64,
+    hi: u64,
+    count: Option<u64>,
+    epochs_left: u32,
+}
+
+struct RefModel {
+    table: std::collections::BTreeSet<u64>,
+    bands: Vec<RefBand>,
+    window_lo: Option<u64>,
+    epoch_id: u64,
+    late: u64,
+    dropped: u64,
+    watch: u32,
+}
+
+impl RefModel {
+    fn on_new_epoch(&mut self, new_lo: u64) {
+        let mut kept = Vec::new();
+        for mut band in self.bands.drain(..) {
+            if band.epochs_left <= 1 {
+                self.dropped = self.dropped.saturating_add(1);
+            } else {
+                band.epochs_left -= 1;
+                kept.push(band);
+            }
+        }
+        self.bands = kept;
+        if let Some(old) = self.window_lo {
+            if old < new_lo {
+                self.bands.push(RefBand {
+                    lo: old,
+                    hi: new_lo,
+                    count: None,
+                    epochs_left: self.watch,
+                });
+            }
+        }
+        self.window_lo = Some(new_lo);
+    }
+
+    fn apply_counts(&mut self) -> u64 {
+        let mut delta = 0u64;
+        for band in &mut self.bands {
+            let count = self.table.range(band.lo..band.hi).count() as u64;
+            if let Some(previous) = band.count {
+                if count > previous {
+                    delta = delta.saturating_add(count - previous);
+                }
+            }
+            band.count = Some(count);
+        }
+        self.late = self.late.saturating_add(delta);
+        delta
+    }
+}
+
+fn key_u64(value: &OrderingValue) -> Option<u64> {
+    match value.atoms() {
+        [crate::core::OrderingAtom::U64(id)] => Some(*id),
+        _ => None,
+    }
+}
+
+fn note_cursor(
+    group: &DurableGroup<RedbStore>,
+    last: &mut Option<OrderingValue>,
+) -> Result<(), TestCaseError> {
+    let current = group.committed_cursor().clone();
+    if let (Some(prev), Some(current)) = (last.as_ref(), current.as_ref()) {
+        prop_assert!(current >= prev, "committed moved backward");
+    }
+    if current.is_some() {
+        *last = current;
+    }
+    Ok(())
+}
+
+fn remember_delivered(batch: &crate::core::Batch, delivered: &mut std::collections::BTreeSet<u64>) {
+    for record in &batch.records {
+        if let Some(id) = key_u64(&record.ordering) {
+            if id >= 1 {
+                delivered.insert(id);
+            }
+        }
+    }
+}
+
+/// One completed reconcile epoch. Band counts come from `model.table`.
+fn scan_epoch(
+    group: &mut DurableGroup<RedbStore>,
+    model: &mut RefModel,
+    extra: Vec<crate::core::Record>,
+) -> Result<bool, TestCaseError> {
+    use crate::core::{BandCount, ReconcileScanPage};
+    let before = model.epoch_id;
+    let prepared = group.prepare_reconcile_scan().unwrap();
+    if prepared.is_none() {
+        return Ok(false);
+    }
+    let epoch = group.reconcile_epoch().unwrap().unwrap();
+    if epoch.epoch_id != before {
+        let lo = key_u64(epoch.window_lo.as_ref().unwrap()).unwrap();
+        model.on_new_epoch(lo);
+        model.epoch_id = epoch.epoch_id;
+    }
+    let got: Vec<_> = epoch
+        .bands
+        .iter()
+        .map(|band| {
+            (
+                key_u64(&band.lo).unwrap(),
+                key_u64(&band.hi).unwrap(),
+                band.count,
+                band.epochs_left,
+            )
+        })
+        .collect();
+    let want: Vec<_> = model
+        .bands
+        .iter()
+        .map(|band| (band.lo, band.hi, band.count, band.epochs_left))
+        .collect();
+    prop_assert_eq!(got, want);
+    prop_assert_eq!(epoch.dropped_bands, model.dropped);
+    let delta = model.apply_counts();
+    let counts: Vec<BandCount> = model
+        .bands
+        .iter()
+        .map(|band| BandCount {
+            lo: OrderingValue::single_u64(band.lo),
+            hi: OrderingValue::single_u64(band.hi),
+            count: band.count.unwrap(),
+        })
+        .collect();
+    let (_accepted, late) = group
+        .apply_reconcile_page(ReconcileScanPage {
+            records: extra,
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: counts,
+        })
+        .unwrap();
+    prop_assert_eq!(late, delta);
+    let epoch = group.reconcile_epoch().unwrap().unwrap();
+    prop_assert_eq!(epoch.late_beyond_window, model.late);
+    prop_assert_eq!(epoch.dropped_bands, model.dropped);
+    Ok(true)
+}
+
+fn ack_one(
+    group: &mut DurableGroup<RedbStore>,
+    consumer: &ConsumerId,
+    delivered: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    match group.assign_batch(consumer) {
+        Ok(batch) => {
+            remember_delivered(&batch, delivered);
+            group.ack(batch.id).unwrap();
+            true
+        }
+        Err(StoreError::Core(CoreError::NoWork)) => false,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+/// Insert one row into a watched band and recount it before the band expires.
+fn report_one_late_key(
+    group: &mut DurableGroup<RedbStore>,
+    model: &mut RefModel,
+    consumer: &ConsumerId,
+    delivered: &mut std::collections::BTreeSet<u64>,
+    last: &mut Option<OrderingValue>,
+    total: u64,
+) -> Result<bool, TestCaseError> {
+    for _ in 0..(total as usize + 8) {
+        if group.engine().fetched_cursor().is_none() && group.poll_fetch().unwrap() == 0 {
+            let _ = ack_one(group, consumer, delivered);
+            let _ = group.tick(std::time::Instant::now() + Duration::from_secs(120));
+        }
+        if let Some((lo, hi)) = model.bands.iter().find_map(|band| {
+            if band.count.is_some() && band.epochs_left >= 2 {
+                Some((band.lo, band.hi))
+            } else {
+                None
+            }
+        }) {
+            if let Some(key) = (lo..hi).find(|key| !model.table.contains(key)) {
+                model.table.insert(key);
+                let before = model.late;
+                if !scan_epoch(group, model, Vec::new())? {
+                    model.table.remove(&key);
+                    continue;
+                }
+                prop_assert_eq!(model.late, before + 1);
+                prop_assert!(
+                    model
+                        .bands
+                        .iter()
+                        .any(|band| band.lo == lo && band.hi == hi),
+                    "late key {key} was recounted after its band expired"
+                );
+                note_cursor(group, last)?;
+                return Ok(true);
+            }
+        }
+        if group.poll_fetch().unwrap() == 0 {
+            let _ = ack_one(group, consumer, delivered);
+            let _ = group.tick(std::time::Instant::now() + Duration::from_secs(120));
+        }
+        let _ = scan_epoch(group, model, Vec::new())?;
+        note_cursor(group, last)?;
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone)]
+enum ModelStep {
+    Fetch,
+    Ack,
+    Nack,
+    Timeout,
+    Crash,
+    Late,
+}
+
+fn arb_model_step() -> impl Strategy<Value = ModelStep> {
+    prop_oneof![
+        Just(ModelStep::Fetch),
+        Just(ModelStep::Ack),
+        Just(ModelStep::Nack),
+        Just(ModelStep::Timeout),
+        Just(ModelStep::Crash),
+        Just(ModelStep::Late),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// Reference model for review T-3. Forward keys `1..=total` are delivered,
+    /// the committed cursor never decreases, and a row inserted into a watched
+    /// band is reported on the next recount while that band is still inside
+    /// `late_watch_epochs`.
+    #[test]
+    fn reconcile_reference_model_reports_late_keys_within_watch(
+        total in 6u64..12,
+        lookback in 2u64..5,
+        watch in 2u32..5,
+        steps in prop::collection::vec(arb_model_step(), 6..18),
+    ) {
+        use crate::core::{
+            ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, Record, RunMeta, RunOutcome,
+        };
+        use bytes::Bytes;
+        let (dir, mut store) = temp_store();
+        let run = RunMeta {
+            run_id: "ref".into(),
+            mode: ConsumptionMode::Reconciled,
+            provenance: GuaranteeProvenance::RuntimeValidated,
+            boundary: SourceBoundary::None,
+            fingerprint: "fp".into(),
+            outcome: RunOutcome::Active,
+            reconcile: Some(ReconcilePolicy {
+                lookback_keys: lookback,
+                late_watch_epochs: watch,
+                ..ReconcilePolicy::default()
+            }),
+        };
+        let mut group = DurableGroup::create_with_run(
+            Arc::clone(&store),
+            cfg("ref", total, 8, 1),
+            "synthetic-u64",
+            None,
+            None,
+            Some(run),
+        )
+        .unwrap();
+        group.start().unwrap();
+        group.engine_mut().set_retry_backoff(0, 1);
+        group.engine_mut().set_max_delivery_attempts(1_000);
+        let consumer = ConsumerId::new("c").unwrap();
+        group.join_consumer(consumer.clone()).unwrap();
+        let mut model = RefModel {
+            table: std::collections::BTreeSet::new(),
+            bands: Vec::new(),
+            window_lo: None,
+            epoch_id: 0,
+            late: 0,
+            dropped: 0,
+            watch,
+        };
+        let mut delivered = std::collections::BTreeSet::new();
+        let mut last_committed = None;
+
+        // Frontier 1 with lookback >= 2 keeps key 0 inside the window.
+        group
+            .engine_mut()
+            .ingest(vec![Record {
+                ordering: OrderingValue::single_u64(1),
+                payload: Bytes::from_static(b"f"),
+            }])
+            .unwrap();
+        let scanned = scan_epoch(
+            &mut group,
+            &mut model,
+            vec![Record {
+                ordering: OrderingValue::single_u64(0),
+                payload: Bytes::from_static(b"in"),
+            }],
+        )?;
+        prop_assert!(scanned);
+        let batch = group.assign_batch(&consumer).unwrap();
+        prop_assert_eq!(
+            &batch.records[0].ordering,
+            &OrderingValue::single_u64(0)
+        );
+        group.ack(batch.id).unwrap();
+        prop_assert!(group.committed_cursor().is_none());
+
+        for step in steps {
+            match step {
+                ModelStep::Fetch => {
+                    let _ = group.poll_fetch().unwrap();
+                }
+                ModelStep::Ack => {
+                    let _ = ack_one(&mut group, &consumer, &mut delivered);
+                }
+                ModelStep::Nack => {
+                    if let Ok(batch) = group.assign_batch(&consumer) {
+                        remember_delivered(&batch, &mut delivered);
+                        group.nack_attempt(batch.id, None, false, "retry").unwrap();
+                    }
+                }
+                ModelStep::Timeout => {
+                    group
+                        .tick(std::time::Instant::now() + Duration::from_secs(120))
+                        .unwrap();
+                }
+                ModelStep::Crash => {
+                    let committed = group.committed_cursor().clone();
+                    let gid = group.group_id().clone();
+                    drop(group);
+                    drop(store);
+                    store = reopen(&dir);
+                    group = DurableGroup::open(Arc::clone(&store), &gid).unwrap();
+                    group.engine_mut().set_retry_backoff(0, 1);
+                    group.engine_mut().set_max_delivery_attempts(1_000);
+                    group.join_consumer(consumer.clone()).unwrap();
+                    prop_assert_eq!(group.committed_cursor(), &committed);
+                }
+                ModelStep::Late => {
+                    let _ = report_one_late_key(
+                        &mut group,
+                        &mut model,
+                        &consumer,
+                        &mut delivered,
+                        &mut last_committed,
+                        total,
+                    )?;
+                }
+            }
+            note_cursor(&group, &mut last_committed)?;
+        }
+
+        let reported = report_one_late_key(
+            &mut group,
+            &mut model,
+            &consumer,
+            &mut delivered,
+            &mut last_committed,
+            total,
+        )?;
+        prop_assert!(
+            model.late >= 1,
+            "late keys were not reported inside late_watch_epochs (chase succeeded: {reported})"
+        );
+
+        for _ in 0..(total * 6 + 8) {
+            let _ = group.poll_fetch().unwrap();
+            let _ = group.tick(std::time::Instant::now() + Duration::from_secs(120));
+            if !ack_one(&mut group, &consumer, &mut delivered)
+                && group.engine().buffer_len() == 0
+                && group.engine().inflight_len() == 0
+                && group.poll_fetch().unwrap() == 0
+            {
+                break;
+            }
+            note_cursor(&group, &mut last_committed)?;
+        }
+        for id in 1..=total {
+            prop_assert!(delivered.contains(&id), "key {id} was never delivered");
+        }
+        prop_assert_eq!(
+            group.committed_cursor(),
+            &Some(OrderingValue::single_u64(total))
+        );
+    }
+}

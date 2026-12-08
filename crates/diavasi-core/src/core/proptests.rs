@@ -321,7 +321,9 @@ proptest! {
 
     /// In-window keys from the forward source are delivered, and the committed
     /// cursor never moves backward. A key past the source is rediscovery: acking
-    /// it does not pull the cursor past the forward prefix.
+    /// it does not pull the cursor past the forward prefix. Late rows outside
+    /// the window are the store test
+    /// `reconcile_reference_model_reports_late_keys_within_watch`.
     #[test]
     fn reconcile_model_in_window_delivered_cursor_monotonic(
         total in 4u64..12,

@@ -13,7 +13,7 @@
 | `cargo doc` with `-D warnings` | pass |
 | `cargo test --all --all-features` | pass. First pass: diavasi binary 12, dataplane client 1, CLI lifecycle 3, MongoDB 29 (1 ignored), Postgres 38 (1 ignored), Redis 21, Scylla 22 (1 ignored), diavasi-core 191, doctests 36 plus 2 per adapter. |
 | `cargo deny check` | advisories, bans, licenses, and sources ok |
-| `cargo llvm-cov --fail-under-lines 85` | pass. A later run of the same script, after typed keys and `redrive_pending`, was lines 89.07% (22762, 2488 missed). The gate is lines. |
+| `cargo llvm-cov --fail-under-lines 85` | pass. A later run of the same script, after typed keys and `redrive_pending`, was lines 89.07% (22762, 2488 missed). A third run, after the v0.14 probe and the late-band property test, was lines 89.14% (23084, 2508 missed). The gate is lines. |
 
 Postgres `tests::late_visibility_outside_window_not_discovered` then passed 20 consecutive runs against `postgres://diavasi:diavasi@127.0.0.1:5433/diavasi` (about 149 seconds, each run asserted `1 passed`).
 
@@ -24,7 +24,7 @@ The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85
 ## Delivered
 
 - Reconciled mode for a single integer key or a `timestamptz` column. Synthetic groups use the same integer lookback. Composite, text, bytea, and uuid order keys are rejected at create.
-- Store schema 3: identity ledger, reconcile epochs (with late bands), quarantine, redrive audit, lease epoch. v1 and v2 migrate in one transaction and keep the cursor. A newer schema version fails closed (`schema_version_too_new_is_rejected`).
+- Store schema 3: identity ledger, reconcile epochs (with late bands), quarantine, redrive audit, lease epoch. v1 and v2 migrate in one transaction and keep the cursor. A newer schema version fails closed (`schema_version_too_new_is_rejected`). A store written by the v0.14.0 library migrates with its cursor and run meta. A crash after the new tables are opened and before the version write leaves schema 2. The v0.14.0 `RedbStore::open` refuses a schema 3 file (`v014_binary_migrates_and_fails_closed_on_schema_3`).
 - Rediscovery does not move the committed cursor. Quarantine is written with the checkpoint, and the cursor can pass the quarantined key. A NACK that does not fit the buffer leaves inflight. A lease timeout that does not fit stays leased until attempts are exhausted, then `QuarantineReason::LeaseExpired`.
 - `Scheduled` ledger rows are written before inject and replayed on open for synthetic records. External identities are requested with `FetchRequest::Exact`.
 - Late rows are a positive recount of a fixed half-open band, cumulative in `late_beyond_window`. The first count of a band is a baseline.
@@ -36,12 +36,12 @@ The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85
 - Cursor monotonicity across a rediscovery ack, quarantine that does not block commit, NACK while the buffer is full, redrive attempt reset, crash after the ledger schedule, schema v2 to v3, lease-epoch fencing, gRPC NACK then poison quarantine, and the CLI quarantine/redrive/reconcile path. Those tests are in the 191 diavasi-core tests and the lifecycle suite above.
 - Postgres in-window rediscovery and the outside-window case: key 15 is counted as late and is not delivered. Twenty consecutive passes.
 - Legacy ACK with `attempt_id` 0, via the golden fixture and via the v0.1.0 SDKs that completed in `compat.sh`.
+- `reconcile_reference_model_reports_late_keys_within_watch`: every forward key `1..=total` is delivered, the committed cursor never decreases, and a row inserted into a watched band increases `late_beyond_window` on the next recount while that band is still inside `late_watch_epochs`.
 
 ## Still open
 
 - The ack path still reads the ledger once per record. The writes are batched with the checkpoint.
 - `IdentityLedgerState::Delivering` is unused. `SourceMissing` is written when a reconcile page walks past a ledger identity and does not return it. That count is evidence. It does not quarantine the row.
-- A v0.14 binary was not executed against a schema 3 file. The stand-in is `schema_version_too_new_is_rejected`.
 - [docs/bench/stage-15.md](bench/stage-15.md) is a measurement plan. No p99 or amplification number was measured.
 - [The stage 15 tutorial](tutorials/stage-15-reconciliation-and-recovery.md) matches the CLI and HTTP API and has not been executed against a live Postgres, and it is not a CI script.
 - SDK packages have no NACK helper. Java and C# were not run. Git history was not rewritten.
