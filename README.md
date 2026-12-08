@@ -252,7 +252,7 @@ Language, install, and the Compose profile for each SDK are in [clients/README.m
 | v0.12.0       | Metrics, soak, operator diagnostics, and a ratatui client of the HTTP API (`diavasi tui`)                       | Done    |
 | v0.13.0       | One `diavasi` executable for the server and the admin commands. Library crate `diavasi-core`. Install from GitHub Releases, Homebrew, mise, asdf, and `ghcr.io/diavasis/diavasi` | Done    |
 | v0.14.0       | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
-| v0.15.0       | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
+| v0.15.0       | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | In review |
 | v0.16.0       | S3 adapter. Object key is the order; resume is `ListObjects` `StartAfter`                                       | Planned |
 | v0.17.0       | Tauri 2 app on the same HTTP API                                                                                | Planned |
 

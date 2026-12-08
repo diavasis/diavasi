@@ -118,6 +118,115 @@ fn cli_lifecycle_against_serve() {
     drop(server);
 }
 
+#[test]
+fn cli_quarantine_redrive_reconcile_and_diagnostics() {
+    let dir = tempdir().unwrap();
+    let store = dir.path().join("meta.redb");
+    let token = "test-token-reconcile";
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let server = spawn_serve(&store, token, key);
+    let url = server.url.clone();
+    wait_healthy(&url, Duration::from_secs(10));
+
+    let created = cli(
+        &url,
+        token,
+        &[
+            "--output",
+            "json",
+            "group",
+            "create",
+            "--group-id",
+            "rec",
+            "--total-records",
+            "4",
+            "--consumption-mode",
+            "reconciled",
+            "--lookback-keys",
+            "10",
+        ],
+    );
+    assert_ok_stdout(&created, "group create reconciled");
+    let view: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(view["consumption_mode"], "reconciled");
+
+    let out = cli(
+        &url,
+        token,
+        &["--output", "json", "group", "diagnostics", "rec"],
+    );
+    assert_ok_stdout(&out, "diagnostics");
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["group_id"], "rec");
+    assert_eq!(view["quarantine_count"], 0);
+
+    let out = cli(
+        &url,
+        token,
+        &["--output", "json", "group", "quarantine", "rec"],
+    );
+    assert_ok_stdout(&out, "quarantine list");
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["entries"].as_array().unwrap().len(), 0);
+
+    let missing = cli(
+        &url,
+        token,
+        &[
+            "--output",
+            "json",
+            "group",
+            "redrive",
+            "rec",
+            "--identity",
+            r#"[{"U64":2}]"#,
+        ],
+    );
+    assert_ok_stdout(&missing, "redrive miss");
+    let view: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(view["redriven"], false);
+
+    let bad = cli(
+        &url,
+        token,
+        &["group", "redrive", "rec", "--identity", "not-an-ordering"],
+    );
+    assert!(!bad.status.success(), "malformed identity must fail");
+
+    let dry = cli(
+        &url,
+        token,
+        &["--output", "json", "group", "reconcile", "rec", "--dry-run"],
+    );
+    assert_ok_stdout(&dry, "reconcile dry-run");
+    let view: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(view["tick_requested"], false);
+
+    assert_ok(cli(&url, token, &["group", "start", "rec"]), "group start");
+    let live = cli(
+        &url,
+        token,
+        &["--output", "json", "group", "reconcile", "rec"],
+    );
+    assert_ok_stdout(&live, "reconcile live");
+    let view: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(view["tick_requested"], true);
+    assert_eq!(view["queued"], true);
+
+    drop(server);
+}
+
+fn assert_ok_stdout(out: &std::process::Output, label: &str) {
+    if !out.status.success() {
+        panic!(
+            "{label} failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// G2 and G8: the secret comes from a flag, a file, stdin, or the
 /// environment (only one flag at a time), and `store backup` writes a copy.
 #[test]

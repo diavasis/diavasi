@@ -42,6 +42,14 @@ Labels `group_id` and `adapter` are on the record counters. `adapter` is `synthe
 | `diavasi_group_rediscoveries_total` | counter | `group_id`, `adapter` |
 | `diavasi_group_late_beyond_window_total` | counter | `group_id` |
 | `diavasi_group_quarantine_entries` | gauge | `group_id` |
+| `diavasi_group_ledger_quota_exhausted_total` | counter | `group_id` |
+| `diavasi_group_reconcile_lag` | gauge | `group_id`, `adapter` |
+| `diavasi_group_reconcile_scans_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_retries_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_lease_expiries_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_stale_attempts_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_ledger_entries` | gauge | `group_id`, `adapter` |
+| `diavasi_group_late_band_delta_total` | counter | `group_id`, `adapter` |
 | `diavasi_group_contract_failures_total` | counter | `group_id` |
 | `diavasi_contract_validation_failures_total` | counter | `kind`, `mode` |
 | `diavasi_group_run_completions_total` | counter | `outcome` |

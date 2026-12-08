@@ -133,13 +133,40 @@ A cursor is `null` at the start of the stream, otherwise an array of tagged valu
 
 | Route | Returns |
 | --- | --- |
-| `POST /v1/groups/{id}/reconcile` | Start or continue a reconcile scan tick on a running `reconciled` group. Body: `{"dry_run": false}`. Dry-run returns the current epoch without scheduling. |
-| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows (`identity_json`, reason, attempts, timestamps). |
-| `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row so the next lookback can rediscover it. Body: `{"identity_json": "…"}`. Idempotent; never rewinds the committed cursor. |
+| `POST /v1/groups/{id}/reconcile` | Queue one reconcile page on a running reconciled group. Body: `{"dry_run": false}`. |
+| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows. |
+| `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row and schedule it again. |
 
-Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, and `late_beyond_window` when present.
+`identity_json` is the canonical ordering JSON. A synthetic id is `[{"U64":42}]`. A Postgres `int8` or `timestamptz` (microseconds) is `[{"I64":42}]`. Whitespace is accepted and stored in that canonical form. Malformed JSON is `400`.
 
-CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '…'`.
+Statuses:
+
+| Request | Status |
+| --- | --- |
+| Reconcile on a group that is not `reconciled` | `400` |
+| Live reconcile while the group is stopped | `409` |
+| Dry-run reconcile while stopped | `200`, `tick_requested` false |
+| Live reconcile while running | `200`, `tick_requested` and `queued` true |
+| Redrive of an identity that is not quarantined | `200`, `redriven` false |
+| Unknown group | `404` |
+
+```bash
+curl -s -H "$AUTH" -H 'content-type: application/json' \
+  $DIAVASI_URL/v1/groups/orders/quarantine/redrive \
+  -d '{"identity_json":"[{\"I64\":42}]","dry_run":false}'
+```
+
+```json
+{"group_id": "orders", "identity_json": "[{\"I64\":42}]", "redriven": true}
+```
+
+```json
+{"group_id": "orders", "tick_requested": true, "queued": true}
+```
+
+Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`, `dropped_bands`, and `reconcile_state` (`active` or `quota_exhausted`) when present.
+
+CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]'`.
 
 ## Store backup
 

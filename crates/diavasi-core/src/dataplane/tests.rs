@@ -3,15 +3,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use prost::Message;
 use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Request;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
 use super::error_codes::{BAD_STATE, DUPLICATE_ACK, UNKNOWN_ACK};
 use super::pb::envelope::Body;
 use super::session::{Phase, Session};
 use super::{
-    ConsumerClient, ConsumerOptions, DataPlaneConfig, Envelope, PROTOCOL_VERSION, ack, hello,
-    join_group, leave, nack, serve_dataplane_on,
+    ConsumerClient, ConsumerOptions, DataPlaneConfig, Envelope, PROTOCOL_VERSION, ack,
+    flow_control, hello, join_group, leave, nack, nack_poison, serve_dataplane_on,
 };
 use crate::control::{ControlService, GroupCreateRequest};
 use crate::store::{RedbStore, StoreKey};
@@ -50,6 +56,10 @@ fn golden_fixtures_round_trip() {
         .encode_to_vec(),
         FIXTURE_BATCH
     );
+    match Envelope::decode(FIXTURE_ACK).unwrap().body {
+        Some(Body::Ack(ack)) => assert_eq!(ack.attempt_id, 0),
+        other => panic!("ack fixture decoded as {other:?}"),
+    }
     for bytes in [
         FIXTURE_HELLO,
         FIXTURE_JOIN,
@@ -280,6 +290,86 @@ async fn tls_client_consumes_and_acks() {
     let unique: HashSet<_> = report.record_ids.iter().copied().collect();
     assert_eq!(unique.len(), 12);
     assert!(report.acked > 0);
+}
+
+#[tokio::test]
+async fn grpc_nack_redelivers_then_poison_is_listed() {
+    let plane = start_plane(1, 8, 1).await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(&plane.ca_pem))
+        .domain_name("localhost");
+    let channel = Channel::from_shared(format!("https://{}", plane.addr))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = super::pb::data_plane_client::DataPlaneClient::new(channel);
+    let (tx, rx) = mpsc::channel(16);
+    tx.send(hello(PROTOCOL_VERSION)).await.unwrap();
+    let mut request = Request::new(ReceiverStream::new(rx));
+    let mut header = MetadataValue::try_from("Bearer tok").unwrap();
+    header.set_sensitive(true);
+    request.metadata_mut().insert("authorization", header);
+    let mut inbound = client.consume(request).await.unwrap().into_inner();
+
+    let mut record_ids = Vec::new();
+    let mut attempt_ids = Vec::new();
+    let mut nacked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let env = tokio::time::timeout_at(deadline, inbound.next())
+            .await
+            .expect("data plane timed out")
+            .expect("stream ended")
+            .expect("stream error");
+        match env.body {
+            Some(Body::HelloAck(_)) => {
+                tx.send(join_group("g1", "c1")).await.unwrap();
+            }
+            Some(Body::Joined(_)) => {
+                tx.send(flow_control(1)).await.unwrap();
+            }
+            Some(Body::RecordBatch(batch)) => {
+                let record_id = batch.records[0].record_id;
+                record_ids.push(record_id);
+                attempt_ids.push(batch.attempt_id);
+                if !nacked {
+                    tx.send(nack(batch.batch_id)).await.unwrap();
+                    nacked = true;
+                } else {
+                    tx.send(nack_poison(batch.batch_id, batch.attempt_id, "poison"))
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+            Some(Body::Heartbeat(_)) => {}
+            Some(Body::Error(err)) => panic!("protocol error {}: {}", err.code, err.message),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        record_ids,
+        vec![1, 1],
+        "the nacked record is delivered again"
+    );
+    assert_ne!(attempt_ids[0], attempt_ids[1]);
+    assert_ne!(attempt_ids[1], 0);
+
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = plane.svc.list_quarantine("g1").await.unwrap().entries;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, crate::core::QuarantineReason::PoisonNack);
+    drop(tx);
 }
 
 #[tokio::test]

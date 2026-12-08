@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
+use proptest::prelude::*;
+
 use crate::core::{
     BatchId, ConsumerId, ConsumptionMode, CoreError, GroupConfig, GroupId, GroupLifecycle,
     OrderingValue, SourceBoundary,
@@ -1047,6 +1049,14 @@ fn schema3_identity_quarantine_and_redrive() {
     assert_eq!(ledger.state, IdentityLedgerState::Scheduled);
     assert_eq!(ledger.attempts, 0);
     assert!(!g.redrive(&key).unwrap());
+    let again = g.assign_batch(&worker).unwrap();
+    assert_eq!(again.records[0].ordering, OrderingValue::single_u64(1));
+    assert!(matches!(
+        g.ack(again.id).unwrap(),
+        crate::core::AckOutcome::Applied
+    ));
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(1)));
+    assert_eq!(store.count_identity_ledger(&gid).unwrap(), 1);
 
     // Direct ledger/epoch CRUD.
     let epoch = crate::core::ReconcileEpoch {
@@ -1079,7 +1089,7 @@ fn schema3_identity_quarantine_and_redrive() {
         attempts: 1,
     };
     store.put_identity_ledger(&gid, &entry).unwrap();
-    assert!(store.count_identity_ledger(&gid).unwrap() >= 1);
+    assert_eq!(store.count_identity_ledger(&gid).unwrap(), 2);
     let q = QuarantineEntry {
         identity_json: entry.identity_json.clone(),
         reason: QuarantineReason::MaxAttempts,
@@ -1090,6 +1100,7 @@ fn schema3_identity_quarantine_and_redrive() {
     };
     store.put_quarantine(&gid, &q).unwrap();
     store.delete_quarantine(&gid, &q.identity_json).unwrap();
+    assert!(store.list_quarantine(&gid).unwrap().is_empty());
 }
 
 #[test]
@@ -1166,7 +1177,7 @@ fn reconcile_ledger_quota_stops_scheduling() {
 }
 
 #[test]
-fn reconcile_property_in_window_keys_are_scheduled() {
+fn reconcile_example_in_window_keys_are_scheduled() {
     use crate::core::{
         ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, ReconcileScanPage, RunMeta,
         RunOutcome, SourceBoundary, lookback_window,
@@ -1431,4 +1442,254 @@ fn redrive_resets_attempt_budget_and_replays() {
         g.nack_attempt(batch.id, None, false, "").unwrap(),
         crate::core::NackOutcome::Requeued { attempts: 1 }
     ));
+    let batch = g.assign_batch(&c).unwrap();
+    assert_eq!(batch.records[0].ordering, OrderingValue::single_u64(1));
+    let cursor = g.committed_cursor().clone();
+    assert!(matches!(
+        g.ack(batch.id).unwrap(),
+        crate::core::AckOutcome::Applied
+    ));
+    assert_eq!(g.committed_cursor(), &cursor);
+}
+
+#[test]
+fn lease_timeout_persists_lease_expired_and_restart_skips() {
+    use crate::core::{AttemptOutcome, QuarantineReason};
+    let (dir, store) = temp_store();
+    let gid = GroupId::new("lease").unwrap();
+    let mut g =
+        DurableGroup::create(Arc::clone(&store), cfg("lease", 1, 8, 1), "synthetic-u64").unwrap();
+    g.start().unwrap();
+    g.engine_mut().set_max_delivery_attempts(1);
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    let _batch = g.assign_batch(&c).unwrap();
+    g.tick(std::time::Instant::now() + Duration::from_secs(120))
+        .unwrap();
+    let rows = store.list_quarantine(&gid).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, QuarantineReason::LeaseExpired);
+    assert_eq!(rows[0].history.len(), 1);
+    assert_eq!(rows[0].history[0].outcome, AttemptOutcome::LeaseExpired);
+    drop(g);
+    drop(store);
+    let store = reopen(&dir);
+    let mut g = DurableGroup::open(store, &gid).unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    g.poll_fetch().unwrap();
+    assert!(matches!(
+        g.assign_batch(&c).unwrap_err(),
+        StoreError::Core(crate::core::CoreError::NoWork)
+    ));
+}
+
+#[test]
+fn redrive_outside_the_source_requests_an_exact_fetch() {
+    use crate::core::{IdentityLedgerState, QuarantineEntry, QuarantineReason, identity_key};
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("out").unwrap();
+    let mut g =
+        DurableGroup::create(Arc::clone(&store), cfg("out", 2, 8, 1), "synthetic-u64").unwrap();
+    let key = identity_key(&OrderingValue::single_u64(99));
+    store
+        .put_quarantine(
+            &gid,
+            &QuarantineEntry {
+                identity_json: key.clone(),
+                reason: QuarantineReason::MaxAttempts,
+                attempts: 4,
+                quarantined_at_ms: 1,
+                note: None,
+                history: Vec::new(),
+            },
+        )
+        .unwrap();
+    let apply = g.redrive_with(&key, false, "store").unwrap();
+    assert!(apply.redriven);
+    assert_eq!(apply.fetch, Some(OrderingValue::single_u64(99)));
+    let row = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
+    assert_eq!(row.state, IdentityLedgerState::Scheduled);
+    assert_eq!(row.attempts, 0);
+    assert!(store.list_quarantine(&gid).unwrap().is_empty());
+}
+
+#[test]
+fn schema_v2_migrates_to_v3_preserving_cursor() {
+    use crate::core::{GuaranteeProvenance, RunMeta, RunOutcome};
+    use crate::store::types::CheckpointRecord;
+    use ::redb::{Database, TableDefinition};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diavasi.redb");
+    {
+        let _ = RedbStore::create(&path).unwrap();
+    }
+    {
+        const META: TableDefinition<'_, &str, u32> = TableDefinition::new("meta");
+        const GROUPS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("groups");
+        const CHECKPOINTS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("checkpoints");
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META).unwrap();
+            meta.insert("schema_version", 2u32).unwrap();
+            let mut groups = txn.open_table(GROUPS).unwrap();
+            let group = GroupRecord {
+                config: cfg("v2g", 10, 8, 2),
+                lifecycle: crate::core::GroupLifecycle::Stopped,
+                next_batch_id: 4,
+                ordering_contract: "synthetic-u64".into(),
+                connection_id: None,
+                source_spec: None,
+                run: Some(RunMeta {
+                    run_id: "kept".into(),
+                    mode: ConsumptionMode::Monotonic,
+                    provenance: GuaranteeProvenance::OperatorAsserted,
+                    boundary: SourceBoundary::None,
+                    fingerprint: "fp".into(),
+                    outcome: RunOutcome::Active,
+                    reconcile: None,
+                }),
+            };
+            let bytes = serde_json::to_vec(&group).unwrap();
+            groups.insert("v2g", bytes.as_slice()).unwrap();
+            let mut checkpoints = txn.open_table(CHECKPOINTS).unwrap();
+            let ck = CheckpointRecord {
+                cursor: Some(OrderingValue::single_u64(7)),
+                discovery_frontier: None,
+            };
+            let ck_bytes = serde_json::to_vec(&ck).unwrap();
+            checkpoints.insert("v2g", ck_bytes.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let store = RedbStore::open(&path).unwrap();
+    assert_eq!(store.schema_version(), 3);
+    let gid = GroupId::new("v2g").unwrap();
+    let group = store.get_group(&gid).unwrap().unwrap();
+    let run = group.run.expect("v2 run is kept");
+    assert_eq!(run.mode, ConsumptionMode::Monotonic);
+    assert_eq!(run.run_id, "kept");
+    assert_eq!(
+        store.load_checkpoint(&gid).unwrap(),
+        Some(OrderingValue::single_u64(7))
+    );
+    let g = DurableGroup::open(Arc::new(store), &gid).unwrap();
+    assert_eq!(g.committed_cursor(), &Some(OrderingValue::single_u64(7)));
+    drop(g);
+
+    // Tables already exist and the header is still v2: opening again finishes
+    // the same migration. Table creation and the version bump commit together,
+    // so a killed migration stays at schema 2 until the next open.
+    {
+        const META: TableDefinition<'_, &str, u32> = TableDefinition::new("meta");
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META).unwrap();
+            meta.insert("schema_version", 2u32).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let store = RedbStore::open(&path).unwrap();
+    assert_eq!(store.schema_version(), 3);
+    assert_eq!(
+        store.load_checkpoint(&gid).unwrap(),
+        Some(OrderingValue::single_u64(7))
+    );
+    store
+        .put_identity_ledger(
+            &gid,
+            &crate::core::IdentityLedgerEntry {
+                identity_json: crate::core::identity_key(&OrderingValue::single_u64(7)),
+                first_seen_epoch: 1,
+                last_seen_epoch: 1,
+                state: crate::core::IdentityLedgerState::Acknowledged,
+                attempts: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.count_identity_ledger(&gid).unwrap(), 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    #[test]
+    fn late_band_positive_recount_only(baseline in 0u64..6, extra in 0u64..5) {
+        use crate::core::{
+            BandCount, ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, ReconcileScanPage,
+            Record, RunMeta, RunOutcome,
+        };
+        use bytes::Bytes;
+        let (_dir, store) = temp_store();
+        let run = RunMeta {
+            run_id: "lp".into(),
+            mode: ConsumptionMode::Reconciled,
+            provenance: GuaranteeProvenance::RuntimeValidated,
+            boundary: SourceBoundary::None,
+            fingerprint: "fp".into(),
+            outcome: RunOutcome::Active,
+            reconcile: Some(ReconcilePolicy {
+                lookback_keys: 2,
+                ..ReconcilePolicy::default()
+            }),
+        };
+        let mut g = DurableGroup::create_with_run(
+            Arc::clone(&store),
+            cfg("lp", 0, 32, 4),
+            "synthetic-u64",
+            None,
+            None,
+            Some(run),
+        )
+        .unwrap();
+        g.start().unwrap();
+        let row = |id| Record {
+            ordering: OrderingValue::single_u64(id),
+            payload: Bytes::from_static(b"x"),
+        };
+        g.engine_mut().ingest(vec![row(11), row(12)]).unwrap();
+        prop_assert!(
+            g.prepare_reconcile_scan()
+                .unwrap()
+                .unwrap()
+                .bands
+                .is_empty()
+        );
+        g.apply_reconcile_page(ReconcileScanPage {
+            records: vec![],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: vec![],
+        })
+        .unwrap();
+        g.engine_mut().ingest(vec![row(20), row(21)]).unwrap();
+        let prepared = g.prepare_reconcile_scan().unwrap().unwrap();
+        prop_assert_eq!(prepared.bands.len(), 1);
+        let (lo, hi) = prepared.bands[0].clone();
+        let page = |count| ReconcileScanPage {
+            records: vec![],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: vec![BandCount {
+                lo: lo.clone(),
+                hi: hi.clone(),
+                count,
+            }],
+        };
+        let (_, late) = g.apply_reconcile_page(page(baseline)).unwrap();
+        prop_assert_eq!(late, 0);
+        let (_, late) = g.apply_reconcile_page(page(baseline + extra)).unwrap();
+        prop_assert_eq!(late, extra);
+        let (_, late) = g.apply_reconcile_page(page(0)).unwrap();
+        prop_assert_eq!(late, 0);
+        prop_assert_eq!(
+            g.reconcile_epoch().unwrap().unwrap().late_beyond_window,
+            extra
+        );
+    }
 }

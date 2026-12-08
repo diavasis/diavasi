@@ -1028,6 +1028,55 @@ async fn create_exposes_consumption_fields_and_finite_completes() {
 }
 
 #[tokio::test]
+async fn finite_run_completes_with_exceptions_after_quarantine() {
+    let (_dir, state) = test_state("tok");
+    let svc = Arc::clone(&state.service);
+    let mut req = synthetic_group("exc", 2, 8, 1);
+    req.consumption_mode = Some(crate::core::ConsumptionMode::Sealed);
+    svc.create_group(req).await.unwrap();
+    svc.start_group("exc").await.unwrap();
+    let gid = crate::core::GroupId::new("exc").unwrap();
+    let cid = crate::core::ConsumerId::new("w").unwrap();
+    let handle = svc.supervisor().lock().await.get_handle(&gid).unwrap();
+    handle.join(cid.clone()).await.unwrap();
+    let mut poisoned = false;
+    let mut acked = false;
+    for _ in 0..500 {
+        match handle.assign(&cid).await {
+            Ok(batch) => {
+                if !poisoned {
+                    handle
+                        .nack_classified(batch.id, None, true, "poison".into(), None)
+                        .await
+                        .unwrap();
+                    poisoned = true;
+                } else {
+                    handle.ack(batch.id).await.unwrap();
+                    acked = true;
+                }
+            }
+            Err(crate::runtime::RuntimeError::Core(crate::core::CoreError::NoWork)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        if poisoned && acked {
+            break;
+        }
+    }
+    assert!(poisoned && acked, "poisoned={poisoned} acked={acked}");
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let g = svc.get_group("exc").await.unwrap();
+        if !g.running {
+            assert_eq!(g.run_outcome.unwrap().as_str(), "completed_with_exceptions");
+            return;
+        }
+    }
+    panic!("finite group did not complete with exceptions");
+}
+
+#[tokio::test]
 async fn fingerprint_mismatch_fails_closed_on_start() {
     let (_dir, state) = test_state("tok");
     let svc = Arc::clone(&state.service);
@@ -1167,6 +1216,35 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
         "{}",
         String::from_utf8_lossy(&resp)
     );
+
+    let bad = serde_json::json!({ "identity_json": "not-an-ordering" }).to_string();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json(
+            "POST",
+            "/v1/groups/rec/quarantine/redrive",
+            "tok",
+            Some(&bad),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    svc.start_group("rec").await.unwrap();
+    let (status, resp) = oneshot(
+        state.clone(),
+        auth_json("POST", "/v1/groups/rec/reconcile", "tok", Some(&live)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let view: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(view["tick_requested"], true);
+    assert_eq!(view["queued"], true);
 
     // Non-reconciled group rejects reconcile.
     svc.create_group(synthetic_group("be", 4, 8, 2))

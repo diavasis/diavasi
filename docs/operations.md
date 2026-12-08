@@ -79,4 +79,14 @@ A running server copies its store with `diavasi store backup <absolute path>` (`
 
 Without the API, stop the server (SIGTERM) before copying the store file; redb allows one writer and a copy of a running store may be torn. Keep the key apart from the backup: without the key the connection secrets cannot be opened.
 
-The store records a schema version. This release writes schema version 3 (identity ledger, reconcile epochs, quarantine). Opening a schema 1 or 2 store migrates it in place to 3 without moving committed cursors or reinterpreting groups as reconciled. Schema 0 and any version newer than this binary are refused.
+The store records a schema version. This release writes schema version 3 (identity ledger, reconcile epochs, quarantine, redrive audit, lease epoch). Opening a schema 1 or 2 store migrates it in one transaction to 3 without moving committed cursors or reinterpreting groups as reconciled. Schema 0 and any version newer than this binary are refused. A v0.14 binary refuses a schema 3 file the same way. There is no in-place downgrade: take `diavasi store backup <path>` before the first open by a 0.15 binary, and start 0.14 on that copy if you need to roll back.
+
+## Reconciled groups
+
+A reconciled group scans a bounded window behind its frontier. Integer keys use `--lookback-keys`. A timestamp key needs `lookback_ms` on the policy. The identity ledger grows with keys inside that window. `ledger_quota` (default 1_000_000) stops new schedules. `on_quota: report` keeps the group running and sets `reconcile_state` to `quota_exhausted`. `on_quota: stop` pauses the group.
+
+`diavasi group diagnostics <id>` shows `ledger_entries`, `quarantine_count`, `late_beyond_window`, and `dropped_bands`. `late_beyond_window` is the cumulative count of rows that appeared in a watched band after its first count. It is not a count of rows currently outside the window. Bands are kept for `late_watch_epochs` (default 10) and then dropped.
+
+`diavasi group quarantine <id>` lists rows. A poison NACK, an attempt cap, or a lease that timed out at the cap writes one. `diavasi group redrive <id> --identity '<json>'` clears that row, resets the attempt budget, and schedules the key again. It does not move the committed cursor. Use the canonical key: `[{"I64":42}]` for Postgres `int8`, `[{"U64":42}]` for a synthetic id. `dry_run` is the HTTP body field; the CLI redrive always applies.
+
+Back up the store before upgrading a process that will open a schema 2 file. Ledger and quarantine rows are not deleted by a pause. Prune removes acknowledged ledger rows that sit below the completed window and at or below the committed cursor. Scheduled and delivering rows are kept so a crash can replay them.

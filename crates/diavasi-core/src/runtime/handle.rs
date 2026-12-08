@@ -81,6 +81,13 @@ impl GroupHandle {
     }
 
     /// Complete a batch with optional attempt fencing.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// when the group task does not accept the command in time, and
+    /// [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed)
+    /// when the task has stopped. A stale attempt is `Ok`.
     pub async fn ack_attempt(
         &self,
         batch_id: BatchId,
@@ -95,6 +102,11 @@ impl GroupHandle {
     }
 
     /// Nack a batch (requeue or quarantine).
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// or [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed).
     pub async fn nack_attempt(
         &self,
         batch_id: BatchId,
@@ -150,7 +162,17 @@ impl GroupHandle {
         .await
     }
 
-    /// Request a reconcile scan tick for a reconciled group.
+    /// Ask the group task to run one reconcile page when the fetch slot is free.
+    ///
+    /// A tick sent while the task is already fetching sets a flag. The next
+    /// fetch serves one reconcile page, then a forward page. The tick itself
+    /// does not wait for that page, so a caller can observe `queued` before
+    /// the scan runs.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// or [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed).
     pub async fn reconcile_tick(&self) -> RuntimeResult<()> {
         self.tx
             .send_timeout(RuntimeCommand::ReconcileTick, DEFAULT_SEND_TIMEOUT)

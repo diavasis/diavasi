@@ -328,7 +328,13 @@ impl<S: StateStore> DurableGroup<S> {
         self.ack_attempt(batch_id, None)
     }
 
-    /// Ack with optional attempt fencing; persists when the cursor advances.
+    /// Ack with optional attempt fencing and persist the checkpoint and any
+    /// queued ledger rows.
+    ///
+    /// # Errors
+    ///
+    /// A store error, or [`CoreError::NotRunning`](crate::core::CoreError::NotRunning)
+    /// when the group is not dispatching. [`AckOutcome::Stale`] is `Ok`.
     pub fn ack_attempt(
         &mut self,
         batch_id: BatchId,
@@ -346,11 +352,18 @@ impl<S: StateStore> DurableGroup<S> {
         self.ack_attempt_in_memory(batch_id, None)
     }
 
-    /// Apply an ack with optional attempt fencing.
+    /// Apply an ack with optional attempt fencing, without writing the store.
     ///
     /// Ledger updates are queued and written by [`Self::persist_progress`] in
     /// the same transaction as the checkpoint. Keys below the completed
-    /// window are not given a new ledger row.
+    /// window are not given a new ledger row. Call [`Self::persist_progress`]
+    /// before dropping the group, or the queued rows are lost.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::NotRunning`](crate::core::CoreError::NotRunning) when the
+    /// group is not dispatching, or a store error while reading the existing
+    /// ledger row.
     pub fn ack_attempt_in_memory(
         &mut self,
         batch_id: BatchId,
@@ -397,7 +410,13 @@ impl<S: StateStore> DurableGroup<S> {
         Ok(outcome)
     }
 
-    /// Nack a batch: requeue or durable quarantine. Persists quarantine rows.
+    /// Nack a batch: requeue, or quarantine and persist that row with the cursor.
+    ///
+    /// # Errors
+    ///
+    /// A store error from the quarantine transaction, or
+    /// [`CoreError::NotRunning`](crate::core::CoreError::NotRunning).
+    /// [`NackOutcome::Stale`] is `Ok` and writes nothing.
     pub fn nack_attempt(
         &mut self,
         batch_id: BatchId,
@@ -485,6 +504,10 @@ impl<S: StateStore> DurableGroup<S> {
     }
 
     /// List quarantine rows for this group.
+    ///
+    /// # Errors
+    ///
+    /// A store error while reading the quarantine table.
     pub fn list_quarantine(&self) -> StoreResult<Vec<QuarantineEntry>> {
         self.store.list_quarantine(self.group_id())
     }
@@ -588,7 +611,11 @@ impl<S: StateStore> DurableGroup<S> {
 
     /// Begin or continue a reconcile epoch. Returns window bounds and
     /// continuation when a scan page should run; `None` when reconcile is
-    /// inactive for this group.
+    /// inactive, or the frontier is not a single integer key.
+    ///
+    /// # Errors
+    ///
+    /// A store error while reading or writing the epoch row.
     pub fn prepare_reconcile_scan(&mut self) -> StoreResult<Option<ReconcilePrepare>> {
         let Some(policy) = self.run.reconcile.clone() else {
             return Ok(None);
@@ -674,7 +701,15 @@ impl<S: StateStore> DurableGroup<S> {
 
     /// Apply one reconcile page. Ledger `Scheduled` rows are durable before
     /// the records enter the buffer, so a crash replays them on open.
-    /// Returns how many records were newly scheduled into the buffer.
+    ///
+    /// Returns `(accepted, late_delta)`. `accepted` is how many records were
+    /// newly scheduled into the buffer. `late_delta` is the positive band
+    /// recount on this page, added to the cumulative `late_beyond_window`.
+    ///
+    /// # Errors
+    ///
+    /// A store error, or [`CoreError`](crate::core::CoreError) from the engine
+    /// when the group is not running.
     pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<(usize, u64)> {
         let gid = self.group_id().clone();
         let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
@@ -832,11 +867,16 @@ impl<S: StateStore> DurableGroup<S> {
     }
 
     /// Current reconcile epoch, if any.
+    ///
+    /// # Errors
+    ///
+    /// A store error while reading the epoch row.
     pub fn reconcile_epoch(&self) -> StoreResult<Option<ReconcileEpoch>> {
         self.store.get_reconcile_epoch(self.group_id())
     }
 
-    /// Apply max delivery attempts and retry backoff from reconcile policy.
+    /// Copy attempt cap, backoff, and retry-after cap from the reconcile policy
+    /// onto the engine. Does not write the store. A group with no policy is unchanged.
     pub fn apply_reconcile_policy_to_engine(&mut self) {
         if let Some(policy) = &self.run.reconcile {
             self.engine

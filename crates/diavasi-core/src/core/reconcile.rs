@@ -20,9 +20,34 @@ pub struct ReconcilePrepare {
 }
 
 /// Opt-in lookback and retention for `reconciled` mode.
+///
+/// `lookback_keys` is an integer delta for a single integer key (synthetic
+/// `U64`, Postgres `int2`/`int4`/`int8`). It is rejected for timestamps;
+/// those use `lookback_ms`. Composite, text, bytea, and uuid keys are
+/// rejected at group create. `lookback_keys`, `lookback_ms`, and `domain`
+/// are part of the run fingerprint. Scan interval, quota, attempt cap,
+/// backoff, `on_quota`, and `retry_after_cap_ms` are not.
+///
+/// Defaults: `lookback_keys` 1000, `scan_interval_ms` 5000, `ledger_quota`
+/// 1_000_000, `max_delivery_attempts` 8, `retry_backoff_ms` 100,
+/// `retry_backoff_max_ms` 30_000, `late_watch_epochs` 10. `validate` rejects
+/// a zero quota, a zero lookback, a scan interval below 100ms, and a max
+/// backoff below the base.
+///
+/// ```
+/// use diavasi::core::ReconcilePolicy;
+/// let policy = ReconcilePolicy {
+///     lookback_keys: 10,
+///     ..ReconcilePolicy::default()
+/// };
+/// assert!(policy.validate().is_ok());
+/// let parsed: ReconcilePolicy = serde_json::from_str(r#"{"lookback_keys":10}"#).unwrap();
+/// assert_eq!(parsed.lookback_keys, 10);
+/// assert_eq!(parsed.scan_interval_ms, 5_000);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcilePolicy {
-    /// How many keys (or integer delta for a single int key) to look behind the frontier.
+    /// Integer keys behind the frontier. Not a duration, and not used for timestamps.
     #[serde(default = "default_lookback_keys")]
     pub lookback_keys: u64,
     /// Minimum interval between automatic reconcile scans, in milliseconds.
@@ -167,6 +192,31 @@ impl ReconcilePolicy {
 }
 
 /// Progress of one reconcile epoch for a group.
+///
+/// A new epoch starts when the previous one is `completed` (or none exists).
+/// `prepare_reconcile_scan` stores `window_lo_json` and `window_hi_json`,
+/// clears `continuation_json`, and resets `rediscovered` to 0.
+/// `late_beyond_window`, `dropped_bands`, `ledger_rows`, and `quota_exhausted`
+/// carry over. Each page updates `continuation_json` until
+/// `window_complete`, which sets `completed`.
+///
+/// Every `*_json` field is [`identity_key`] output: a JSON array of ordering
+/// atoms, for example `[{"U64":12}]`.
+///
+/// ```
+/// use diavasi::core::ReconcileEpoch;
+/// let epoch = ReconcileEpoch {
+///     epoch_id: 3,
+///     window_lo_json: Some(r#"[{"U64":11}]"#.into()),
+///     window_hi_json: Some(r#"[{"U64":20}]"#.into()),
+///     completed: true,
+///     rediscovered: 2,
+///     late_beyond_window: 1,
+///     ..ReconcileEpoch::default()
+/// };
+/// assert!(epoch.completed);
+/// assert_eq!(epoch.rediscovered, 2);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ReconcileEpoch {
     /// Monotonic epoch id within the group.
@@ -216,18 +266,26 @@ pub struct LateBand {
 }
 
 /// Durable state for one record identity under reconciliation.
+///
+/// | State | Who writes it |
+/// | --- | --- |
+/// | `Scheduled` | Reconcile schedules the key, or redrive queues it, before the buffer sees it. |
+/// | `Delivering` | Reserved. Assign does not write this state today. |
+/// | `Acknowledged` | An ack of a reconciled identity. |
+/// | `SourceMissing` | Unused. A missing source row is not evidence by itself and is not a quarantine trigger. |
+/// | `Quarantined` | Poison, attempt exhaustion, or a lease that timed out at the attempt cap. |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityLedgerState {
     /// Seen in a scan and scheduled for delivery.
     Scheduled,
-    /// Assigned at least once (in flight or pending retry).
+    /// Assigned at least once. Not written on the assign path today.
     Delivering,
-    /// Contiguously acknowledged (or acked as rediscovery side work).
+    /// Acked. A rediscovery ack writes this and does not move the committed cursor.
     Acknowledged,
-    /// Source no longer returns this identity.
+    /// The source no longer returns this identity. Not written today.
     SourceMissing,
-    /// Exhausted retries / poison NACK.
+    /// Poison, exhausted retries, or an expired lease at the attempt cap.
     Quarantined,
 }
 
@@ -260,7 +318,30 @@ pub enum QuarantineReason {
     LeaseExpired,
 }
 
-/// Durable quarantine row.
+/// Durable quarantine row, as one element of `GET /v1/groups/{id}/quarantine`.
+///
+/// `note` is an operator comment. A client NACK reason is not stored here;
+/// it is on `history` and must be at most 64 bytes of `[a-z0-9_.-]`.
+///
+/// ```
+/// use diavasi::core::{AttemptNote, AttemptOutcome, QuarantineEntry, QuarantineReason};
+/// let row = QuarantineEntry {
+///     identity_json: r#"[{"I64":42}]"#.into(),
+///     reason: QuarantineReason::PoisonNack,
+///     attempts: 1,
+///     quarantined_at_ms: 1_700_000_000_000,
+///     note: None,
+///     history: vec![AttemptNote {
+///         attempt_id: 7,
+///         outcome: AttemptOutcome::Poison,
+///         at_ms: 1_700_000_000_000,
+///         reason: Some("poison".into()),
+///     }],
+/// };
+/// let json = serde_json::to_value(&row).unwrap();
+/// assert_eq!(json["reason"], "poison_nack");
+/// assert_eq!(json["history"][0]["outcome"], "poison");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineEntry {
     /// Canonical identity JSON.
@@ -338,17 +419,48 @@ pub fn ordering_distance(later: &OrderingValue, earlier: &OrderingValue) -> Opti
     }
 }
 
-/// Encode an ordering value as a stable ledger key.
+/// Encode an ordering value as the ledger and quarantine key.
+///
+/// The encoding is the JSON array of atoms. Redrive accepts any whitespace
+/// and stores this canonical form.
+///
+/// ```
+/// use diavasi::core::{identity_key, parse_identity_key, OrderingAtom, OrderingValue};
+/// let key = identity_key(&OrderingValue::single_u64(42));
+/// assert_eq!(key, r#"[{"U64":42}]"#);
+/// assert_eq!(parse_identity_key(&key), Some(OrderingValue::single_u64(42)));
+/// let signed = OrderingValue::new(vec![OrderingAtom::I64(-7)]).unwrap();
+/// assert_eq!(identity_key(&signed), r#"[{"I64":-7}]"#);
+/// assert_eq!(parse_identity_key(&identity_key(&signed)), Some(signed));
+/// assert!(parse_identity_key("not-json").is_none());
+/// ```
 pub fn identity_key(ordering: &OrderingValue) -> String {
     serde_json::to_string(ordering).unwrap_or_else(|_| "null".into())
 }
 
-/// Decode a ledger key back to an ordering value when possible.
+/// Decode a ledger key. Returns `None` when `key` is not an ordering value.
 pub fn parse_identity_key(key: &str) -> Option<OrderingValue> {
     serde_json::from_str(key).ok()
 }
 
-/// Exponential backoff before jitter. The engine adds a seeded random jitter up to `base / 4`.
+/// Base retry delay in milliseconds, before the engine adds jitter.
+///
+/// Attempt 1 is `retry_backoff_ms`. Each later attempt doubles that, and the
+/// result is capped at `retry_backoff_max_ms`. [`GroupEngine`](super::group::GroupEngine)
+/// then adds a uniform jitter in `0..=base/4` from a seeded [`StdRng`](rand::rngs::StdRng).
+/// A base of 0 stays 0, so the engine requeues immediately.
+///
+/// ```
+/// use diavasi::core::{retry_delay_ms, ReconcilePolicy};
+/// let policy = ReconcilePolicy {
+///     retry_backoff_ms: 100,
+///     retry_backoff_max_ms: 250,
+///     ..ReconcilePolicy::default()
+/// };
+/// assert_eq!(retry_delay_ms(&policy, 1), 100);
+/// assert_eq!(retry_delay_ms(&policy, 2), 200);
+/// assert_eq!(retry_delay_ms(&policy, 3), 250);
+/// ```
 pub fn retry_delay_ms(policy: &ReconcilePolicy, attempt: u32) -> u64 {
     let exp = attempt.saturating_sub(1).min(16);
     policy
@@ -392,11 +504,28 @@ pub fn lookback_for(
     lookback_window(frontier, policy.lookback_keys)
 }
 
-/// Compute inclusive lookback window behind a frontier for a single u64 key.
+/// Inclusive lookback window `(window_lo, window_hi)` behind a single-atom frontier.
 ///
-/// Returns `(window_lo, window_hi)` as [`OrderingValue`]s. Multi-atom frontiers
-/// are not supported for integer delta lookback (returns `None`).
-/// `lookback_keys == 0` yields a degenerate window at the frontier alone.
+/// The span is `max(lookback_keys, 1) - 1`, so `lookback_keys` of 0 or 1 is
+/// the frontier alone. Group create rejects 0. A `u64` or `i64` frontier
+/// subtracts that span. A `bytes` frontier has no integer delta, so the
+/// window is that one key. A composite frontier returns `None`.
+///
+/// ```
+/// use diavasi::core::{lookback_window, OrderingAtom, OrderingValue};
+/// let hi = OrderingValue::single_u64(100);
+/// let (lo, hi2) = lookback_window(&hi, 10).unwrap();
+/// assert_eq!(lo, OrderingValue::single_u64(91));
+/// assert_eq!(hi2, hi);
+/// let hi = OrderingValue::new(vec![OrderingAtom::I64(-3)]).unwrap();
+/// let (lo, _) = lookback_window(&hi, 4).unwrap();
+/// assert_eq!(lo.atoms(), [OrderingAtom::I64(-6)]);
+/// let bytes = OrderingValue::new(vec![OrderingAtom::Bytes(b"a".to_vec())]).unwrap();
+/// let (lo, hi) = lookback_window(&bytes, 10).unwrap();
+/// assert_eq!(lo, hi);
+/// let composite = OrderingValue::new(vec![OrderingAtom::U64(1), OrderingAtom::U64(2)]).unwrap();
+/// assert!(lookback_window(&composite, 10).is_none());
+/// ```
 pub fn lookback_window(
     frontier: &OrderingValue,
     lookback_keys: u64,

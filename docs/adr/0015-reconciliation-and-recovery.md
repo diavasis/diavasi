@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted in v0.15.0.
+In review for v0.15.0. Not tagged.
 
 ## Context
 
@@ -19,7 +19,7 @@ Operators need an opt-in path that rediscovers late-visible inserts inside a **d
 | Strategy | Source load | Identity cost | Failures | Verdict |
 |----------|-------------|---------------|----------|---------|
 | Overlap / window lookback on order key | Bounded periodic scans behind frontier | Ledger of keys seen | Outside window invisible | **Selected** for Postgres |
-| Periodic full table scan | High | Large ledger | Contiguous continuous tables impractical | Sealed audit only |
+| Periodic full table scan | High | Large ledger | Rescanning a growing table is O(table) per epoch | Sealed audit only |
 | Authoritative manifests | Needs producer infra | Low if trusted | Manifest lag | Deferred |
 | Source watermarks / CDC | Native feed required | Medium | Not available on all adapters | Deferred |
 | Explicit producer sealing | Operator process | Low | Human error | Already covered by `sealed` |
@@ -30,9 +30,9 @@ Lateness is measured in the **validated order-key domain**, not wall clock. Inte
 
 ### Identity and version
 
-- **Identity** = ordering atoms (record key). Not a payload hash.
+- **Identity** is the ordering atoms (the record key), not a payload hash.
 - v0.15 supports **immutable insert discovery** only.
-- Disappearance vs ledger → `source_missing` evidence. No latest-value merge. No guarantee for create-and-delete between scans.
+- A row that disappears between scans is not recorded. `SourceMissing` exists on the ledger enum and is not written. Deleting a row after it was acknowledged is normal and is not a quarantine trigger. A create and a delete between two scans can be missed entirely.
 
 ### First adapter
 
@@ -41,17 +41,23 @@ Lateness is measured in the **validated order-key domain**, not wall clock. Inte
 ### Durable reconciliation
 
 - Dual cursor unchanged: forward `discovery_frontier` never regresses; committed cursor never regresses.
-- SCHEMA 3 adds identity ledger, reconcile epochs/continuations, quarantine ledger. Store references/identity, not full payloads by default.
+- Schema 3 adds an identity ledger, reconcile epochs and continuations, a quarantine table, a redrive audit table, and a per-group lease epoch. The store keeps identity keys, not payloads.
 - Never mark an identity seen before it is durably scheduled for delivery (crash between discover and schedule must rediscover).
 - Rediscoveries inject into the delivery buffer without moving the forward frontier.
 - v0.14 checkpoints are **not** reinterpreted as reconciled history. Coverage requires a new `reconciled` run (fingerprint) or an explicit baseline reconcile epoch.
 
-### Delivery FSM
+### Delivery
 
-States: eligible → leased → acknowledged | retry scheduled → quarantined → resolved (redrive).
+| From | Event | To |
+| --- | --- | --- |
+| eligible | assign | leased |
+| leased | ack | acknowledged |
+| leased | retryable NACK or lease timeout under the attempt cap | retry scheduled, then eligible |
+| leased | poison, attempt cap, or lease timeout at the cap | quarantined |
+| quarantined | redrive | scheduled again, with a fresh attempt budget |
 
-- Soft lease remains `batch_timeout`; optional wire `lease_deadline_unix_ms` / `attempt_id`.
-- Activate reserved proto `Nack` with optional reason and attempt fencing.
+- The soft lease remains `batch_timeout`. `lease_deadline_unix_ms` on the wire is approximate. `attempt_id` fences the lease. `attempt_id` 0 accepts the current lease.
+- `Nack` carries an optional reason and an attempt id. A reason that is not empty must be at most 64 bytes of `[a-z0-9_.-]`.
 - Stale ACK/NACK for an old `attempt_id` is a no-op.
 - Bounded exponential backoff with jitter; max attempts then durable quarantine.
 - Finite runs may end `completed_with_exceptions` when only quarantine remains.
@@ -67,5 +73,5 @@ States: eligible → leased → acknowledged | retry scheduled → quarantined �
 
 - Create may accept `consumption_mode: reconciled` when capabilities and policy validate.
 - New control routes for reconcile initiation, quarantine list, and redrive.
-- Metrics for lag, rediscoveries, late-beyond-window, stale attempts, quarantine size.
-- Roadmap: v0.15 ships reconciliation + recovery; S3 remains later.
+- Metrics, labeled by `group_id` and `adapter` unless noted: reconcile lag, reconcile scans, retries, lease expiries, stale attempts, ledger size, late band delta, rediscoveries, and late-beyond-window (`group_id` only). Quarantine size and ledger-quota exhaustion are `group_id` only.
+- v0.15 is in review. S3 remains later.

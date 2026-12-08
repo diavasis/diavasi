@@ -237,12 +237,16 @@ impl GroupEngine {
         self.rng = StdRng::seed_from_u64(seed);
     }
 
-    /// Override max delivery attempts (reconciled policy).
+    /// Override max delivery attempts (reconciled policy). Values below 1 become 1.
     pub fn set_max_delivery_attempts(&mut self, max: u32) {
         self.max_delivery_attempts = max.max(1);
     }
 
-    /// Override retry backoff used after NACK / lease timeout.
+    /// Override retry backoff after a NACK or a lease timeout.
+    ///
+    /// `base_ms` and `max_ms` are milliseconds. `max_ms` is raised to at least
+    /// `base_ms` and at least 1. A base of 0 requeues immediately. The engine
+    /// adds jitter of `0..=base/4` on top of [`retry_delay_ms`](crate::core::retry_delay_ms).
     pub fn set_retry_backoff(&mut self, base_ms: u64, max_ms: u64) {
         self.retry_backoff_ms = base_ms;
         self.retry_backoff_max_ms = max_ms.max(base_ms.max(1));
@@ -460,6 +464,13 @@ impl GroupEngine {
     /// moves the committed cursor. A redrive starts a fresh attempt budget.
     /// Skips identities already in the buffer, inflight, delayed queue,
     /// pending requeue, or quarantine ledger.
+    ///
+    /// Returns how many records were accepted. A draining group returns `Ok(0)`
+    /// and keeps the records out of the buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::NotRunning`] when the group is not dispatching.
     pub fn ingest_rediscovery(&mut self, records: Vec<Record>) -> CoreResult<usize> {
         self.ensure_dispatch()?;
         if self.lifecycle == GroupLifecycle::Draining {
@@ -695,6 +706,14 @@ impl GroupEngine {
     }
 
     /// Complete a batch with optional attempt fencing.
+    ///
+    /// `attempt_id` of `None` or `Some(0)` accepts the current lease. Any other
+    /// value must match. A miss returns [`AckOutcome::Stale`] and leaves the
+    /// lease in place.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::NotRunning`] when the group is not dispatching.
     pub fn ack_attempt(
         &mut self,
         batch_id: BatchId,
@@ -723,6 +742,48 @@ impl GroupEngine {
     }
 
     /// Nack a batch: requeue or signal quarantine. Optional attempt fencing.
+    ///
+    /// `attempt_id` of `None` or `Some(0)` accepts the current lease.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::NotRunning`] when the group is not dispatching.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use diavasi::core::{ConsumerId, GroupConfig, GroupEngine, GroupId, NackOutcome};
+    ///
+    /// let mut engine = GroupEngine::new(GroupConfig {
+    ///     group_id: GroupId::new("demo")?,
+    ///     total_records: 2,
+    ///     payload_size: 4,
+    ///     max_buffer_records: 8,
+    ///     max_buffer_bytes: 1024,
+    ///     batch_max_records: 1,
+    ///     batch_timeout: Duration::from_secs(30),
+    /// })?;
+    /// engine.set_retry_backoff(0, 1);
+    /// engine.start()?;
+    /// let worker = ConsumerId::new("worker")?;
+    /// engine.join_consumer(worker.clone())?;
+    /// engine.poll_fetch()?;
+    /// let batch = engine.assign_batch(&worker)?;
+    /// assert!(matches!(
+    ///     engine.nack_attempt(batch.id, Some(99), false)?,
+    ///     NackOutcome::Stale
+    /// ));
+    /// assert!(matches!(
+    ///     engine.nack_attempt(batch.id, None, true)?,
+    ///     NackOutcome::Quarantine { .. }
+    /// ));
+    /// engine.poll_fetch()?;
+    /// let batch = engine.assign_batch(&worker)?;
+    /// assert!(matches!(
+    ///     engine.nack_attempt(batch.id, None, false)?,
+    ///     NackOutcome::Requeued { attempts: 1 }
+    /// ));
+    /// # Ok::<(), diavasi::core::CoreError>(())
+    /// ```
     pub fn nack_attempt(
         &mut self,
         batch_id: BatchId,
@@ -805,7 +866,9 @@ impl GroupEngine {
             .unwrap_or_default()
     }
 
-    /// Ordering keys currently held for a batch (for quarantine persistence).
+    /// Ordering keys currently held for a batch, for quarantine persistence.
+    ///
+    /// `None` when `batch_id` is not leased.
     pub fn peek_inflight_orderings(&self, batch_id: BatchId) -> Option<Vec<OrderingValue>> {
         self.inflight
             .get(batch_id)
@@ -1396,6 +1459,25 @@ mod tests {
             .unwrap();
         let again = engine.assign_batch(&c).unwrap();
         assert_eq!(again.records[0].ordering, b.records[0].ordering);
+    }
+
+    #[test]
+    fn legacy_attempt_id_zero_acks_the_current_batch() {
+        let mut engine = GroupEngine::new(cfg(1, 8, 1)).unwrap();
+        engine.start().unwrap();
+        let c = ConsumerId::new("c").unwrap();
+        engine.join_consumer(c.clone()).unwrap();
+        engine.poll_fetch().unwrap();
+        let batch = engine.assign_batch(&c).unwrap();
+        assert!(batch.attempt_id != 0);
+        assert!(matches!(
+            engine.ack_attempt(batch.id, Some(0)).unwrap(),
+            AckOutcome::Applied
+        ));
+        assert_eq!(
+            engine.committed_cursor(),
+            &Some(OrderingValue::single_u64(1))
+        );
     }
 
     #[test]

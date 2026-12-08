@@ -793,4 +793,40 @@ mod tests {
         assert!(!text.contains("consumer_id"), "{text}");
         assert_eq!(observe.counters("g1", "synthetic").consumer_disconnects, 1);
     }
+
+    /// Reconcile series are one per group and adapter. Quarantine and quota
+    /// are one per group. None of them carry a consumer id.
+    #[test]
+    fn reconcile_metrics_are_bounded_by_group_and_adapter() {
+        let observe = Observe::new();
+        observe.record_reconcile_scan("g", "synthetic");
+        observe.record_retries("g", "synthetic", 2);
+        observe.record_lease_expiries("g", "synthetic", 1);
+        observe.record_stale_attempt("g", "synthetic");
+        observe.set_ledger_entries("g", "synthetic", 4);
+        observe.set_reconcile_lag("g", "synthetic", 3);
+        observe.record_late_band_delta("g", "synthetic", 1);
+        observe.record_quota_exhausted("g");
+        observe.set_quarantine_entries("g", 2);
+        let text = observe.render(0, &[]);
+        for name in [
+            "diavasi_group_reconcile_scans_total",
+            "diavasi_group_retries_total",
+            "diavasi_group_lease_expiries_total",
+            "diavasi_group_stale_attempts_total",
+            "diavasi_group_ledger_entries",
+            "diavasi_group_reconcile_lag",
+            "diavasi_group_late_band_delta_total",
+            "diavasi_group_ledger_quota_exhausted_total",
+            "diavasi_group_quarantine_entries",
+        ] {
+            assert!(text.contains(name), "{name} missing:\n{text}");
+        }
+        assert!(text.contains("group_id=\"g\""));
+        assert!(text.contains("adapter=\"synthetic\""));
+        assert!(!text.contains("consumer_id"), "{text}");
+        observe.forget_group("g", "synthetic");
+        let text = observe.render(0, &[]);
+        assert!(!text.contains("group_id=\"g\""), "{text}");
+    }
 }

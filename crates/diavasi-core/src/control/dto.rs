@@ -308,6 +308,10 @@ pub struct DiagnosticsView {
 }
 
 /// `GET /v1/groups/{id}/quarantine`.
+///
+/// ```json
+/// {"group_id": "orders", "entries": [{"identity_json": "[{\"I64\":42}]", "reason": "poison_nack", "attempts": 1, "quarantined_at_ms": 1700000000000, "history": [{"attempt_id": 7, "outcome": "poison", "at_ms": 1700000000000, "reason": "poison"}]}]}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineListView {
     /// Group id.
@@ -317,6 +321,14 @@ pub struct QuarantineListView {
 }
 
 /// `POST /v1/groups/{id}/quarantine/redrive`.
+///
+/// `identity_json` is canonical ordering JSON. A Postgres `int8` key is
+/// `[{"I64":42}]`, not `[{"U64":42}]`. Malformed JSON is HTTP 400. A missing
+/// row returns `redriven: false`.
+///
+/// ```json
+/// {"identity_json": "[{\"I64\":42}]", "dry_run": false}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveRequest {
     /// Canonical identity JSON (ordering atoms).
@@ -327,6 +339,10 @@ pub struct RedriveRequest {
 }
 
 /// Result of a redrive.
+///
+/// ```json
+/// {"group_id": "orders", "identity_json": "[{\"I64\":42}]", "redriven": true}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveView {
     /// Group id.
@@ -338,6 +354,14 @@ pub struct RedriveView {
 }
 
 /// `POST /v1/groups/{id}/reconcile` — start or continue a reconcile scan.
+///
+/// HTTP 400 when the group is not reconciled. HTTP 409 when a live scan is
+/// requested and the group is stopped. `dry_run` reports the epoch and does
+/// not queue a tick.
+///
+/// ```json
+/// {"dry_run": false}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileRequest {
     /// When true, only report current epoch without scheduling a tick.
@@ -346,6 +370,12 @@ pub struct ReconcileRequest {
 }
 
 /// Reconcile status / initiate response.
+///
+/// `queued` matches `tick_requested`: the scan waits for the fetch slot.
+///
+/// ```json
+/// {"group_id": "orders", "tick_requested": true, "queued": true}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileView {
     /// Group id.
