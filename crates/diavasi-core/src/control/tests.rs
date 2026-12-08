@@ -1099,6 +1099,7 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
                     attempts: 3,
                     quarantined_at_ms: 1,
                     note: Some("test".into()),
+                    history: Vec::new(),
                 },
             )
             .unwrap();

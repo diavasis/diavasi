@@ -191,6 +191,9 @@ where
     let mut pacing = FetchPacing::new(&config);
     let checkpoint_interval = config.checkpoint_interval;
     let join = tokio::spawn(async move {
+        if let Ok(rows) = durable.list_quarantine() {
+            observe.set_quarantine_entries(&group_label, rows.len() as u64);
+        }
         let mut fetch_in_flight = false;
         let mut reconcile_in_flight = false;
         let mut pending_reconcile = false;
@@ -359,12 +362,34 @@ where
                         attempt_id,
                         poison,
                         reason,
+                        retry_after_ms,
                         reply,
                     } => {
-                        let result = durable
-                            .nack_attempt(batch_id, attempt_id, poison, &reason)
-                            .map(|_| ())
-                            .map_err(Into::into);
+                        let result = durable.nack_classified(
+                            batch_id,
+                            attempt_id,
+                            poison,
+                            &reason,
+                            retry_after_ms,
+                        );
+                        let result = match result {
+                            Ok(crate::core::NackOutcome::Stale) => {
+                                observe.record_stale_attempt(&group_label, &adapter);
+                                Ok(())
+                            }
+                            Ok(crate::core::NackOutcome::Requeued { .. }) => {
+                                let (retries, expiries) = durable.take_delivery_stats();
+                                if retries > 0 {
+                                    observe.record_retries(&group_label, &adapter, retries);
+                                }
+                                if expiries > 0 {
+                                    observe.record_lease_expiries(&group_label, &adapter, expiries);
+                                }
+                                Ok(())
+                            }
+                            Ok(_) => Ok(()),
+                            Err(err) => Err(RuntimeError::from(err)),
+                        };
                         if result.is_ok() {
                             if let Ok(q) = durable.list_quarantine() {
                                 observe.set_quarantine_entries(&group_label, q.len() as u64);
@@ -390,10 +415,31 @@ where
                                         });
                                     }
                                 }
+                                if !dry_run {
+                                    if let Ok(rows) = durable.list_quarantine() {
+                                        observe.set_quarantine_entries(
+                                            &group_label,
+                                            rows.len() as u64,
+                                        );
+                                    }
+                                }
                                 Ok(applied.redriven)
                             }
                             Err(err) => Err(RuntimeError::from(err)),
                         };
+                        let _ = reply.send(result);
+                    }
+                    RuntimeCommand::Renew {
+                        batch_id,
+                        attempt_id,
+                        reply,
+                    } => {
+                        let result = durable
+                            .renew_lease(batch_id, attempt_id)
+                            .map_err(RuntimeError::from);
+                        if matches!(result, Ok(crate::core::RenewOutcome::Stale)) {
+                            observe.record_stale_attempt(&group_label, &adapter);
+                        }
                         let _ = reply.send(result);
                     }
                     RuntimeCommand::ReconcileTick => {
@@ -424,6 +470,40 @@ where
                                     }
                                     if late > 0 {
                                         observe.record_late_beyond_window(&group_label, late);
+                                    }
+                                    observe.record_reconcile_scan(&group_label, &adapter);
+                                    if let Ok(Some(epoch)) = durable.reconcile_epoch() {
+                                        observe.set_ledger_entries(
+                                            &group_label,
+                                            &adapter,
+                                            epoch.ledger_rows,
+                                        );
+                                        if epoch.completed {
+                                            if let (Some(window_hi), Some(frontier)) = (
+                                                epoch
+                                                    .window_hi_json
+                                                    .as_deref()
+                                                    .and_then(crate::core::parse_identity_key),
+                                                durable.engine().fetched_cursor().clone(),
+                                            ) {
+                                                if let Some(lag) = crate::core::ordering_distance(
+                                                    &frontier, &window_hi,
+                                                ) {
+                                                    observe.set_reconcile_lag(
+                                                        &group_label,
+                                                        &adapter,
+                                                        lag,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if late > 0 {
+                                        observe.record_late_band_delta(
+                                            &group_label,
+                                            &adapter,
+                                            late,
+                                        );
                                     }
                                     if durable.take_quota_just_exhausted() {
                                         observe.record_quota_exhausted(&group_label);
@@ -612,6 +692,13 @@ where
                         }
                         let before = durable.engine().inflight_records();
                         let _ = durable.tick(Instant::now());
+                        let (retries, expiries) = durable.take_delivery_stats();
+                        if retries > 0 {
+                            observe.record_retries(&group_label, &adapter, retries);
+                        }
+                        if expiries > 0 {
+                            observe.record_lease_expiries(&group_label, &adapter, expiries);
+                        }
                         note_replay(
                             &observe,
                             &group_label,

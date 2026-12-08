@@ -102,11 +102,39 @@ impl GroupHandle {
         poison: bool,
         reason: String,
     ) -> RuntimeResult<()> {
+        self.nack_classified(batch_id, attempt_id, poison, reason, None)
+            .await
+    }
+
+    /// Nack with a client delay hint.
+    pub async fn nack_classified(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: String,
+        retry_after_ms: Option<u64>,
+    ) -> RuntimeResult<()> {
         self.call(|reply| RuntimeCommand::Nack {
             batch_id,
             attempt_id,
             poison,
             reason,
+            retry_after_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Extend the soft lease. A stale attempt does not move the deadline.
+    pub async fn renew(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> RuntimeResult<crate::core::RenewOutcome> {
+        self.call(|reply| RuntimeCommand::Renew {
+            batch_id,
+            attempt_id,
             reply,
         })
         .await

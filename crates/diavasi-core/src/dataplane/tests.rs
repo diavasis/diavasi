@@ -121,6 +121,24 @@ fn session_flow_control_gates_assign_and_nack_is_accepted() {
 }
 
 #[test]
+fn session_renews_an_outstanding_batch_and_ignores_a_stale_one() {
+    let mut session = active_session();
+    session.note_assigned(7);
+    let step = session.on_frame(&super::renew(7, 4));
+    assert!(!step.close);
+    assert!(matches!(
+        step.effects.as_slice(),
+        [super::Effect::Renew {
+            batch_id: 7,
+            attempt_id: 4
+        }]
+    ));
+    let stale = session.on_frame(&super::renew(8, 1));
+    assert!(!stale.close);
+    assert!(stale.effects.is_empty());
+}
+
+#[test]
 fn malformed_protobuf_does_not_panic() {
     let samples: &[&[u8]] = &[&[], &[0xff, 0xff, 0xff], &[0x08, 0x01, 0x12]];
     for bytes in samples {

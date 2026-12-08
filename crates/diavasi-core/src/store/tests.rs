@@ -1031,6 +1031,12 @@ fn schema3_identity_quarantine_and_redrive() {
     let listed = store.list_quarantine(&gid).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].reason, QuarantineReason::PoisonNack);
+    assert_eq!(listed[0].history.len(), 1);
+    assert_eq!(
+        listed[0].history[0].outcome,
+        crate::core::AttemptOutcome::Poison
+    );
+    assert_eq!(listed[0].history[0].reason.as_deref(), Some("poison"));
     let key = listed[0].identity_json.clone();
     let ledger = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
     assert_eq!(ledger.state, IdentityLedgerState::Quarantined);
@@ -1080,6 +1086,7 @@ fn schema3_identity_quarantine_and_redrive() {
         attempts: 3,
         quarantined_at_ms: 1,
         note: None,
+        history: Vec::new(),
     };
     store.put_quarantine(&gid, &q).unwrap();
     store.delete_quarantine(&gid, &q.identity_json).unwrap();

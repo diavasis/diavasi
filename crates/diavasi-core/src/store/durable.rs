@@ -5,8 +5,8 @@ use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreError, CoreResult, GroupConfig, GroupEngine,
     GroupId, GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
     OnQuota, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcilePrepare,
-    ReconcileScanPage, RedriveAuditEntry, RunMeta, identity_key, is_safe_nack_reason, lookback_for,
-    parse_identity_key,
+    ReconcileScanPage, RedriveAuditEntry, RenewOutcome, RunMeta, identity_key, is_safe_nack_reason,
+    lookback_for, parse_identity_key,
 };
 
 use super::crash::{CrashHook, CrashPoint, check_crash, no_crash};
@@ -79,6 +79,10 @@ pub struct DurableGroup<S: StateStore> {
     quota_stop: bool,
     /// Set on the transition into quota exhaustion, for one metric sample.
     quota_just_exhausted: bool,
+    /// Retries since the last [`Self::take_delivery_stats`] call.
+    stat_retries: u64,
+    /// Lease expiries since the last [`Self::take_delivery_stats`] call.
+    stat_expiries: u64,
 }
 
 impl<S: StateStore> DurableGroup<S> {
@@ -166,6 +170,8 @@ impl<S: StateStore> DurableGroup<S> {
             pending_ledger_inserts: 0,
             quota_stop: false,
             quota_just_exhausted: false,
+            stat_retries: 0,
+            stat_expiries: 0,
         })
     }
 
@@ -205,6 +211,8 @@ impl<S: StateStore> DurableGroup<S> {
             pending_ledger_inserts: 0,
             quota_stop: false,
             quota_just_exhausted: false,
+            stat_retries: 0,
+            stat_expiries: 0,
         };
         opened.replay_scheduled()?;
         Ok(opened)
@@ -397,12 +405,29 @@ impl<S: StateStore> DurableGroup<S> {
         poison: bool,
         reason: &str,
     ) -> StoreResult<NackOutcome> {
+        self.nack_classified(batch_id, attempt_id, poison, reason, None)
+    }
+
+    /// See [`Self::nack_attempt`]. `retry_after_ms` is a client delay hint.
+    pub fn nack_classified(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: &str,
+        retry_after_ms: Option<u64>,
+    ) -> StoreResult<NackOutcome> {
         if !is_safe_nack_reason(reason) {
             return Err(StoreError::Core(CoreError::InvalidArgument(
                 "nack reason must be at most 64 bytes of [a-z0-9_.-]".into(),
             )));
         }
-        let outcome = self.engine.nack_attempt(batch_id, attempt_id, poison)?;
+        let outcome =
+            self.engine
+                .nack_classified(batch_id, attempt_id, poison, reason, retry_after_ms)?;
+        if matches!(outcome, NackOutcome::Requeued { .. }) {
+            self.stat_retries = self.stat_retries.saturating_add(1);
+        }
         if let NackOutcome::Quarantine {
             attempts,
             orderings,
@@ -432,6 +457,7 @@ impl<S: StateStore> DurableGroup<S> {
                     attempts: *attempts,
                     quarantined_at_ms: now_ms,
                     note: note.clone(),
+                    history: self.engine.take_attempt_history(ordering),
                 });
                 ledger.push(IdentityLedgerEntry {
                     identity_json,
@@ -817,6 +843,7 @@ impl<S: StateStore> DurableGroup<S> {
                 .set_max_delivery_attempts(policy.max_delivery_attempts);
             self.engine
                 .set_retry_backoff(policy.retry_backoff_ms, policy.retry_backoff_max_ms);
+            self.engine.set_retry_after_cap(policy.retry_after_cap_ms);
         }
     }
 
@@ -923,10 +950,31 @@ impl<S: StateStore> DurableGroup<S> {
     /// [`QuarantineReason::LeaseExpired`] in the same transaction as the cursor.
     pub fn tick(&mut self, now: Instant) -> StoreResult<usize> {
         let outcome = self.engine.tick_outcome(now)?;
+        self.stat_retries = self.stat_retries.saturating_add(outcome.requeued as u64);
+        self.stat_expiries = self
+            .stat_expiries
+            .saturating_add(outcome.quarantine.len() as u64);
         if !outcome.quarantine.is_empty() {
             self.persist_lease_expired(&outcome.quarantine)?;
         }
         Ok(outcome.requeued)
+    }
+
+    /// Retries and lease expiries accumulated since the previous call.
+    pub fn take_delivery_stats(&mut self) -> (u64, u64) {
+        let stats = (self.stat_retries, self.stat_expiries);
+        self.stat_retries = 0;
+        self.stat_expiries = 0;
+        stats
+    }
+
+    /// See [`GroupEngine::renew_lease`].
+    pub fn renew_lease(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> CoreResult<RenewOutcome> {
+        self.engine.renew_lease(batch_id, attempt_id)
     }
 
     fn persist_lease_expired(&mut self, rows: &[(Vec<OrderingValue>, u32)]) -> StoreResult<()> {
@@ -942,6 +990,7 @@ impl<S: StateStore> DurableGroup<S> {
                     attempts: *attempts,
                     quarantined_at_ms: now_ms,
                     note: None,
+                    history: self.engine.take_attempt_history(ordering),
                 });
                 ledger.push(IdentityLedgerEntry {
                     identity_json,

@@ -93,6 +93,13 @@ struct Inner {
     late_beyond_window: IntCounterVec,
     quota_exhausted: IntCounterVec,
     quarantine_entries: IntGaugeVec,
+    reconcile_lag: IntGaugeVec,
+    reconcile_scans: IntCounterVec,
+    retries: IntCounterVec,
+    lease_expiries: IntCounterVec,
+    stale_attempts: IntCounterVec,
+    ledger_entries: IntGaugeVec,
+    late_band_delta: IntCounterVec,
     contract_failures: IntCounterVec,
     contract_validation_failures: IntCounterVec,
     run_completions: IntCounterVec,
@@ -226,6 +233,41 @@ impl Observe {
             "Times a group reached its reconcile ledger quota",
             &["group_id"],
         );
+        let reconcile_lag = gauge_vec(
+            "diavasi_group_reconcile_lag",
+            "Keys the frontier has moved past the last completed reconcile window",
+            &["group_id", "adapter"],
+        );
+        let reconcile_scans = counter_vec(
+            "diavasi_group_reconcile_scans_total",
+            "Reconcile pages applied",
+            &["group_id", "adapter"],
+        );
+        let retries = counter_vec(
+            "diavasi_group_retries_total",
+            "Batches requeued after a nack or a lease timeout",
+            &["group_id", "adapter"],
+        );
+        let lease_expiries = counter_vec(
+            "diavasi_group_lease_expiries_total",
+            "Leases that exhausted max_delivery_attempts",
+            &["group_id", "adapter"],
+        );
+        let stale_attempts = counter_vec(
+            "diavasi_group_stale_attempts_total",
+            "Nacks and lease renewals whose attempt id did not match",
+            &["group_id", "adapter"],
+        );
+        let ledger_entries = gauge_vec(
+            "diavasi_group_ledger_entries",
+            "Identity ledger rows for a group",
+            &["group_id", "adapter"],
+        );
+        let late_band_delta = counter_vec(
+            "diavasi_group_late_band_delta_total",
+            "Rows that appeared in a watched band after its baseline count",
+            &["group_id", "adapter"],
+        );
         let quarantine_entries = gauge_vec(
             "diavasi_group_quarantine_entries",
             "Durable quarantine rows for a group",
@@ -254,6 +296,13 @@ impl Observe {
             late_beyond_window.clone().boxed(),
             quota_exhausted.clone().boxed(),
             quarantine_entries.clone().boxed(),
+            reconcile_lag.clone().boxed(),
+            reconcile_scans.clone().boxed(),
+            retries.clone().boxed(),
+            lease_expiries.clone().boxed(),
+            stale_attempts.clone().boxed(),
+            ledger_entries.clone().boxed(),
+            late_band_delta.clone().boxed(),
             contract_failures.clone().boxed(),
             contract_validation_failures.clone().boxed(),
             run_completions.clone().boxed(),
@@ -287,6 +336,13 @@ impl Observe {
                 late_beyond_window,
                 quota_exhausted,
                 quarantine_entries,
+                reconcile_lag,
+                reconcile_scans,
+                retries,
+                lease_expiries,
+                stale_attempts,
+                ledger_entries,
+                late_band_delta,
                 contract_failures,
                 contract_validation_failures,
                 run_completions,
@@ -404,6 +460,68 @@ impl Observe {
         }
     }
 
+    /// A nack or renew named an attempt that is no longer current.
+    pub fn record_stale_attempt(&self, group: &str, adapter: &str) {
+        self.inner
+            .stale_attempts
+            .with_label_values(&[group, adapter])
+            .inc();
+    }
+
+    /// One reconcile page was applied.
+    pub fn record_reconcile_scan(&self, group: &str, adapter: &str) {
+        self.inner
+            .reconcile_scans
+            .with_label_values(&[group, adapter])
+            .inc();
+    }
+
+    /// Batches sent back for another delivery.
+    pub fn record_retries(&self, group: &str, adapter: &str, n: u64) {
+        if n > 0 {
+            self.inner
+                .retries
+                .with_label_values(&[group, adapter])
+                .inc_by(n);
+        }
+    }
+
+    /// Leases that reached the attempt cap.
+    pub fn record_lease_expiries(&self, group: &str, adapter: &str, n: u64) {
+        if n > 0 {
+            self.inner
+                .lease_expiries
+                .with_label_values(&[group, adapter])
+                .inc_by(n);
+        }
+    }
+
+    /// Frontier minus the last completed window high key, for a single integer key.
+    pub fn set_reconcile_lag(&self, group: &str, adapter: &str, lag: u64) {
+        self.inner
+            .reconcile_lag
+            .with_label_values(&[group, adapter])
+            .set(lag as i64);
+    }
+
+    /// Identity ledger size.
+    pub fn set_ledger_entries(&self, group: &str, adapter: &str, n: u64) {
+        self.inner
+            .ledger_entries
+            .with_label_values(&[group, adapter])
+            .set(n as i64);
+    }
+
+    /// Positive recount of a band that has left the window.
+    pub fn record_late_band_delta(&self, group: &str, adapter: &str, n: u64) {
+        if n > 0 {
+            self.inner
+                .late_band_delta
+                .with_label_values(&[group, adapter])
+                .inc_by(n);
+        }
+    }
+
     /// The ledger quota stopped further reconcile scheduling.
     pub fn record_quota_exhausted(&self, group: &str) {
         self.inner.quota_exhausted.with_label_values(&[group]).inc();
@@ -497,6 +615,20 @@ impl Observe {
             let _ = vec.remove_label_values(&[group, adapter]);
         }
         let _ = inner.checkpoint_latency.remove_label_values(&[group]);
+        for vec in [
+            &inner.reconcile_scans,
+            &inner.retries,
+            &inner.lease_expiries,
+            &inner.stale_attempts,
+            &inner.late_band_delta,
+        ] {
+            let _ = vec.remove_label_values(&[group, adapter]);
+        }
+        for vec in [&inner.reconcile_lag, &inner.ledger_entries] {
+            let _ = vec.remove_label_values(&[group, adapter]);
+        }
+        let _ = inner.quarantine_entries.remove_label_values(&[group]);
+        let _ = inner.quota_exhausted.remove_label_values(&[group]);
     }
 
     /// Replace gauge series with `samples` and encode the registry as Prometheus text.

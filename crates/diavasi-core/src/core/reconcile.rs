@@ -56,6 +56,14 @@ pub struct ReconcilePolicy {
     /// What to do when the ledger reaches `ledger_quota`. Not part of the run fingerprint.
     #[serde(default, skip_serializing_if = "is_report_quota")]
     pub on_quota: OnQuota,
+    /// Cap, in milliseconds, for a client `retry_after` hint. Zero uses `retry_backoff_max_ms`.
+    /// Not part of the run fingerprint.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_after_cap_ms: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Action when the identity ledger reaches its quota.
@@ -123,6 +131,7 @@ impl Default for ReconcilePolicy {
             late_watch_epochs: default_late_watch_epochs(),
             domain: None,
             on_quota: OnQuota::Report,
+            retry_after_cap_ms: 0,
         }
     }
 }
@@ -262,9 +271,40 @@ pub struct QuarantineEntry {
     pub attempts: u32,
     /// Unix millis when quarantined.
     pub quarantined_at_ms: u64,
-    /// Optional human note (operator / system).
+    /// Optional human note (operator / system). A reason code, not a payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Attempts that led here, newest last, capped at `max_delivery_attempts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<AttemptNote>,
+}
+
+/// One delivery attempt recorded on a quarantine row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptNote {
+    /// Attempt id of the lease this note belongs to.
+    pub attempt_id: u64,
+    /// What the attempt did.
+    pub outcome: AttemptOutcome,
+    /// Wall time, milliseconds since the unix epoch.
+    pub at_ms: u64,
+    /// Reason code when the client sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Outcome stored in [`AttemptNote`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptOutcome {
+    /// The client asked for a retry with the group's backoff.
+    Retryable,
+    /// The client asked to quarantine.
+    Poison,
+    /// The client asked to wait for a delay it supplied.
+    RetryAfter,
+    /// The soft lease timed out.
+    LeaseExpired,
 }
 
 /// One redrive of a quarantined identity.
@@ -280,6 +320,22 @@ pub struct RedriveAuditEntry {
     pub actor: String,
     /// `scheduled` when the identity was queued, `dry_run` when nothing was written.
     pub result: String,
+}
+
+/// How far `later` sits after `earlier` for a single integer key.
+///
+/// Returns `None` when either value is not one `u64` or one `i64`.
+pub fn ordering_distance(later: &OrderingValue, earlier: &OrderingValue) -> Option<u64> {
+    use super::ordering::OrderingAtom;
+    match (later.atoms(), earlier.atoms()) {
+        ([OrderingAtom::U64(later)], [OrderingAtom::U64(earlier)]) => {
+            Some(later.saturating_sub(*earlier))
+        }
+        ([OrderingAtom::I64(later)], [OrderingAtom::I64(earlier)]) => {
+            Some(u64::try_from(later.saturating_sub(*earlier)).unwrap_or(0))
+        }
+        _ => None,
+    }
 }
 
 /// Encode an ordering value as a stable ledger key.

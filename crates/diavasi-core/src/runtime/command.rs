@@ -69,8 +69,19 @@ pub enum RuntimeCommand {
         poison: bool,
         /// Optional reason code.
         reason: String,
+        /// Client delay hint. `None` uses the group's backoff.
+        retry_after_ms: Option<u64>,
         /// Receives the result.
         reply: oneshot::Sender<RuntimeResult<()>>,
+    },
+    /// Extend the soft lease on a batch.
+    Renew {
+        /// The batch to keep.
+        batch_id: BatchId,
+        /// Optional attempt id for fencing.
+        attempt_id: Option<u64>,
+        /// Receives whether the lease was extended.
+        reply: oneshot::Sender<RuntimeResult<crate::core::RenewOutcome>>,
     },
     /// Start or continue a reconcile scan page.
     ReconcileTick,

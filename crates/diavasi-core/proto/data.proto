@@ -28,7 +28,7 @@ message Envelope {
     RecordBatch record_batch = 6;
     // Client: the batch is processed.
     Ack ack = 7;
-    // Reserved. Clients must not send this; the server rejects it.
+    // Client: refuse a batch. Requeue, delay, or quarantine.
     Nack nack = 8;
     // Both: keeps an idle stream alive. The client answers the server's.
     Heartbeat heartbeat = 9;
@@ -38,6 +38,8 @@ message Envelope {
     ErrorMessage error = 11;
     // Client: leave the group. Unacked batches return for redelivery.
     Leave leave = 12;
+    // Client: extend the soft lease on a batch still in flight.
+    Renew renew = 13;
   }
 }
 
@@ -113,6 +115,31 @@ message Nack {
   // Optional reason code. At most 64 bytes matching [a-z0-9_.-]. Empty is allowed.
   // Anything else is rejected. This is not a place for payloads or free text.
   string reason = 4;
+  // How to treat this refusal. Unspecified keeps `poison`: false retries, true quarantines.
+  NackClass class = 5;
+  // Delay hint in milliseconds when `class` is NACK_CLASS_RETRY_AFTER.
+  // The server caps it at the group's retry_after_cap_ms, or retry_backoff_max_ms when that cap is 0.
+  uint64 retry_after_ms = 6;
+}
+
+// How a NACK should be retried. `poison: true` still quarantines, whatever this says.
+enum NackClass {
+  // Use the `poison` flag: false retries, true quarantines.
+  NACK_CLASS_UNSPECIFIED = 0;
+  // Requeue with the group's backoff.
+  NACK_CLASS_RETRYABLE = 1;
+  // Quarantine this identity.
+  NACK_CLASS_POISON = 2;
+  // Requeue after `retry_after_ms`, capped by the group.
+  NACK_CLASS_RETRY_AFTER = 3;
+}
+
+// Client: extend the soft lease for a batch this stream still holds.
+message Renew {
+  // The batch to keep.
+  uint64 batch_id = 1;
+  // Must match the current attempt. A mismatch does not extend the lease.
+  uint64 attempt_id = 2;
 }
 
 // Keeps the stream alive. The server sends one every 5 seconds and closes a

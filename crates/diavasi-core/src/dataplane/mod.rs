@@ -123,6 +123,34 @@ pub fn nack(batch_id: u64) -> Envelope {
             attempt_id: 0,
             poison: false,
             reason: String::new(),
+            class: pb::NackClass::Unspecified as i32,
+            retry_after_ms: 0,
+        })),
+    }
+}
+
+/// Ask the server to wait `retry_after_ms` before redelivering `batch_id`.
+pub fn nack_retry_after(batch_id: u64, attempt_id: u64, retry_after_ms: u64) -> Envelope {
+    Envelope {
+        version: PROTOCOL_VERSION,
+        body: Some(Body::Nack(pb::Nack {
+            batch_id,
+            attempt_id,
+            poison: false,
+            reason: String::new(),
+            class: pb::NackClass::RetryAfter as i32,
+            retry_after_ms,
+        })),
+    }
+}
+
+/// Extend the soft lease on `batch_id`. A mismatched `attempt_id` does not extend it.
+pub fn renew(batch_id: u64, attempt_id: u64) -> Envelope {
+    Envelope {
+        version: PROTOCOL_VERSION,
+        body: Some(Body::Renew(pb::Renew {
+            batch_id,
+            attempt_id,
         })),
     }
 }
@@ -136,6 +164,8 @@ pub fn nack_poison(batch_id: u64, attempt_id: u64, reason: impl Into<String>) ->
             attempt_id,
             poison: true,
             reason: reason.into(),
+            class: pb::NackClass::Poison as i32,
+            retry_after_ms: 0,
         })),
     }
 }

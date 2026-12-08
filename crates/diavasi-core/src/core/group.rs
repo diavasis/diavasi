@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use super::reconcile::ReconcilePolicy;
-use super::reconcile::retry_delay_ms;
+use super::reconcile::{AttemptNote, AttemptOutcome, ReconcilePolicy, retry_delay_ms};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +18,13 @@ use super::lifecycle::GroupLifecycle;
 use super::ordering::{LogicalCursor, OrderingValue, is_after};
 use super::record::{Batch, Record};
 use super::source::SyntheticSource;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Largest payload total in one batch: the 4 MiB default decode limit of gRPC
 /// clients, less room for framing. A batch holds at least one record even
@@ -87,6 +93,15 @@ pub struct GroupSnapshot {
     pub committed_cursor: LogicalCursor,
     /// The id the next assigned batch gets.
     pub next_batch_id: u64,
+}
+
+/// Result of [`GroupEngine::renew_lease`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewOutcome {
+    /// `assigned_at` moved to now. The same batch id and attempt id stay leased.
+    Extended,
+    /// The batch is not in flight, or the attempt id does not match.
+    Stale,
 }
 
 /// What [`GroupEngine::tick`] did with timed-out leases.
@@ -161,6 +176,11 @@ pub struct GroupEngine {
     lease_epoch: u64,
     /// Jitter for retry delays. Seeded so tests can reproduce a schedule.
     rng: StdRng,
+    /// Cap for a client retry-after hint. Zero means use `retry_backoff_max_ms`.
+    retry_after_cap_ms: u64,
+    /// Per-identity attempt notes, kept until ack or quarantine. Capped at
+    /// `max_delivery_attempts`.
+    attempt_history: HashMap<OrderingValue, VecDeque<AttemptNote>>,
 }
 
 impl GroupEngine {
@@ -196,6 +216,8 @@ impl GroupEngine {
             delayed: VecDeque::new(),
             lease_epoch: 0,
             rng: StdRng::from_entropy(),
+            retry_after_cap_ms: 0,
+            attempt_history: HashMap::new(),
         })
     }
 
@@ -203,6 +225,11 @@ impl GroupEngine {
     /// attempt ids as the plain counter, which unit tests rely on.
     pub fn set_lease_epoch(&mut self, epoch: u64) {
         self.lease_epoch = epoch;
+    }
+
+    /// Cap a client `retry_after` hint. Zero uses `retry_backoff_max_ms`.
+    pub fn set_retry_after_cap(&mut self, cap_ms: u64) {
+        self.retry_after_cap_ms = cap_ms;
     }
 
     /// Replace the retry RNG. Tests pass a fixed seed.
@@ -518,11 +545,28 @@ impl GroupEngine {
         Duration::from_millis(base.saturating_add(jitter).min(self.retry_backoff_max_ms))
     }
 
+    fn delay_for(&mut self, attempts: u32, hint_ms: Option<u64>) -> Duration {
+        let Some(ms) = hint_ms else {
+            return self.retry_after(attempts);
+        };
+        let cap = if self.retry_after_cap_ms == 0 {
+            self.retry_backoff_max_ms
+        } else {
+            self.retry_after_cap_ms.min(self.retry_backoff_max_ms)
+        };
+        Duration::from_millis(ms.min(cap))
+    }
+
     /// Queue for backoff, or requeue immediately when delay is zero.
     /// Returns how many assignments entered the buffer now.
     /// A NACK that does not fit stays in `pending_requeue` and is not leased.
-    fn enqueue_delayed(&mut self, now: Instant, assignment: Assignment) -> usize {
-        let delay = self.retry_after(assignment.delivery_attempts);
+    fn enqueue_delayed(
+        &mut self,
+        now: Instant,
+        assignment: Assignment,
+        hint_ms: Option<u64>,
+    ) -> usize {
+        let delay = self.delay_for(assignment.delivery_attempts, hint_ms);
         if delay.is_zero() {
             let (n, leftover) = self.requeue_assignments(vec![assignment]);
             self.park(leftover);
@@ -669,6 +713,7 @@ impl GroupEngine {
         let mut forward = Vec::new();
         for record in assignment.records {
             self.delivery_attempts.remove(&record.ordering);
+            self.attempt_history.remove(&record.ordering);
             if !self.rediscovered.remove(&record.ordering) {
                 forward.push(record.ordering);
             }
@@ -684,6 +729,21 @@ impl GroupEngine {
         attempt_id: Option<u64>,
         poison: bool,
     ) -> CoreResult<NackOutcome> {
+        self.nack_classified(batch_id, attempt_id, poison, "", None)
+    }
+
+    /// Nack with a reason code and an optional client delay hint, in milliseconds.
+    ///
+    /// `retry_after_ms` is capped by [`Self::set_retry_after_cap`]. Poison still
+    /// quarantines and ignores the hint.
+    pub fn nack_classified(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: &str,
+        retry_after_ms: Option<u64>,
+    ) -> CoreResult<NackOutcome> {
         self.ensure_dispatch()?;
         let Some(current) = self.inflight.get(batch_id).map(|a| a.attempt_id) else {
             return Ok(NackOutcome::Stale);
@@ -696,14 +756,53 @@ impl GroupEngine {
         let assignment = self.inflight.take(batch_id).expect("checked");
         let attempts = assignment.delivery_attempts;
         if poison || attempts >= self.max_delivery_attempts {
+            let outcome = if poison {
+                AttemptOutcome::Poison
+            } else {
+                AttemptOutcome::Retryable
+            };
+            self.note_assignment(&assignment, outcome, reason);
             let (orderings, attempts) = self.quarantine_assignment(assignment);
             return Ok(NackOutcome::Quarantine {
                 attempts,
                 orderings,
             });
         }
-        self.enqueue_delayed(Instant::now(), assignment);
+        let outcome = if retry_after_ms.is_some() {
+            AttemptOutcome::RetryAfter
+        } else {
+            AttemptOutcome::Retryable
+        };
+        self.note_assignment(&assignment, outcome, reason);
+        self.enqueue_delayed(Instant::now(), assignment, retry_after_ms);
         Ok(NackOutcome::Requeued { attempts })
+    }
+
+    /// Extend the soft lease. A mismatched attempt id leaves `assigned_at` alone.
+    pub fn renew_lease(
+        &mut self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> CoreResult<RenewOutcome> {
+        self.ensure_dispatch()?;
+        let Some(assignment) = self.inflight.get_mut(batch_id) else {
+            return Ok(RenewOutcome::Stale);
+        };
+        if let Some(want) = attempt_id {
+            if want != 0 && want != assignment.attempt_id {
+                return Ok(RenewOutcome::Stale);
+            }
+        }
+        assignment.assigned_at = Instant::now();
+        Ok(RenewOutcome::Extended)
+    }
+
+    /// Attempt notes for an identity, removed from the engine. Empty when none were recorded.
+    pub fn take_attempt_history(&mut self, ordering: &OrderingValue) -> Vec<AttemptNote> {
+        self.attempt_history
+            .remove(ordering)
+            .map(|notes| notes.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Ordering keys currently held for a batch (for quarantine persistence).
@@ -732,9 +831,11 @@ impl GroupEngine {
         let mut quarantine = Vec::new();
         for assignment in timed_out {
             if assignment.delivery_attempts >= self.max_delivery_attempts {
+                self.note_assignment(&assignment, AttemptOutcome::LeaseExpired, "");
                 quarantine.push(self.quarantine_assignment(assignment));
                 continue;
             }
+            self.note_assignment(&assignment, AttemptOutcome::Retryable, "");
             let delay = self.retry_after(assignment.delivery_attempts);
             if !delay.is_zero() {
                 self.delayed.push_back((now + delay, assignment));
@@ -776,6 +877,36 @@ impl GroupEngine {
         }
         self.commit.complete(forward);
         (orderings, attempts)
+    }
+
+    fn note_assignment(&mut self, assignment: &Assignment, outcome: AttemptOutcome, reason: &str) {
+        for record in &assignment.records {
+            self.note_one(&record.ordering, assignment.attempt_id, outcome, reason);
+        }
+    }
+
+    fn note_one(
+        &mut self,
+        ordering: &OrderingValue,
+        attempt_id: u64,
+        outcome: AttemptOutcome,
+        reason: &str,
+    ) {
+        let notes = self.attempt_history.entry(ordering.clone()).or_default();
+        notes.push_back(AttemptNote {
+            attempt_id,
+            outcome,
+            at_ms: unix_ms(),
+            reason: if reason.is_empty() {
+                None
+            } else {
+                Some(reason.to_string())
+            },
+        });
+        let cap = self.max_delivery_attempts.max(1) as usize;
+        while notes.len() > cap {
+            notes.pop_front();
+        }
     }
 
     /// Place assignments back in the buffer. Returns how many fit and the
@@ -1304,6 +1435,80 @@ mod tests {
             engine.committed_cursor(),
             &Some(batch.records[0].ordering.clone())
         );
+    }
+
+    #[test]
+    fn renew_extends_the_lease_and_a_stale_attempt_does_not() {
+        let mut engine = GroupEngine::new(cfg(2, 10, 1)).unwrap();
+        engine.config.batch_timeout = Duration::from_millis(100);
+        engine.set_retry_backoff(0, 0);
+        engine.start().unwrap();
+        let c = ConsumerId::new("c1").unwrap();
+        engine.join_consumer(c.clone()).unwrap();
+        engine.poll_fetch().unwrap();
+        let first = engine.assign_batch(&c).unwrap();
+        assert_eq!(
+            engine
+                .renew_lease(first.id, Some(first.attempt_id.wrapping_add(1)))
+                .unwrap(),
+            RenewOutcome::Stale
+        );
+        let expired = engine
+            .tick(Instant::now() + Duration::from_millis(150))
+            .unwrap();
+        assert_eq!(expired, 1, "a stale renew must not push the deadline out");
+        let second = engine.assign_batch(&c).unwrap();
+        assert_eq!(
+            engine
+                .renew_lease(second.id, Some(second.attempt_id))
+                .unwrap(),
+            RenewOutcome::Extended
+        );
+        assert_eq!(
+            engine
+                .tick(Instant::now() + Duration::from_millis(40))
+                .unwrap(),
+            0
+        );
+        assert_eq!(engine.inflight_len(), 1);
+        assert_eq!(
+            engine
+                .tick(Instant::now() + Duration::from_millis(200))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn retry_after_hint_is_capped() {
+        let mut engine = GroupEngine::new(cfg(1, 10, 1)).unwrap();
+        engine.set_max_delivery_attempts(4);
+        engine.set_retry_backoff(0, 1_000);
+        engine.set_retry_after_cap(200);
+        engine.start().unwrap();
+        let c = ConsumerId::new("c1").unwrap();
+        engine.join_consumer(c.clone()).unwrap();
+        engine.poll_fetch().unwrap();
+        let batch = engine.assign_batch(&c).unwrap();
+        let outcome = engine
+            .nack_classified(batch.id, None, false, "busy", Some(5_000))
+            .unwrap();
+        assert!(matches!(outcome, NackOutcome::Requeued { .. }));
+        assert!(engine.assign_batch(&c).is_err());
+        assert_eq!(
+            engine
+                .tick(Instant::now() + Duration::from_millis(50))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine
+                .tick(Instant::now() + Duration::from_millis(250))
+                .unwrap(),
+            1
+        );
+        let again = engine.assign_batch(&c).unwrap();
+        assert_eq!(again.records[0].ordering, batch.records[0].ordering);
     }
 
     #[test]

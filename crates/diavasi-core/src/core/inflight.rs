@@ -75,6 +75,11 @@ impl InFlightTracker {
         self.by_batch.get(&batch_id)
     }
 
+    /// The assignment for `batch_id`, mutable. Used to extend a lease.
+    pub fn get_mut(&mut self, batch_id: BatchId) -> Option<&mut Assignment> {
+        self.by_batch.get_mut(&batch_id)
+    }
+
     /// All assignments currently in flight.
     pub fn assignments(&self) -> impl Iterator<Item = &Assignment> {
         self.by_batch.values()
