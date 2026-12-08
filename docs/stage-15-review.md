@@ -21,6 +21,8 @@ Postgres `tests::late_visibility_outside_window_not_discovered` then passed 20 c
 
 The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85` on `cargo llvm-cov report`, matching `check.sh`. That job was not executed on GitHub from this machine.
 
+`DATABASE_URL=postgres://diavasi:diavasi@127.0.0.1:5433/diavasi ./scripts/stage-15-tutorial.sh` passed on 2026-12-08, exit 0, in about 3 minutes 19 seconds including the debug build. The script printed `stage 15 tutorial ok (late_beyond_window=1, cursor 21 -> 21)`. The integration job in `.github/workflows/ci.yml` runs that script after the stage 7 smoke. That job was not executed on GitHub from this machine.
+
 ## Delivered
 
 - Reconciled mode for a single integer key or a `timestamptz` column. Synthetic groups use the same integer lookback. Composite, text, bytea, and uuid order keys are rejected at create.
@@ -43,7 +45,6 @@ The coverage job in `.github/workflows/ci.yml` now passes `--fail-under-lines 85
 - The ack path still reads the ledger once per record. The writes are batched with the checkpoint.
 - `IdentityLedgerState::Delivering` is unused. `SourceMissing` is written when a reconcile page walks past a ledger identity and does not return it. That count is evidence. It does not quarantine the row.
 - [docs/bench/stage-15.md](bench/stage-15.md) is a measurement plan. No p99 or amplification number was measured.
-- [The stage 15 tutorial](tutorials/stage-15-reconciliation-and-recovery.md) matches the CLI and HTTP API and has not been executed against a live Postgres, and it is not a CI script.
 - SDK packages have no NACK helper. Java and C# were not run. Git history was not rewritten.
 
 ## Intentionally out of this release

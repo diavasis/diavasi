@@ -9,6 +9,7 @@
 - APIs: `POST /v1/groups/{id}/reconcile`, `GET .../quarantine`, `POST .../quarantine/redrive`. Diagnostics expose quarantine, ledger, and epoch fields. The CLI mirrors them.
 - Metrics: rediscoveries, late-beyond-window, late band delta, reconcile lag, scans, retries, lease expiries, stale attempts, ledger size, quarantine gauge, and ledger-quota exhaustion.
 - Docs: ADR 0015, stage-15 tutorial, article *Reliable delivery is not reliable discovery*. The stage-15 bench note is a measurement plan. The release is in review, not tagged.
+- CLI: `group create --scan-interval-ms` sets the reconcile scan period (default 5000, minimum 100). `./scripts/stage-15-tutorial.sh` runs the stage-15 walkthrough against `DATABASE_URL`.
 
 ### Rust API
 

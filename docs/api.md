@@ -166,7 +166,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' \
 
 Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`, `dropped_bands`, `source_missing`, and `reconcile_state` (`active` or `quota_exhausted`) when present. `source_missing` counts ledger identities a reconcile page walked past and did not return. It is not a quarantine reason.
 
-CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]' --dry-run`.
+CLI: `diavasi group create --consumption-mode reconciled --lookback-keys 2 --scan-interval-ms 200`, `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]' --dry-run`. `--scan-interval-ms` is the reconcile scan period. Omitting it leaves the default of 5000. The minimum is 100.
 
 ## Store backup
 

@@ -118,6 +118,11 @@ jobs:
         run: >
           cargo run -p diavasi-bench --bin diavasi-e2e-bench --
           --smoke --output /tmp/stage-07-smoke.jsonl
+      - name: stage 15 tutorial
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          ./scripts/stage-15-tutorial.sh
 
   coverage:
     runs-on: ubuntu-latest

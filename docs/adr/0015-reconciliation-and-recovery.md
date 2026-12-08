@@ -32,7 +32,7 @@ Lateness is measured in the **validated order-key domain**, not wall clock. Inte
 
 - **Identity** is the ordering atoms (the record key), not a payload hash.
 - v0.15 supports **immutable insert discovery** only.
-- A row that disappears between scans is not recorded. `SourceMissing` exists on the ledger enum and is not written. Deleting a row after it was acknowledged is normal and is not a quarantine trigger. A create and a delete between two scans can be missed entirely.
+- A ledger identity that a completed page walks past and does not return is marked `SourceMissing`. That count is evidence. It does not quarantine the row. Deleting a row after it was acknowledged is normal. A row created and deleted between two scans, never written to the ledger, can still be missed. Deletes in a watched band can hide inserts.
 
 ### First adapter
 

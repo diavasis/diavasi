@@ -42,7 +42,7 @@ A timestamp key uses `lookback_ms`, converted to microseconds, instead of a key 
 
 - A row outside the watched bands is not delivered.
 - Deletes in a band can hide inserts, because only a higher recount is reported.
-- A row created and deleted between two scans can be missed. The `SourceMissing` ledger state is not written.
+- A row created and deleted between two scans can be missed if it never reached the ledger. A ledger identity that a completed page walks past and does not return is marked `SourceMissing`. That is evidence, not a quarantine trigger.
 - Delivery is at least once. The worker needs its own idempotency key:
 
 ```sql

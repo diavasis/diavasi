@@ -456,6 +456,10 @@ impl GroupEngine {
                 self.fetched_cursor = Some(record.ordering.clone());
                 continue;
             }
+            if self.open.contains(&record.ordering) {
+                self.claim_open_forward(record.ordering);
+                continue;
+            }
             if !self.buffer.can_accept(&record) {
                 break;
             }
@@ -488,6 +492,10 @@ impl GroupEngine {
                 self.fetched_cursor = Some(record.ordering.clone());
                 continue;
             }
+            if self.open.contains(&record.ordering) {
+                self.claim_open_forward(record.ordering);
+                continue;
+            }
             if !self.buffer.can_accept(&record) {
                 break;
             }
@@ -498,6 +506,20 @@ impl GroupEngine {
             fetched += 1;
         }
         Ok(fetched)
+    }
+
+    /// The forward read reached a key that is already buffered or inflight.
+    ///
+    /// Do not enqueue a second copy. If that copy was scheduled as
+    /// rediscovery before this read, it is the forward delivery: drop the
+    /// rediscovery mark and record it for the commit tracker. Leaving the
+    /// mark on would make the ack ignore the key, and the cursor could then
+    /// advance past it.
+    fn claim_open_forward(&mut self, ordering: OrderingValue) {
+        self.fetched_cursor = Some(ordering.clone());
+        if self.rediscovered.remove(&ordering) {
+            self.commit.note_delivered(std::iter::once(ordering));
+        }
     }
 
     /// Schedule rediscovered records without advancing the forward frontier.
@@ -1629,6 +1651,41 @@ mod tests {
         );
         let again = engine.assign_batch(&c).unwrap();
         assert_eq!(again.records[0].ordering, batch.records[0].ordering);
+    }
+
+    #[test]
+    fn rediscovery_before_the_forward_read_still_commits() {
+        let mut engine = GroupEngine::new(cfg(4, 8, 3)).unwrap();
+        engine.start().unwrap();
+        let consumer = ConsumerId::new("c0").unwrap();
+        engine.join_consumer(consumer.clone()).unwrap();
+        engine
+            .ingest_rediscovery(vec![Record {
+                ordering: OrderingValue::single_u64(5),
+                payload: bytes::Bytes::from_static(b"z"),
+            }])
+            .unwrap();
+        let behind = engine
+            .synthetic_record(&OrderingValue::single_u64(1))
+            .unwrap();
+        engine.ingest_rediscovery(vec![behind]).unwrap();
+        engine.poll_fetch().unwrap();
+        let mut saw_one = false;
+        for _ in 0..8 {
+            let Ok(batch) = engine.assign_batch(&consumer) else {
+                continue;
+            };
+            saw_one |= batch
+                .records
+                .iter()
+                .any(|record| record.ordering == OrderingValue::single_u64(1));
+            engine.ack(batch.id).unwrap();
+        }
+        assert!(saw_one, "forward key 1 was not delivered");
+        assert_eq!(
+            engine.committed_cursor(),
+            &Some(OrderingValue::single_u64(4))
+        );
     }
 
     #[test]

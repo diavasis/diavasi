@@ -261,6 +261,10 @@ enum GroupCmd {
         /// Lookback keys for reconciled mode.
         #[arg(long)]
         lookback_keys: Option<u64>,
+        /// How often a reconciled group scans, in milliseconds. At least 100.
+        /// The default is 5000 when this flag is omitted.
+        #[arg(long)]
+        scan_interval_ms: Option<u64>,
     },
     List,
     Show {
@@ -542,6 +546,7 @@ impl Client {
                 source_json,
                 consumption_mode,
                 lookback_keys,
+                scan_interval_ms,
             }) => {
                 let source_spec = match source_json {
                     Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw).map_err(
@@ -553,10 +558,18 @@ impl Client {
                     None => None,
                 };
                 let consumption_mode = consumption_mode.map(ConsumptionModeArg::to_core);
-                let reconcile = lookback_keys.map(|n| diavasi::core::ReconcilePolicy {
-                    lookback_keys: n,
-                    ..Default::default()
-                });
+                let reconcile = if lookback_keys.is_some() || scan_interval_ms.is_some() {
+                    let mut policy = diavasi::core::ReconcilePolicy::default();
+                    if let Some(n) = lookback_keys {
+                        policy.lookback_keys = n;
+                    }
+                    if let Some(ms) = scan_interval_ms {
+                        policy.scan_interval_ms = ms;
+                    }
+                    Some(policy)
+                } else {
+                    None
+                };
                 // Adapter groups take neither synthetic field; the server
                 // rejects non-zero values for them.
                 let synthetic = connection_id.is_none();

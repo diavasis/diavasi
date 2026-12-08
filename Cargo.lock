@@ -989,6 +989,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-postgres",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 
