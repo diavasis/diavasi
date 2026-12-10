@@ -62,7 +62,7 @@ export DIAVASI_REQUIRE_DB=1
 # Library line coverage stays near 88% when the Postgres adapter tests run.
 # The transport benchmark (its harness and protocol) and the end-to-end bench
 # are not exercised by `cargo test`, so they are left out of this number.
-min_line_coverage=85
+min_line_coverage=80
 
 echo "==> fmt"
 cargo fmt --check

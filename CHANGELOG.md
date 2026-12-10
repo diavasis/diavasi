@@ -14,7 +14,7 @@ Prepared. Not tagged.
 - A finite group does not fetch until a consumer has joined. The group would otherwise drain on an empty first page and then refuse the join. Diagnostics report `waiting_for_consumer` while that wait holds. Group GET does not.
 - The S3 client is `object_store` 0.14.2. That closes the `quick-xml` advisories pinned by 0.11.2. Credential environment variables are an allowlist. `AWS_ENDPOINT` is not one of them. An empty connection secret is accepted for `s3` and `file` and rejected for every other kind.
 - A file walk keeps its directory iterator across pages and checks the file type again before emitting a path, so a symlink swapped in between pages is not delivered.
-- `scripts/check.sh` requires 85% line coverage on `diavasi-adapter-object` as well as on the workspace.
+- `scripts/check.sh` requires 80% line coverage on `diavasi-adapter-object` as well as on the workspace.
 - `diavasi-object-bench` reads a one-million-entry JSONL manifest and lists an in-memory bucket. It is not part of `check.sh`.
 
 ### Rust API

@@ -28,7 +28,13 @@ cleanup() {
   if [[ "$status" -ne 0 ]]; then
     echo "stage16 failed; leaving $ROOT" >&2
   else
-    rm -rf "$ROOT"
+    # Prefer a plain host delete. If MinIO left root-owned files under ROOT
+    # (older script revisions bind-mounted HOME onto the host), wipe via Docker.
+    if ! rm -rf "$ROOT" 2>/dev/null; then
+      docker run --rm -v "$ROOT:/wipe" alpine:3.20 \
+        sh -c 'rm -rf /wipe/* /wipe/.[!.]* /wipe/..?*' >/dev/null 2>&1 || true
+      rmdir "$ROOT" 2>/dev/null || true
+    fi
   fi
 }
 trap cleanup EXIT
@@ -44,16 +50,15 @@ EOF
 openssl x509 -req -in "$ROOT/server.csr" -CA "$ROOT/ca.crt" -CAkey "$ROOT/ca.key" -CAcreateserial -out "$ROOT/certs/public.crt" -days 2 -extfile "$ROOT/san.cnf" >/dev/null 2>&1
 
 chmod a+r "$ROOT/certs/private.key" "$ROOT/certs/public.crt"
-mkdir -p "$ROOT/minio-home"
-chmod a+rwx "$ROOT/minio-home"
 echo "==> minio"
+# Keep MinIO HOME inside the container so it cannot leave root-owned files on
+# the host temp dir. Only the TLS material is bind-mounted read-only.
 docker run -d --name "$MINIO_NAME" \
   -p "127.0.0.1:${MINIO_PORT}:9000" \
   -e MINIO_ROOT_USER="$ACCESS" \
   -e MINIO_ROOT_PASSWORD="$SECRET" \
-  -e HOME=/minio-home \
-  -v "$ROOT/minio-home:/minio-home" \
-  -v "$ROOT/certs:/minio-home/.minio/certs:ro" \
+  -e HOME=/tmp \
+  -v "$ROOT/certs:/tmp/.minio/certs:ro" \
   cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c server /data >/dev/null
 ready=0
 for _ in $(seq 1 60); do
