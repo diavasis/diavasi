@@ -2,7 +2,7 @@
 
 ## 0.16.0 — Object and file references
 
-In review. Not tagged.
+Prepared. Not tagged.
 
 - Connection kinds `s3` and `file` (`diavasi-adapter-object`). The payload is a `diavasi.object.v1` reference envelope. The server does not download object bodies.
 - Discovery modes: S3 `list`, `manifest`, and `relist`; files `walk`, `manifest`, and `rewalk`. `inventory` is rejected. Lexicographic order is not arrival order: monotonic mode requires `ordering: producer_monotonic` and is reported as operator-asserted. Directory buckets cannot use monotonic mode.
@@ -13,6 +13,9 @@ In review. Not tagged.
 - Group GET and `diavasi group show` include the resolved capabilities and `source_spec.mode`.
 - A finite group does not fetch until a consumer has joined. The group would otherwise drain on an empty first page and then refuse the join. Diagnostics report `waiting_for_consumer` while that wait holds. Group GET does not.
 - The S3 client is `object_store` 0.14.2. That closes the `quick-xml` advisories pinned by 0.11.2. Credential environment variables are an allowlist. `AWS_ENDPOINT` is not one of them. An empty connection secret is accepted for `s3` and `file` and rejected for every other kind.
+- A file walk keeps its directory iterator across pages and checks the file type again before emitting a path, so a symlink swapped in between pages is not delivered.
+- `scripts/check.sh` requires 85% line coverage on `diavasi-adapter-object` as well as on the workspace.
+- `diavasi-object-bench` reads a one-million-entry JSONL manifest and lists an in-memory bucket. It is not part of `check.sh`.
 
 ### Rust API
 
@@ -21,6 +24,7 @@ In review. Not tagged.
 - `SourceOpen` carries `group_id` and an optional `ObjectMetrics` handle.
 - `ReconcileDomain::Snapshot` is the domain for object and file re-scans.
 - `provenance_for` reports object and file monotonic groups as `OperatorAsserted`.
+- `ObjectSource::from_store` and `S3Spec::parse` are public.
 
 ### Upgrade and rollback
 

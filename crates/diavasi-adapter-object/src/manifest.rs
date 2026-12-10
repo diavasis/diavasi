@@ -767,4 +767,49 @@ mod tests {
         let body = br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true,"entries":[{"identity":"a","key":"a","version":"1"}]}"#;
         assert_eq!(keys(body), vec!["a".to_string()]);
     }
+
+    fn finish_err(bytes: &[u8]) -> String {
+        let mut pump = EntryPump::new(false);
+        let mut err = None;
+        for chunk in bytes.chunks(8) {
+            if let Err(message) = pump.push(chunk, 4096) {
+                err = Some(message);
+                break;
+            }
+        }
+        err.unwrap_or_else(|| pump.finish(4096).unwrap_err())
+    }
+
+    #[test]
+    fn a_bad_header_or_a_truncated_object_fails() {
+        let missing = finish_err(br#"{"schema":"diavasi.manifest.v1","sealed":true}"#);
+        assert!(missing.contains("entries"), "{missing}");
+        let unsealed = finish_err(
+            br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":false,"entries":[]}"#,
+        );
+        assert!(unsealed.contains("sealed"), "{unsealed}");
+        let unknown = finish_err(
+            br#"{"schema":"nope","namespace":"docs","manifest_id":"m","sealed":true,"entries":[]}"#,
+        );
+        assert!(unknown.contains("unknown manifest schema"), "{unknown}");
+        let truncated = finish_err(
+            br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true,"entries":[{"identity":"a""#,
+        );
+        assert!(truncated.contains("inside"), "{truncated}");
+        let mut jsonl = EntryPump::new(true);
+        let header = br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true}"#;
+        jsonl.push(header, 1024).unwrap();
+        let line = b"\n{\"identity\":\"a\",\"key\":\"a\",\"version\":\"1\"}\n";
+        let got = jsonl.push(line, 1024).unwrap();
+        assert_eq!(got.len(), 1);
+        jsonl.finish(1024).unwrap();
+        let mut bad = EntryPump::new(true);
+        let err = bad
+            .push(
+                b"{\"schema\":\"diavasi.manifest.v1\",\"sealed\":false}\n",
+                1024,
+            )
+            .unwrap_err();
+        assert!(err.contains("sealed") || err.contains("namespace"), "{err}");
+    }
 }

@@ -32,6 +32,7 @@ pub use envelope::{
 pub use file::{FileSource, read_confined};
 pub use manifest::{MANIFEST_JSON_SCHEMA, MANIFEST_SCHEMA, sha256_hex};
 pub use s3::{ObjectClient, ObjectSource, path_round_trips};
+pub use spec::S3Spec;
 
 use diavasi::core::RecordSource;
 use diavasi::runtime::{SourceFactory, SourceOpen};
@@ -174,5 +175,73 @@ mod tests {
         });
         assert!(FileFactory.capabilities("file", Some(&walk)).monotonic);
         assert!(!FileFactory.capabilities("file", Some(&walk)).sealed);
+    }
+
+    fn connection(kind: &str, config: serde_json::Value) -> diavasi::store::ConnectionRecord {
+        diavasi::store::ConnectionRecord {
+            id: "c".into(),
+            kind: kind.into(),
+            config_json: config,
+            sealed_secret: diavasi::store::SealedSecret {
+                nonce: vec![0; 12],
+                ciphertext: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn factories_open_and_validate_a_file_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        let request = SourceOpen {
+            connection: connection(
+                "file",
+                serde_json::json!({"root": dir.path().to_str().unwrap()}),
+            ),
+            source_spec: serde_json::json!({"root_id": "docs", "mode": "walk"}),
+            secret: Vec::new(),
+            group_id: "g".into(),
+            metrics: None,
+        };
+        FileFactory
+            .validate(SourceOpen {
+                connection: connection(
+                    "file",
+                    serde_json::json!({"root": dir.path().to_str().unwrap()}),
+                ),
+                source_spec: serde_json::json!({"root_id": "docs", "mode": "walk"}),
+                secret: Vec::new(),
+                group_id: String::new(),
+                metrics: None,
+            })
+            .await
+            .unwrap();
+        let mut source = FileFactory.open(request).await.unwrap();
+        let page = source.fetch_after(&None, 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+        let missing = FileFactory.validate(SourceOpen {
+            connection: connection("file", serde_json::json!({"root": "/no/such/diavasi-root"})),
+            source_spec: serde_json::json!({"root_id": "docs", "mode": "walk"}),
+            secret: Vec::new(),
+            group_id: String::new(),
+            metrics: None,
+        });
+        assert!(missing.await.is_err());
+        let bad = S3Factory.open(SourceOpen {
+            connection: connection("s3", serde_json::json!({"region": "us-east-1"})),
+            source_spec: serde_json::json!({"mode": "list"}),
+            secret: Vec::new(),
+            group_id: "g".into(),
+            metrics: None,
+        });
+        assert!(bad.await.is_err());
+        let bad_validate = S3Factory.validate(SourceOpen {
+            connection: connection("s3", serde_json::json!({"region": "us-east-1"})),
+            source_spec: serde_json::json!({"bucket": "b", "mode": "walk"}),
+            secret: Vec::new(),
+            group_id: String::new(),
+            metrics: None,
+        });
+        assert!(bad_validate.await.is_err());
     }
 }

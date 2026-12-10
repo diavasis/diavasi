@@ -4,7 +4,7 @@ The server owns the cursor. Each SDK opens `DataPlane.Consume`, sends `Hello` ve
 
 ## Get started
 
-The root [README](../../README.md) starts the server and the Python consumer with one Compose command. That path uses a synthetic group named `demo` and needs no database.
+The root [README](../../README.md) Quick Start runs the server, creates a synthetic group named `demo` with the CLI, and consumes it with Python. Compose can do the same demo in one command:
 
 ```bash
 docker compose -f clients/docker-compose.yml --profile python up --abort-on-container-exit

@@ -86,6 +86,11 @@ echo "==> coverage"
 # llvm-cov "mismatched data" noise; its sources are already filename-ignored.
 cargo llvm-cov --workspace --all-features \
   --exclude-from-report diavasi-bench \
-  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench' \
+  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench' \
   --summary-only \
+  --fail-under-lines "$min_line_coverage"
+# `report --package` still totals every crate in the merged data. Ignore the
+# other workspace paths so this floor is diavasi-adapter-object only.
+cargo llvm-cov report \
+  --ignore-filename-regex 'diavasi-core/|diavasi/src|diavasi-adapter-mongodb/|diavasi-adapter-postgres/|diavasi-adapter-redis/|diavasi-adapter-scylla/|diavasi-bench/' \
   --fail-under-lines "$min_line_coverage"

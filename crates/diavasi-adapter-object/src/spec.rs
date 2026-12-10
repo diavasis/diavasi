@@ -283,7 +283,12 @@ struct RawSecret {
 }
 
 impl S3Spec {
-    pub(crate) fn parse(value: &serde_json::Value) -> Result<Self, String> {
+    /// Parse a `source_spec` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a field is missing, unknown, or not a valid mode.
+    pub fn parse(value: &serde_json::Value) -> Result<Self, String> {
         let raw: RawS3 = diavasi::runtime::parse_json(value, "source_spec")?;
         let mode = DiscoveryMode::parse("s3", &raw.mode)?;
         if raw.bucket.is_empty() || raw.bucket.contains('/') {

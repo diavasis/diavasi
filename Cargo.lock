@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-mongodb"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-object"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-postgres"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-redis"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-scylla"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1103,14 +1103,19 @@ dependencies = [
 
 [[package]]
 name = "diavasi-bench"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
+ "bytes",
  "clap",
+ "diavasi-adapter-object",
  "diavasi-adapter-postgres",
  "diavasi-core",
+ "object_store",
  "reqwest 0.12.28",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1118,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",

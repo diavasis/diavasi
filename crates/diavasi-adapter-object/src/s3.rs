@@ -131,7 +131,10 @@ impl ObjectSource {
         Ok(())
     }
 
-    pub(crate) fn from_store(
+    /// Build a source on an existing bucket client.
+    ///
+    /// `open` builds that client from a connection. Benches pass an in-memory store here.
+    pub fn from_store(
         store: Arc<dyn ObjectStore>,
         spec: S3Spec,
         source_id: String,
@@ -1592,6 +1595,262 @@ mod tests {
         }
         store
             .delete(&Path::parse(format!("it{}-side", std::process::id())).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_and_reconcile_round_trip_an_in_memory_bucket() {
+        let store = InMemory::new();
+        store
+            .put(
+                &Path::from("docs/a"),
+                bytes::Bytes::from_static(b"a").into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("docs/b"),
+                bytes::Bytes::from_static(b"b").into(),
+            )
+            .await
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": "mem",
+            "prefix": "docs/",
+            "mode": "relist"
+        }))
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(store);
+        let mut source = ObjectSource::from_store(
+            Arc::clone(&store),
+            spec,
+            "s3".into(),
+            None,
+            "g".into(),
+            None,
+        );
+        let page = source.fetch_after(&None, 1).await.unwrap();
+        assert_eq!(page.len(), 1);
+        let hit = source
+            .fetch_exact(&[page[0].ordering.clone()])
+            .await
+            .unwrap();
+        assert_eq!(hit.records.len(), 1);
+        assert!(hit.misses.is_empty());
+        let scan = source.reconcile_scan(&None, &None, &None, 1).await.unwrap();
+        assert_eq!(scan.records.len(), 1);
+        assert!(scan.continuation.is_some());
+        let rest = source
+            .reconcile_scan(&None, &None, &scan.continuation, 10)
+            .await
+            .unwrap();
+        assert!(rest.window_complete);
+        let err = source
+            .reconcile_scan(&Some(page[0].ordering.clone()), &None, &None, 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("key window"), "{err}");
+        store.delete(&Path::from("docs/a")).await.unwrap();
+        store
+            .put(
+                &Path::from("docs/a"),
+                bytes::Bytes::from_static(b"aa").into(),
+            )
+            .await
+            .unwrap();
+        let missed = source
+            .fetch_exact(&[page[0].ordering.clone()])
+            .await
+            .unwrap();
+        assert!(missed.records.is_empty());
+        assert!(matches!(missed.misses[0].1, ExactMissKind::VersionMismatch));
+        store.delete(&Path::from("docs/a")).await.unwrap();
+        let gone = source
+            .fetch_exact(&[page[0].ordering.clone()])
+            .await
+            .unwrap();
+        assert!(matches!(gone.misses[0].1, ExactMissKind::SourceMissing));
+        let list = S3Spec::parse(&serde_json::json!({
+            "bucket": "mem",
+            "prefix": "docs/",
+            "mode": "list"
+        }))
+        .unwrap();
+        let mut listed = ObjectSource::from_store(store, list, "s3".into(), None, "g".into(), None);
+        let err = listed
+            .reconcile_scan(&None, &None, &None, 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("relist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ca_pem_is_read_before_any_request() {
+        let missing = ObjectClient::open(
+            &serde_json::json!({"region": "us-east-1", "ca_pem": "/no/such/ca.pem"}),
+            b"",
+            "bucket",
+        );
+        let err = match missing {
+            Ok(_) => panic!("a missing ca_pem must fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("reading ca_pem"), "{err}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let bad = ObjectClient::open(
+            &serde_json::json!({"region": "us-east-1", "ca_pem": path}),
+            b"",
+            "bucket",
+        );
+        let err = match bad {
+            Ok(_) => panic!("a bad ca_pem must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("parsing ca_pem") || err.contains("builder error"),
+            "{err}"
+        );
+    }
+
+    /// One 503 from a proxy in front of MinIO, then the retried list.
+    /// Skipped unless `MINIO_ENDPOINT` is set. The retry waits 20ms.
+    #[tokio::test]
+    async fn fault_proxy_retries_503_slowdown_then_lists() {
+        let Some(endpoint) = std::env::var("MINIO_ENDPOINT")
+            .ok()
+            .filter(|value| !value.is_empty())
+        else {
+            if std::env::var("DIAVASI_REQUIRE_DB").as_deref() == Ok("1") {
+                panic!("DIAVASI_REQUIRE_DB=1 but MINIO_ENDPOINT is not set");
+            }
+            return;
+        };
+        let upstream = endpoint
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let mut first = true;
+                loop {
+                    let (mut inbound, _) = listener.accept().await.unwrap();
+                    let fail = first;
+                    first = false;
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut have = 0usize;
+                        loop {
+                            let n = inbound.read(&mut buf[have..]).await.unwrap();
+                            if n == 0 {
+                                return;
+                            }
+                            have += n;
+                            if buf[..have].windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        if fail {
+                            let body = b"SlowDown";
+                            let head = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            inbound.write_all(head.as_bytes()).await.unwrap();
+                            inbound.write_all(body).await.unwrap();
+                            return;
+                        }
+                        let mut outbound =
+                            tokio::net::TcpStream::connect(upstream.as_str()).await.unwrap();
+                        outbound.write_all(&buf[..have]).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    });
+                }
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        let access = std::env::var("MINIO_ACCESS_KEY").unwrap_or_else(|_| "diavasi".into());
+        let secret_key =
+            std::env::var("MINIO_SECRET_KEY").unwrap_or_else(|_| "diavasi-secret".into());
+        let bucket = std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "diavasi".into());
+        let prefix = format!("proxy{}/", std::process::id());
+        let secret = serde_json::to_vec(&serde_json::json!({
+            "access_key_id": access,
+            "secret_access_key": secret_key
+        }))
+        .unwrap();
+        let direct = S3Config::parse(&serde_json::json!({
+            "endpoint": endpoint,
+            "region": "us-east-1",
+            "path_style": true,
+            "allow_http": endpoint.starts_with("http://")
+        }))
+        .unwrap();
+        let store = build_store(&direct, &secret, &bucket).unwrap();
+        store
+            .put(
+                &Path::from(format!("{prefix}a")),
+                bytes::Bytes::from_static(b"a").into(),
+            )
+            .await
+            .unwrap();
+        let options = object_store::ClientOptions::new().with_allow_http(true);
+        let proxied = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(&bucket)
+            .with_region("us-east-1")
+            .with_access_key_id(&access)
+            .with_secret_access_key(&secret_key)
+            .with_endpoint(format!("http://{addr}"))
+            .with_virtual_hosted_style_request(false)
+            .with_client_options(options)
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                retry_timeout: Duration::from_millis(1),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": bucket,
+            "prefix": prefix,
+            "mode": "list"
+        }))
+        .unwrap();
+        let mut source = ObjectSource::from_store(
+            Arc::new(proxied),
+            spec,
+            "s3".into(),
+            Some(format!("http://{addr}")),
+            "g".into(),
+            None,
+        );
+        let page = source.fetch_after(&None, 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(
+            decode_envelope(&page[0].payload)
+                .unwrap()
+                .key
+                .ends_with("/a")
+        );
+        store
+            .delete(&Path::from(format!("{prefix}a")))
             .await
             .unwrap();
     }

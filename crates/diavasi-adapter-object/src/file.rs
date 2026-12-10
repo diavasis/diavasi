@@ -22,7 +22,7 @@ use crate::envelope::{
     ordering_versioned,
 };
 use crate::manifest::{ManifestCheck, ManifestRead, sha256_hex};
-use crate::order::{DirEntryName, walk_names};
+use crate::order::{DirEntryName, WalkResume, walk_page};
 use crate::spec::{DiscoveryMode, FileConfig, FileSpec};
 
 /// A directory walk, a sealed manifest, or a reconciled re-walk.
@@ -48,6 +48,12 @@ struct FileBody {
     skipped_special: u64,
     /// Entries emitted since the cursor was absent.
     scan_emitted: u64,
+    /// Directory stack from the previous page. Kept only while the next
+    /// cursor is the path that page last emitted.
+    walk: Option<WalkResume>,
+    /// Directory reads in this process. A continued page does not add one
+    /// for a directory already on the stack.
+    dir_reads: u64,
 }
 
 impl FileSource {
@@ -133,6 +139,8 @@ impl FileSource {
                 skipped_symlink: 0,
                 skipped_special: 0,
                 scan_emitted: 0,
+                walk: None,
+                dir_reads: 0,
             })),
         })
     }
@@ -169,8 +177,41 @@ impl FileBody {
         }
     }
 
+    fn walk_paths(
+        &mut self,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<String>, SourceError> {
+        let prefix = self.spec.prefix.trim_matches('/').to_string();
+        let root = if prefix.is_empty() {
+            dup_dir(&self.root)
+        } else {
+            open_beneath(&self.root, &prefix, true)
+        }
+        .map_err(SourceError::Contract)?;
+        let strict = self.strict();
+        let mut skipped = Vec::new();
+        let held = self.walk.take();
+        let depth = self.spec.max_depth;
+        let (paths, walk) = walk_page(
+            &mut |dir| self.list_dir(dir),
+            &mut |rel| confirm_file(&root, rel, strict, &mut skipped),
+            cursor,
+            limit,
+            depth,
+            held,
+        )
+        .map_err(SourceError::Contract)?;
+        self.walk = walk;
+        for class in skipped {
+            self.note_skip(class);
+        }
+        Ok(paths)
+    }
+
     /// Directory `rel` is relative to the configured prefix, which is the walk root.
     fn list_dir(&mut self, rel: &str) -> Result<Vec<DirEntryName>, String> {
+        self.dir_reads = self.dir_reads.saturating_add(1);
         let full = self.qualify(rel);
         let dir = if full.is_empty() {
             dup_dir(&self.root)?
@@ -476,14 +517,7 @@ impl FileBody {
             }
             DiscoveryMode::Walk | DiscoveryMode::Rewalk => {
                 let cursor_bytes = self.cursor_under_prefix(cursor)?;
-                let depth = self.spec.max_depth;
-                let paths = walk_names(
-                    |dir| self.list_dir(dir),
-                    cursor_bytes.as_deref(),
-                    limit,
-                    depth,
-                )
-                .map_err(SourceError::Contract)?;
+                let paths = self.walk_paths(cursor_bytes.as_deref(), limit)?;
                 let metadata_bytes: u64 = paths
                     .iter()
                     .map(|path| self.qualify(path).len() as u64)
@@ -542,14 +576,7 @@ impl FileBody {
             self.digest_cache.clear();
         }
         let cursor_bytes = self.cursor_under_prefix(continuation)?;
-        let depth = self.spec.max_depth;
-        let paths = walk_names(
-            |dir| self.list_dir(dir),
-            cursor_bytes.as_deref(),
-            limit,
-            depth,
-        )
-        .map_err(SourceError::Contract)?;
+        let paths = self.walk_paths(cursor_bytes.as_deref(), limit)?;
         let complete = paths.len() < limit;
         let metadata_bytes: u64 = paths
             .iter()
@@ -683,6 +710,39 @@ fn dup_dir(root: &OwnedFd) -> Result<OwnedFd, String> {
         Mode::empty(),
     )
     .map_err(|err| err.to_string())
+}
+
+/// `Ok(true)` keeps the file. `Ok(false)` skips it. A strict walk returns the error.
+fn confirm_file(
+    root: &OwnedFd,
+    rel: &str,
+    strict: bool,
+    skipped: &mut Vec<ObjectErrorClass>,
+) -> Result<bool, String> {
+    match open_beneath(root, rel, false) {
+        Ok(fd) => {
+            drop(fd);
+            Ok(true)
+        }
+        Err(err) => {
+            let mapped = map_open_error(err);
+            if strict {
+                return Err(mapped.message().to_string());
+            }
+            let class = match &mapped {
+                SourceError::Contract(text)
+                    if text.contains("symlink") || text.contains("not a regular") =>
+                {
+                    ObjectErrorClass::SkippedSymlink
+                }
+                SourceError::Missing(_) => ObjectErrorClass::SkippedSpecial,
+                SourceError::Contract(_) => ObjectErrorClass::SkippedSpecial,
+                other => return Err(other.message().to_string()),
+            };
+            skipped.push(class);
+            Ok(false)
+        }
+    }
 }
 
 fn open_beneath(root: &OwnedFd, rel: &str, want_dir: bool) -> Result<OwnedFd, String> {
@@ -863,6 +923,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn second_page_does_not_reread_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let mut source = source(dir.path(), "walk", None);
+        let first = source.fetch_after(&None, 2).await.unwrap();
+        assert_eq!(first.len(), 2);
+        let reads = source.lock().dir_reads;
+        assert_eq!(reads, 1);
+        let rest = source
+            .fetch_after(&Some(first[1].ordering.clone()), 2)
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 2);
+        assert_eq!(
+            source.lock().dir_reads,
+            reads,
+            "the next page reused the directory stack"
+        );
+    }
+
+    #[tokio::test]
     async fn symlink_stops_a_strict_walk() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ok"), b"ok").unwrap();
@@ -933,6 +1016,11 @@ mod tests {
         let page = source.fetch_after(&None, 10).await.unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(decode_key(&page[0].payload), "keep");
+        let again = source
+            .fetch_exact(std::slice::from_ref(&page[0].ordering))
+            .await
+            .unwrap();
+        assert_eq!(again.records.len(), 1);
         let bad = FileSpec::parse(&serde_json::json!({
             "root_id": "docs",
             "mode": "manifest",
