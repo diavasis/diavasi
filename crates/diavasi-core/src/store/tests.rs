@@ -1810,7 +1810,9 @@ fn redrive_outside_the_source_requests_an_exact_fetch() {
     let row = store.get_identity_ledger(&gid, &key).unwrap().unwrap();
     assert_eq!(row.state, IdentityLedgerState::Scheduled);
     assert_eq!(row.attempts, 0);
-    assert!(store.list_quarantine(&gid).unwrap().is_empty());
+    // Quarantine stays until fetch_exact injects the record or records a miss.
+    assert_eq!(store.list_quarantine(&gid).unwrap().len(), 1);
+    assert_eq!(store.list_redrive_pending(&gid).unwrap().len(), 1);
 }
 
 #[test]

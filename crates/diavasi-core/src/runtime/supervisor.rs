@@ -7,7 +7,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::core::{GroupId, GroupLifecycle, RecordSource, SourceError};
 use crate::observe::Observe;
-use crate::store::{DurableGroup, StateStore, StoreError, StoreKey, open_secret};
+use crate::store::{
+    CrashHook, DurableGroup, StateStore, StoreError, StoreKey, no_crash, open_secret,
+};
 
 use super::error::{RuntimeError, RuntimeResult};
 use super::group_runtime::{
@@ -105,6 +107,7 @@ pub struct StartPlan<S: StateStore> {
     observe: Observe,
     failures: u32,
     recovery: bool,
+    crash: CrashHook,
 }
 
 /// A group whose store record and source are open and ready to spawn.
@@ -135,7 +138,8 @@ impl<S: StateStore + 'static> StartPlan<S> {
     /// network; hold no lock across it.
     pub async fn open(self) -> Result<OpenedGroup<S>, FailedStart> {
         let opened = async {
-            let durable = DurableGroup::open(Arc::clone(&self.store), &self.id)?;
+            let mut durable = DurableGroup::open(Arc::clone(&self.store), &self.id)?;
+            durable.set_crash_hook(Arc::clone(&self.crash));
             verify_run_fingerprint(self.store.as_ref(), &durable)?;
             let (adapter, source) = open_source(
                 self.store.as_ref(),
@@ -184,6 +188,7 @@ pub struct GroupSupervisor<S: StateStore> {
     store_key: Option<StoreKey>,
     observe: Observe,
     outcomes: HashMap<String, GroupOutcome>,
+    crash: CrashHook,
 }
 
 impl<S: StateStore + 'static> GroupSupervisor<S> {
@@ -233,7 +238,17 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
             store_key: None,
             observe: Observe::new(),
             outcomes: HashMap::new(),
+            crash: no_crash(),
         }
+    }
+
+    /// Install `hook` on every group this supervisor opens from now on.
+    ///
+    /// [`CrashPoint::AfterTxnCommit`](crate::store::CrashPoint::AfterTxnCommit)
+    /// runs after the checkpoint commit. Aborting there leaves the new cursor
+    /// durable, which is the restart point the tests call after-checkpoint.
+    pub fn set_crash_hook(&mut self, hook: CrashHook) {
+        self.crash = hook;
     }
 
     /// The metrics registry shared by the supervised groups.
@@ -541,7 +556,8 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
         if self.is_active(id) {
             return Err(RuntimeError::GroupAlreadyRunning(id.to_string()));
         }
-        let durable = DurableGroup::open(Arc::clone(&self.store), id)?;
+        let mut durable = DurableGroup::open(Arc::clone(&self.store), id)?;
+        durable.set_crash_hook(Arc::clone(&self.crash));
         let adapter = adapter_label(self.store.as_ref(), id)?;
         let spawned = spawn_group_runtime(
             durable,
@@ -595,6 +611,7 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
             observe: self.observe.clone(),
             failures,
             recovery,
+            crash: Arc::clone(&self.crash),
         }
     }
 

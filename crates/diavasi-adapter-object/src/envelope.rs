@@ -17,6 +17,10 @@ pub enum Retrieval {
         /// Bucket name.
         bucket: String,
         /// Optional endpoint the operator configured. Absent for AWS.
+        ///
+        /// A worker may use it as a hint for a non-AWS store. It is not a
+        /// credential and not a signed URL. A worker that already knows the
+        /// store can ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
     },
@@ -75,7 +79,12 @@ pub struct ObjectEnvelope {
     pub checksum: Option<String>,
     /// How to fetch the bytes.
     pub retrieval: Retrieval,
-    /// True when a sealed entry had no version, so the contract is weaker.
+    /// True when a sealed entry had neither version nor etag.
+    ///
+    /// The worker then does a weaker read (`get` or `open confined`) instead
+    /// of treating the missing version as a mismatch. An object retrieval is
+    /// `{"kind":"object","bucket":"diavasi"}`. A file retrieval is
+    /// `{"kind":"file","root_id":"docs","path":"a.txt"}`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub weaker: bool,
 }
@@ -85,6 +94,22 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// Decode a payload produced by this adapter.
+///
+/// # Examples
+///
+/// ```
+/// use diavasi_adapter_object::decode_envelope;
+/// let raw = br#"{"schema":"diavasi.object.v1","source_id":"docs","key":"a","identity":{"key":"a"},"retrieval":{"kind":"file","root_id":"docs","path":"a"}}"#;
+/// let envelope = decode_envelope(raw).unwrap();
+/// assert_eq!(envelope.key, "a");
+/// assert!(envelope.identity.version.is_none());
+/// assert!(!envelope.weaker);
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when the bytes are not an envelope, the schema is not
+/// `diavasi.object.v1`, or `source_id` or `identity.key` is empty.
 pub fn decode_envelope(bytes: &[u8]) -> Result<ObjectEnvelope, String> {
     let envelope: ObjectEnvelope =
         serde_json::from_slice(bytes).map_err(|err| format!("object envelope: {err}"))?;

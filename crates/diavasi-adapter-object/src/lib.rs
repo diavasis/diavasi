@@ -1,6 +1,19 @@
 //! S3 and local-file sources. Payloads are references, not object bytes.
 //!
 //! See `docs/adr/0016-object-and-file-sources.md` and `docs/adapters/object.md`.
+//!
+//! The `diavasi` binary's `RoutingFactory` delegates kind `s3` to [`S3Factory`]
+//! and kind `file` to [`FileFactory`]. Register both before serving:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use diavasi::runtime::SourceFactory;
+//! use diavasi_adapter_object::{FileFactory, S3Factory};
+//!
+//! let factories: Vec<Arc<dyn SourceFactory>> = vec![Arc::new(S3Factory), Arc::new(FileFactory)];
+//! assert_eq!(factories[0].kind(), "s3");
+//! assert_eq!(factories[1].kind(), "file");
+//! ```
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]

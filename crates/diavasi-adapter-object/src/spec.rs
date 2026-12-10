@@ -9,15 +9,15 @@ use crate::manifest::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES};
 /// How a group discovers objects or files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryMode {
-    /// S3 listing. Cursor is the key.
+    /// S3 listing. Pairs with `best_effort`, or `monotonic` when `ordering` is `producer_monotonic`.
     List,
-    /// Sealed manifest.
+    /// Sealed manifest. Pairs with `sealed`. `manifest.sha256` is required.
     Manifest,
-    /// Reconciled full prefix listing.
+    /// Reconciled full prefix listing. Pairs with `reconciled`.
     Relist,
-    /// Filesystem walk. Cursor is the relative path.
+    /// Filesystem walk. Pairs with `best_effort`, or `monotonic` when `ordering` is `producer_monotonic`.
     Walk,
-    /// Reconciled full walk.
+    /// Reconciled full walk. Pairs with `reconciled`.
     Rewalk,
 }
 
@@ -50,6 +50,10 @@ impl DiscoveryMode {
 }
 
 /// Pinned manifest location. `sha256` is required for sealed mode.
+///
+/// ```json
+/// {"path": "manifest.json", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "format": "json"}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestRef {
     /// Object key, for S3.
@@ -100,6 +104,10 @@ pub(crate) fn mode_capabilities(
 }
 
 /// S3 source spec.
+///
+/// ```json
+/// {"bucket": "diavasi", "prefix": "docs/", "mode": "list"}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Spec {
     /// Bucket name. Part of the run fingerprint.
@@ -114,13 +122,17 @@ pub struct S3Spec {
     pub bucket_type: Option<String>,
     /// Manifest, for `manifest` mode.
     pub manifest: Option<ManifestRef>,
-    /// Byte cap.
+    /// Maximum bytes of one manifest entry. Default 64 MiB. Not a cap on the whole document.
     pub max_manifest_bytes: u64,
-    /// Entry cap.
+    /// Maximum number of manifest entries. Default 1_000_000.
     pub max_manifest_entries: u64,
 }
 
 /// File source spec. The host path is not here.
+///
+/// ```json
+/// {"root_id": "docs", "mode": "walk"}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSpec {
     /// Stable name carried on the envelope.
@@ -141,13 +153,17 @@ pub struct FileSpec {
     pub identity: String,
     /// Manifest, for `manifest` mode.
     pub manifest: Option<ManifestRef>,
-    /// Byte cap.
+    /// Maximum bytes of one manifest entry. Default 64 MiB. Not a cap on the whole document.
     pub max_manifest_bytes: u64,
-    /// Entry cap.
+    /// Maximum number of manifest entries. Default 1_000_000.
     pub max_manifest_entries: u64,
 }
 
 /// S3 connection. Secrets are not in here.
+///
+/// ```json
+/// {"endpoint": "https://127.0.0.1:9443", "region": "us-east-1", "path_style": true}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Config {
     /// Custom endpoint, for MinIO. Absent for AWS.
@@ -163,6 +179,10 @@ pub struct S3Config {
 }
 
 /// Absolute host path of a file root.
+///
+/// ```json
+/// {"root": "/var/diavasi/docs"}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileConfig {
     /// Absolute directory. Not fingerprinted and not put on the envelope.

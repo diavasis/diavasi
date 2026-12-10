@@ -90,6 +90,25 @@ impl SyntheticSource {
 /// `Transient` and `Throttled` restart the group. `Contract`, `Missing`, and
 /// `VersionMismatch` stop it: the runtime does not substitute a newer object
 /// for one that disappeared or failed its validator.
+///
+/// ```
+/// use diavasi::core::SourceError;
+/// let missing = SourceError::Missing("gone".into());
+/// assert!(missing.stops_the_group());
+/// assert!(!missing.is_transient());
+/// let mismatch = SourceError::VersionMismatch("etag".into());
+/// assert!(mismatch.stops_the_group());
+/// assert!(!mismatch.is_transient());
+/// let slow = SourceError::Throttled("slow".into());
+/// assert!(!slow.stops_the_group());
+/// assert!(slow.is_transient());
+/// let down = SourceError::Transient("down".into());
+/// assert!(!down.stops_the_group());
+/// assert!(down.is_transient());
+/// let bad = SourceError::Contract("bad".into());
+/// assert!(bad.stops_the_group());
+/// assert!(!bad.is_transient());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SourceError {

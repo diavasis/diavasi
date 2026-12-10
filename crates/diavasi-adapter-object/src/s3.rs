@@ -65,6 +65,11 @@ pub struct ObjectSource {
 
 impl ObjectSource {
     /// Open from a stored connection. The secret is static keys or empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `source_spec` or `config_json` does not parse,
+    /// or the S3 client cannot be built. No request is sent.
     pub async fn open(request: SourceOpen) -> Result<Self, String> {
         let spec = S3Spec::parse(&request.source_spec)?;
         let config = S3Config::parse(&request.connection.config_json)?;
@@ -79,8 +84,15 @@ impl ObjectSource {
         ))
     }
 
-    /// Check that the bucket or manifest answers. One HEAD or one list object.
-    /// A digest mismatch is left for the first fetch.
+    /// Check that the bucket or manifest answers. One HEAD or one list of
+    /// limit 1. The manifest body is not read. A digest mismatch is left for
+    /// the first fetch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec does not parse, the client cannot be
+    /// built, or that one request fails. A missing bucket or manifest fails
+    /// here. A wrong digest does not.
     pub async fn validate(request: SourceOpen) -> Result<(), String> {
         let spec = S3Spec::parse(&request.source_spec)?;
         let config = S3Config::parse(&request.connection.config_json)?;
@@ -692,6 +704,15 @@ fn namespace_matches(namespace: &str, bucket: &str, prefix: &str) -> bool {
 }
 
 /// True when `object_store`'s path type can hold `key` unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use diavasi_adapter_object::path_round_trips;
+/// assert!(path_round_trips("docs/a.txt"));
+/// assert!(!path_round_trips("a//b"));
+/// assert!(!path_round_trips("a/../b"));
+/// ```
 pub fn path_round_trips(key: &str) -> bool {
     match Path::parse(key) {
         Ok(path) => path.as_ref() == key,
@@ -985,6 +1006,24 @@ pub struct ObjectClient {
 
 impl ObjectClient {
     /// Open `bucket` from connection config and a secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `config_json` is not an S3 config or `secret`
+    /// is not empty and not JSON.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// match diavasi_adapter_object::ObjectClient::open(
+    ///     &serde_json::json!({"region": "us-east-1"}),
+    ///     b"not-json",
+    ///     "bucket",
+    /// ) {
+    ///     Ok(_) => panic!("a non-JSON secret must fail"),
+    ///     Err(err) => assert!(err.contains("s3 secret must be empty or JSON"), "{err}"),
+    /// }
+    /// ```
     pub fn open(
         config_json: &serde_json::Value,
         secret: &[u8],
@@ -998,9 +1037,13 @@ impl ObjectClient {
 
     /// Stream the object and return the SHA-256 hex of its bytes.
     ///
-    /// Chunks are hashed and dropped. The body is not kept. A cap miss says
-    /// `object exceeds {max_bytes} bytes`. A missing object starts with
-    /// `missing`. A failed validator starts with `version_mismatch`.
+    /// Chunks are hashed and dropped. The body is not kept.
+    ///
+    /// # Errors
+    ///
+    /// A cap miss says `object exceeds {max_bytes} bytes`. A missing object
+    /// starts with `missing`. A failed validator starts with
+    /// `version_mismatch`. Other client errors are returned as text.
     pub async fn sha256_hex(
         &self,
         key: &str,

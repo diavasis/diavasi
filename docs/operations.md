@@ -79,7 +79,7 @@ A running server copies its store with `diavasi store backup <absolute path>` (`
 
 Without the API, stop the server (SIGTERM) before copying the store file; redb allows one writer and a copy of a running store may be torn. Keep the key apart from the backup: without the key the connection secrets cannot be opened.
 
-The store records a schema version. This release writes schema version 3 (identity ledger, reconcile epochs, quarantine, redrive audit, lease epoch). Opening a schema 1 or 2 store migrates it in one transaction to 3 without moving committed cursors or reinterpreting groups as reconciled. Schema 0 and any version newer than this binary are refused. A v0.14 binary refuses a schema 3 file the same way. There is no in-place downgrade: take `diavasi store backup <path>` before the first open by a 0.15 binary, and start 0.14 on that copy if you need to roll back.
+The store records a schema version. This tree writes schema version 4. Opening a schema 1 or 2 store migrates it in one transaction to 4 without moving committed cursors or reinterpreting groups as reconciled. Opening a store from tag `v0.15.0` (schema 3) rewrites identity ledger, quarantine, and reconcile epoch rows in that same kind of transaction, so the row key order matches the ordering value. A crash before the transaction commits leaves the old schema. Schema 0 and any version newer than this binary are refused. There is no downgrade. Take `diavasi store backup <path>` before the first open. A `v0.15.0` binary refuses schema 4. Start that binary on the copy if you need to roll back.
 
 ## Reconciled groups
 
@@ -89,4 +89,18 @@ A reconciled group scans a bounded window behind its frontier. Integer keys use 
 
 `diavasi group quarantine <id>` lists rows. A poison NACK, an attempt cap, or a lease that timed out at the cap writes one. `diavasi group redrive <id> --identity '<json>'` clears that row, resets the attempt budget, and schedules the key again. It does not move the committed cursor. Use the canonical key: `[{"I64":42}]` for Postgres `int8`, `[{"U64":42}]` for a synthetic id. `dry_run` is the HTTP body field; the CLI redrive always applies.
 
-Back up the store before upgrading a process that will open a schema 2 file. Ledger and quarantine rows are not deleted by a pause. Prune removes acknowledged ledger rows that sit below the completed window and at or below the committed cursor. Scheduled and delivering rows are kept so a crash can replay them.
+Back up the store before upgrading a process that will open a schema 2 or schema 3 file. Ledger and quarantine rows are not deleted by a pause. Prune removes acknowledged ledger rows that sit below the completed window and at or below the committed cursor. Scheduled and delivering rows are kept so a crash can replay them.
+
+## Snapshot ledger
+
+`relist` and `rewalk` use `ReconcileDomain::Snapshot`. Each epoch lists the whole prefix or root. The ledger keeps every identity at or below the snapshot frontier, which is the key of the forward cursor, not a later version of that key. Rows strictly below the frontier from an older epoch are pruned. Rows at the frontier stay, because a new version of the cursor key is still in scope. A large prefix grows the ledger toward `ledger_quota` (default 1_000_000). `on_quota: report` keeps the group running and sets `reconcile_state` to `quota_exhausted`. `on_quota: stop` pauses the group. Pause does not delete ledger rows. Backup the store before a long snapshot run if the prefix is large.
+
+## Object quarantine
+
+A worker NACK of `missing` or `version_mismatch` writes a quarantine row. The server does not fetch a newer object and call it the same record.
+
+`version_mismatch` means the bytes or the validator changed after the envelope was assigned. Restoring the original bytes can make the validator match again. On MinIO, identical bytes restore a content-MD5 ETag. Then `diavasi group redrive <id> --identity '<json>'` schedules that identity again. The identity is the ledger value, not a display string. Redrive does not move the committed cursor. If the object is still different, the next exact read records `version_mismatch` and the quarantine row stays.
+
+`missing` means the object or file was not there when the worker opened it. Put the object back, or restore the file, then redrive. If it is still missing, the exact read records `source_missing` and the quarantine row stays.
+
+`diavasi group quarantine <id>` lists the rows. A redrive that has not been fetched yet leaves the row in place until the exact read injects the record or records the miss.

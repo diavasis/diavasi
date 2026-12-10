@@ -139,7 +139,7 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Ledger rows in `(after, through]`. `None` is unbounded on that side.
-    /// The default filters [`list_identity_ledger`]. The redb store reads the
+    /// The default filters [`Self::list_identity_ledger`]. The redb store reads the
     /// order-preserving key range.
     fn list_identity_ledger_span(
         &self,

@@ -990,6 +990,7 @@ dependencies = [
 name = "diavasi"
 version = "0.15.0"
 dependencies = [
+ "bytes",
  "clap",
  "diavasi-adapter-mongodb",
  "diavasi-adapter-object",
@@ -999,6 +1000,7 @@ dependencies = [
  "diavasi-core",
  "futures",
  "mongodb",
+ "object_store",
  "ratatui",
  "redis",
  "reqwest 0.12.28",

@@ -21,6 +21,10 @@ pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_ENTRIES: u64 = 1_000_000;
 
 /// One manifest row.
+///
+/// ```json
+/// {"identity": "docs/a.txt", "key": "docs/a.txt", "version": "1"}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestEntry {
@@ -75,6 +79,15 @@ struct Header {
 }
 
 /// SHA-256 hex of `bytes`.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(
+///     diavasi_adapter_object::sha256_hex(b""),
+///     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+/// );
+/// ```
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -288,6 +301,9 @@ fn parsed_from(header: Header) -> Parsed {
 pub struct EntryPump {
     buf: Vec<u8>,
     header_done: bool,
+    past_entries: bool,
+    header_complete: bool,
+    leading: HeaderFields,
     finished: bool,
     /// Entries already returned.
     pub index: u64,
@@ -302,6 +318,9 @@ impl EntryPump {
         Self {
             buf: Vec::new(),
             header_done: false,
+            past_entries: false,
+            header_complete: false,
+            leading: HeaderFields::default(),
             finished: false,
             index: 0,
             namespace: None,
@@ -405,12 +424,13 @@ impl EntryPump {
                 }
                 return Ok(());
             };
-            let header_bytes = &self.buf[..start];
-            let header = header_from_prefix(header_bytes)?;
-            check_header(&header, false)?;
-            self.namespace = Some(header.namespace);
+            self.leading = fields_before_entries(&self.buf[..start])?;
             self.header_done = true;
             self.buf.drain(..start);
+        }
+        if self.past_entries {
+            self.complete_trailer(eof)?;
+            return Ok(());
         }
         loop {
             let trimmed = trim_start(&self.buf);
@@ -419,8 +439,9 @@ impl EntryPump {
                 break;
             }
             if self.buf[trimmed] == b']' {
-                self.finished = true;
-                self.buf.clear();
+                self.past_entries = true;
+                self.buf.drain(..=trimmed);
+                self.complete_trailer(eof)?;
                 break;
             }
             if self.buf[trimmed] == b',' {
@@ -445,6 +466,41 @@ impl EntryPump {
         }
         Ok(())
     }
+
+    /// Keys may follow the entries array. Hold them until the object closes,
+    /// then check the header from both sides.
+    fn complete_trailer(&mut self, eof: bool) -> Result<(), String> {
+        if self.header_complete {
+            if self.buf.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                return Err("trailing data after manifest".into());
+            }
+            if eof {
+                self.finished = true;
+                self.buf.clear();
+            }
+            return Ok(());
+        }
+        let Some(end) = closing_brace(&self.buf) else {
+            if eof {
+                return Err("manifest ended inside the header".into());
+            }
+            return Ok(());
+        };
+        let trailing = fields_after_entries(&self.buf[..=end])?;
+        let header = merge_header(std::mem::take(&mut self.leading), trailing)?;
+        check_header(&header, false)?;
+        self.namespace = Some(header.namespace);
+        self.header_complete = true;
+        self.buf.drain(..=end);
+        if self.buf.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            return Err("trailing data after manifest".into());
+        }
+        if eof {
+            self.finished = true;
+            self.buf.clear();
+        }
+        Ok(())
+    }
 }
 
 fn check_header(header: &Header, jsonl: bool) -> Result<(), String> {
@@ -463,7 +519,22 @@ fn check_header(header: &Header, jsonl: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn header_from_prefix(prefix: &[u8]) -> Result<Header, String> {
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderFields {
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    manifest_id: Option<String>,
+    #[serde(default)]
+    sealed: Option<bool>,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+fn fields_before_entries(prefix: &[u8]) -> Result<HeaderFields, String> {
     let text = std::str::from_utf8(prefix).map_err(|_| "manifest is not utf-8".to_string())?;
     let cut = text
         .rfind("\"entries\"")
@@ -471,6 +542,63 @@ fn header_from_prefix(prefix: &[u8]) -> Result<Header, String> {
     let mut stub = text[..cut].trim_end().trim_end_matches(',').to_string();
     stub.push('}');
     serde_json::from_str(&stub).map_err(|err| format!("manifest: {err}"))
+}
+
+fn fields_after_entries(trailer: &[u8]) -> Result<HeaderFields, String> {
+    let text = std::str::from_utf8(trailer).map_err(|_| "manifest is not utf-8".to_string())?;
+    let close = text.rfind('}').ok_or("manifest ended inside the header")?;
+    let interior = text[..close].trim().trim_start_matches(',').trim();
+    let stub = format!("{{{interior}}}");
+    serde_json::from_str(&stub).map_err(|err| format!("manifest: {err}"))
+}
+
+fn merge_header(lead: HeaderFields, trail: HeaderFields) -> Result<Header, String> {
+    Ok(Header {
+        schema: one_field("schema", lead.schema, trail.schema)?,
+        namespace: one_field("namespace", lead.namespace, trail.namespace)?,
+        manifest_id: one_field("manifest_id", lead.manifest_id, trail.manifest_id)?,
+        sealed: one_field("sealed", lead.sealed, trail.sealed)?,
+        count: match (lead.count, trail.count) {
+            (Some(_), Some(_)) => return Err("manifest field count is duplicated".into()),
+            (lead, trail) => lead.or(trail),
+        },
+        entries: None,
+    })
+}
+
+fn one_field<T>(name: &str, lead: Option<T>, trail: Option<T>) -> Result<T, String> {
+    match (lead, trail) {
+        (Some(_), Some(_)) => Err(format!("manifest field {name} is duplicated")),
+        (Some(value), None) | (None, Some(value)) => Ok(value),
+        (None, None) => Err(format!("manifest is missing {name}")),
+    }
+}
+
+/// Index of the `}` that closes the root object, in a buffer that starts just after the entries array.
+fn closing_brace(buf: &[u8]) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, byte) in buf.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if *byte == b'\\' {
+                escape = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return Some(index),
+            b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn find_entries_array(buf: &[u8]) -> Option<usize> {
@@ -604,5 +732,39 @@ impl<R: std::io::Read + std::io::Seek> ManifestRead<R> {
         self.eof = false;
         self.delivered = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EntryPump;
+
+    fn keys(bytes: &[u8]) -> Vec<String> {
+        let mut pump = EntryPump::new(false);
+        let mut entries = Vec::new();
+        for chunk in bytes.chunks(5) {
+            entries.extend(pump.push(chunk, 1024).unwrap());
+        }
+        entries.extend(pump.finish(1024).unwrap());
+        assert_eq!(pump.namespace.as_deref(), Some("docs"));
+        entries.into_iter().map(|entry| entry.key).collect()
+    }
+
+    #[test]
+    fn entries_may_precede_the_other_header_keys() {
+        let body = br#"{"entries":[{"identity":"a","key":"a","version":"1"}],"manifest_id":"m","namespace":"docs","schema":"diavasi.manifest.v1","sealed":true}"#;
+        assert_eq!(keys(body), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn entries_may_sit_between_header_keys() {
+        let body = br#"{"schema":"diavasi.manifest.v1","entries":[{"identity":"a","key":"a","version":"1"}],"namespace":"docs","manifest_id":"m","sealed":true}"#;
+        assert_eq!(keys(body), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn entries_may_be_the_last_key() {
+        let body = br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true,"entries":[{"identity":"a","key":"a","version":"1"}]}"#;
+        assert_eq!(keys(body), vec!["a".to_string()]);
     }
 }

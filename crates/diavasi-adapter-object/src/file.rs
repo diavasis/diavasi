@@ -56,6 +56,11 @@ impl FileSource {
     }
 
     /// Open `config_json.root` and keep the directory fd.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec or config does not parse, `root` is
+    /// not an absolute directory, or that directory cannot be opened.
     pub async fn open(request: SourceOpen) -> Result<Self, String> {
         let spec = FileSpec::parse(&request.source_spec)?;
         let config = FileConfig::parse(&request.connection.config_json)?;
@@ -69,7 +74,12 @@ impl FileSource {
     }
 
     /// Check the spec and that the root, prefix, or manifest path can be opened.
-    /// The manifest body is not read.
+    /// The manifest body is not read. One directory open, not a content hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec or config does not parse, or the root,
+    /// prefix directory, or manifest path cannot be opened.
     pub async fn validate(request: SourceOpen) -> Result<(), String> {
         let spec = FileSpec::parse(&request.source_spec)?;
         let config = FileConfig::parse(&request.connection.config_json)?;
@@ -633,6 +643,23 @@ async fn spawn_file<T: Send + 'static>(
 /// `root` is the host directory the operator mapped to `root_id`. `rel` is the
 /// envelope path. Symlinks and `..` fail. This does not make a later open by
 /// a different process safe; the worker has to call it itself.
+///
+/// # Examples
+///
+/// ```
+/// let root = std::env::temp_dir().join(format!("diavasi-read-{}", std::process::id()));
+/// let _ = std::fs::remove_dir_all(&root);
+/// std::fs::create_dir_all(&root).unwrap();
+/// std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+/// assert_eq!(diavasi_adapter_object::read_confined(&root, "a.txt").unwrap(), b"alpha");
+/// assert!(diavasi_adapter_object::read_confined(&root, "../secret").unwrap_err().contains("escapes"));
+/// let _ = std::fs::remove_dir_all(&root);
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when `root` is not absolute, the path escapes the root,
+/// a component is a symlink, or the final file cannot be read.
 pub fn read_confined(root: &std::path::Path, rel: &str) -> Result<Vec<u8>, String> {
     if !root.is_absolute() {
         return Err("root must be absolute".into());
@@ -1059,5 +1086,91 @@ mod tests {
 
     fn decode_key(payload: &[u8]) -> String {
         crate::envelope::decode_envelope(payload).unwrap().key
+    }
+
+    fn decode_version(payload: &[u8]) -> Option<String> {
+        crate::envelope::decode_envelope(payload).unwrap().version
+    }
+
+    #[tokio::test]
+    async fn replaced_file_changes_the_rewalk_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"one").unwrap();
+        let mut source = source(dir.path(), "rewalk", None);
+        let first = source.fetch_after(&None, 10).await.unwrap();
+        let before = decode_version(&first[0].payload).unwrap();
+        std::fs::write(dir.path().join("a"), b"two-two").unwrap();
+        let second = source.fetch_after(&None, 10).await.unwrap();
+        let after = decode_version(&second[0].payload).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(decode_key(&second[0].payload), "a");
+    }
+
+    #[tokio::test]
+    async fn symlink_swapped_in_mid_walk_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        std::fs::write(dir.path().join("b"), b"b").unwrap();
+        std::fs::write(dir.path().join("c"), b"c").unwrap();
+        let mut walk = source(dir.path(), "walk", None);
+        let first = walk.fetch_after(&None, 1).await.unwrap();
+        assert_eq!(decode_key(&first[0].payload), "a");
+        std::fs::remove_file(dir.path().join("b")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("b")).unwrap();
+        let rest = walk
+            .fetch_after(&Some(first[0].ordering.clone()), 10)
+            .await
+            .unwrap();
+        let keys: Vec<_> = rest
+            .iter()
+            .map(|record| decode_key(&record.payload))
+            .collect();
+        assert_eq!(keys, vec!["c".to_string()]);
+        let mut strict = source(dir.path(), "walk", Some("producer_monotonic"));
+        let err = strict
+            .fetch_after(&Some(first[0].ordering.clone()), 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn restart_on_a_deep_tree_resumes_without_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a", "b/c", "b/d/e", "b/d/f", "g"] {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, path).unwrap();
+        }
+        let mut walk = source(dir.path(), "walk", None);
+        let mut keys = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = walk.fetch_after(&cursor, 1).await.unwrap();
+            let Some(record) = page.into_iter().next() else {
+                break;
+            };
+            keys.push(decode_key(&record.payload));
+            cursor = Some(record.ordering);
+        }
+        assert_eq!(
+            keys,
+            vec![
+                "a".to_string(),
+                "b/c".to_string(),
+                "b/d/e".to_string(),
+                "b/d/f".to_string(),
+                "g".to_string()
+            ]
+        );
+        let mut restarted = source(dir.path(), "walk", None);
+        let first = restarted.fetch_after(&None, 1).await.unwrap();
+        let tail = restarted
+            .fetch_after(&Some(first[0].ordering.clone()), 10)
+            .await
+            .unwrap();
+        let mut again = vec![decode_key(&first[0].payload)];
+        again.extend(tail.iter().map(|record| decode_key(&record.payload)));
+        assert_eq!(again, keys);
     }
 }

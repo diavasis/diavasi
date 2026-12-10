@@ -11,13 +11,13 @@ In review. Not tagged.
 - Local files are confined with a directory file descriptor (`openat2` and `RESOLVE_BENEATH` on Linux when the syscall works; `O_NOFOLLOW` component walks elsewhere). A string prefix is not the confinement check.
 - Metrics: `diavasi_object_source_errors_total`, list calls, listed keys, metadata bytes, and scan progress. Labels do not contain keys or paths.
 - Group GET and `diavasi group show` include the resolved capabilities and `source_spec.mode`.
-- A finite group does not fetch until a consumer has joined. The group would otherwise drain on an empty first page and then refuse the join. Group GET and diagnostics report `waiting_for_consumer` while that wait holds.
+- A finite group does not fetch until a consumer has joined. The group would otherwise drain on an empty first page and then refuse the join. Diagnostics report `waiting_for_consumer` while that wait holds. Group GET does not.
 - The S3 client is `object_store` 0.14.2. That closes the `quick-xml` advisories pinned by 0.11.2. Credential environment variables are an allowlist. `AWS_ENDPOINT` is not one of them. An empty connection secret is accepted for `s3` and `file` and rejected for every other kind.
 
 ### Rust API
 
 - `SourceError` is `#[non_exhaustive]` and adds `Missing`, `VersionMismatch`, and `Throttled`. `Throttled` is retried. `Missing` and `VersionMismatch` stop the group.
-- `SourceFactory::capabilities` reports what a spec can promise. Existing kinds keep their previous answers.
+- Group create and group view call `SourceFactory::capabilities`. `S3Factory` and `FileFactory` answer from the parsed spec. Other factories are unchanged.
 - `SourceOpen` carries `group_id` and an optional `ObjectMetrics` handle.
 - `ReconcileDomain::Snapshot` is the domain for object and file re-scans.
 - `provenance_for` reports object and file monotonic groups as `OperatorAsserted`.

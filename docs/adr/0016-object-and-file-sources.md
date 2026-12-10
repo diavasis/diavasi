@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for 0.16.0, which is in review and not tagged.
+Proposed
 
 ## Context
 
@@ -22,9 +22,9 @@ The S3 client is Apache Arrow `object_store` 0.14.2 (Apache-2.0), feature `aws`,
 
 `list_with_offset` returns keys strictly greater than the offset. The trait does not promise order. S3 listings are lexicographic and the adapter sorts each page by key before emitting it. Continuation tokens stay inside one scan. The cursor is the last key.
 
-An empty secret uses `from_env`. That reads access keys, a session token, the ECS container-credentials URI, web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`), and the instance metadata service. It does not read shared-config profiles or SSO. That is a narrower chain than the AWS CLI.
+An empty secret does not call `from_env`. The builder is `AmazonS3Builder::new()` plus the allowlist above. If none of those variables are set, the builder still uses instance metadata. Shared-config profiles and SSO are not read.
 
-`object_store::path::Path` does not round-trip every key. `a//b` and `a/../b` fail `Path::parse` or do not come back unchanged. A key written through `Path` is percent-encoded, so a listing of `café` comes back as `caf%C3%A9`. `Path::parse` of the original spelling still succeeds. A sealed or monotonic run fails on a key that does not round-trip. `best_effort` list mode counts that key as a list error and skips it.
+`object_store::path::Path` does not round-trip every key. `a//b` and `a/../b` fail `Path::parse` or do not come back unchanged. Writers that build keys with `Path::from` store a percent-encoded key, so `café` is stored as `caf%C3%A9`. `Path::parse` keeps the original spelling, and a listing then returns `café`. A manifest entry whose key does not round-trip is rejected. List mode returns the key the service listed.
 
 There is no version listing. A version id comes from a manifest entry or from `ObjectMeta::version` on a list result.
 
@@ -39,14 +39,13 @@ Local files do not use the `object_store` local backend. The adapter opens the r
 | s3 | list | yes | only with `ordering: producer_monotonic`; operator-asserted; directory buckets rejected | no | no |
 | s3 | manifest | no | no | yes, pinned sha256 | no |
 | s3 | relist | no | no | no | yes, snapshot domain |
-| s3 | inventory | rejected | | | |
 | file | walk | yes | only with `ordering: producer_monotonic`; operator-asserted | no | no |
 | file | manifest | no | no | yes, pinned sha256 | no |
 | file | rewalk | no | no | no | yes, snapshot domain |
 
 Lexicographic order is not proof of monotonic arrival, so monotonic object and file groups report `OperatorAsserted`.
 
-`inventory` is deferred. Community MinIO does not produce AWS Inventory reports, and this release has no AWS credentials in CI. Directory buckets, Object Lock, and real Inventory reports are untested.
+`inventory` is rejected. Community MinIO does not produce AWS Inventory reports, and this release has no AWS credentials in CI. Directory buckets, Object Lock, and real Inventory reports are untested.
 
 ### Identity and the manifest digest
 
@@ -65,6 +64,6 @@ Workers need their own credentials or a shared file root. A list-then-GET race a
 - The AWS SDK, because `object_store` already speaks the S3 API this release needs and keeps the license tree on Apache-2.0 and MIT.
 - Copying object bytes into the group, because the product is the reference and the ack after the worker's own write.
 - `StartAfter` as a monotonic cursor, because key order is not arrival order.
-- The `object_store` local backend for files, because it does not offer `openat2` / `O_NOFOLLOW` confinement.
+- The `object_store` local backend for files, because it does not offer `openat2` or `O_NOFOLLOW` confinement.
 - `lookback_window` on byte keys, because a one-key window is not a prefix scan.
 - Inventory as the only reconciled source, because it cannot be tested here and it is a report of a past bucket, not the bucket.

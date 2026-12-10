@@ -38,3 +38,5 @@ tokio-postgres.workspace = true
 tokio-stream = "0.1"
 tonic = { workspace = true, features = ["tls"] }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"], default-features = false }
+bytes.workspace = true
+object_store.workspace = true

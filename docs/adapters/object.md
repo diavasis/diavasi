@@ -9,10 +9,11 @@ Kinds `s3` and `file` deliver a reference envelope (`diavasi.object.v1`). The se
 | s3 | `list` | yes | `ordering: producer_monotonic` required; operator-asserted; `bucket_type: directory` rejected | no | no |
 | s3 | `manifest` | no | no | yes, `manifest.sha256` required | no |
 | s3 | `relist` | no | no | no | yes |
-| s3 | `inventory` | rejected (deferred; AWS Inventory is untested) | | | |
 | file | `walk` | yes | `ordering: producer_monotonic` required; operator-asserted | no | no |
 | file | `manifest` | no | no | yes, `manifest.sha256` required | no |
 | file | `rewalk` | no | no | no | yes |
+
+`inventory` is rejected. AWS Inventory is untested, so the mode is not offered.
 
 Group create checks that the bucket or manifest answers. It does not read the manifest body. A digest mismatch is reported on the first fetch. Sealed object and file groups are operator-asserted, because that fetch is also the first time an entry without a version is visible.
 
@@ -24,11 +25,11 @@ List and walk cursors are the key or the relative path. An overwrite of a key al
 
 `source_spec` holds `bucket`, `prefix`, `mode`, and the manifest. Those fields are part of the run fingerprint. Connection settings are not.
 
-A key that `object_store::path::Path` cannot round-trip (`a//b`, `a/../b`) fails a sealed or monotonic run and is skipped in `best_effort`. A key written through that path type is percent-encoded on the wire: a put of `café` is listed as `caf%C3%A9`.
+Writers that build keys with `object_store::path::Path::from` store a percent-encoded key: `café` becomes the ASCII key `caf%C3%A9`. `Path::parse` keeps the original spelling, and a listing then returns `café`. A manifest entry whose key `Path::parse` cannot represent (`a//b`, `a/../b`) is rejected. List mode returns the key the service listed.
 
 Least privilege, one statement per mode:
 
-- `list` and `relist`: `s3:ListBucket` on the bucket, with `s3:prefix` equal to the source prefix, and `s3:GetObject` only if a worker in the same role also downloads. The server itself only lists.
+- `list` and `relist`: `s3:ListBucket` on the bucket, with `s3:prefix` equal to the source prefix, and `s3:GetObject` on that prefix. Listing uses `ListBucket`. A redrive HEADs the object, and S3 authorizes HEAD as `s3:GetObject`.
 - `manifest`: `s3:GetObject` on the manifest key, and `s3:GetObjectVersion` when the manifest sets `version_id`.
 - Workers that GET the envelope's key need `s3:GetObject` on that prefix, and `s3:GetObjectVersion` when the envelope carries a version id.
 
@@ -57,13 +58,13 @@ Add `s3:GetObjectVersion` on the same object ARN when the bucket is versioned.
 
 `config_json.root` is an absolute directory. `source_spec.root_id` is the name the envelope carries. Workers map `root_id` to their own mount. The server opens the root directory and refuses `..`, absolute segments, and symlinks. On Linux it uses `openat2` with `RESOLVE_BENEATH` when the syscall exists. On macOS it walks components with `O_NOFOLLOW`.
 
-Names the filesystem cannot represent as UTF-8 are skipped in `best_effort` and fail a sealed or monotonic run. Hidden names are included unless `skip_hidden` is true. A name ending in `partial_suffix` (default `.partial`) is ignored: write to a partial name, then rename into place. Hard links are separate entries. Permission errors fail a sealed or reconciled run.
+Names the filesystem cannot represent as UTF-8 are skipped in `best_effort` and fail a sealed or monotonic run. Hidden names are included unless `skip_hidden` is true. A name ending in `partial_suffix` (default `.partial`) is ignored: write to a partial name, then rename into place. Hard links are separate entries. Permission errors fail the walk in every mode.
 
 The cursor is full-path byte order, not a depth-first walk. Directory names sort with a trailing `/`, so the file `a-b` sorts before `a/b`.
 
 ## TLS MinIO
 
-`deploy/minio/compose.yaml` runs MinIO with a generated certificate, a non-root user, and a policy that can list and get only the `docs/` prefix. The stage-16 tutorial generates the certificate and starts that file. Plain HTTP for local tests is the `minio` service in the repository `docker-compose.yml` (`127.0.0.1:9000`, bucket `diavasi`). HTTP requires `allow_http: true`.
+`deploy/minio/compose.yaml` is a sample, not what the stage-16 tutorial starts. The tutorial runs the same image with `docker run`, `HOME=/minio-home`, and the certificate mounted at `/minio-home/.minio/certs`. The compose file runs that image as uid 1000 with the same certificate path. An `mc` init creates the bucket and a user that can list and get only `docs/`. `/data` is a tmpfs, so the bucket is empty after a restart. A run of this file reached `https://127.0.0.1:9443/minio/health/live` and the init container exited 0. Generate `deploy/minio/certs/public.crt` and `private.key` before `docker compose up`; the directory is not in the repository. Plain HTTP for local tests is the `minio` service in the repository `docker-compose.yml` (`127.0.0.1:9000`, bucket `diavasi`). HTTP requires `allow_http: true`.
 
 ## Envelope
 
