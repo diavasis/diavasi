@@ -1,16 +1,18 @@
 use ::redb::TableDefinition;
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 
-/// Schema 3 tables. Values that name a record key store an [`crate::core::OrderingValue`],
-/// not a JSON string. The redb key is still text: `identity_key` of that value,
-/// so a prefix range stays a string range. v1 and v2 open into this layout in
-/// one transaction. A newer version fails closed. There is no downgrade.
+/// Schema 4 tables. Values that name a record key store an [`crate::core::OrderingValue`],
+/// not a JSON string. The redb key is [`crate::core::identity_row_key`]: a hex
+/// encoding that sorts like the value. v1 and v2 open into this layout in one
+/// transaction. v3 (the tagged v0.15.0 row shape, and the unreleased fixes
+/// branch that still said schema 3) is rewritten in that same transaction.
+/// A newer version fails closed. There is no downgrade.
 ///
 /// | Table | Key | Value |
 /// | --- | --- | --- |
-/// | `meta` | `schema_version` | `u32` = 3 |
+/// | `meta` | `schema_version` | `u32` = 4 |
 /// | `connections` | connection id | `ConnectionRecord` |
 /// | `groups` | group id | `GroupRecord` |
 /// | `checkpoints` | group id | `CheckpointRecord` |
@@ -43,7 +45,7 @@ pub const LEASE_EPOCH: TableDefinition<'_, &str, u64> = TableDefinition::new("le
 
 /// Build a composite store key for per-identity rows.
 ///
-/// `identity_key` is [`crate::core::identity_key`] of an [`crate::core::OrderingValue`].
+/// `identity_key` is [`crate::core::identity_row_key`] of an [`crate::core::OrderingValue`].
 pub fn composite_key(group_id: &str, identity_key: &str) -> String {
     format!("{group_id}\0{identity_key}")
 }

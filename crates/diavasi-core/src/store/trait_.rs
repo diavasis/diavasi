@@ -138,6 +138,25 @@ pub trait StateStore: Send + Sync {
         Ok(vec![])
     }
 
+    /// Ledger rows in `(after, through]`. `None` is unbounded on that side.
+    /// The default filters [`list_identity_ledger`]. The redb store reads the
+    /// order-preserving key range.
+    fn list_identity_ledger_span(
+        &self,
+        group_id: &GroupId,
+        after: Option<&crate::core::OrderingValue>,
+        through: Option<&crate::core::OrderingValue>,
+    ) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let rows = self.list_identity_ledger(group_id)?;
+        Ok(rows
+            .into_iter()
+            .filter(|entry| {
+                let id = &entry.identity;
+                after.is_none_or(|start| id > start) && through.is_none_or(|hi| id <= hi)
+            })
+            .collect())
+    }
+
     /// Remove one ledger row.
     fn delete_identity_ledger(
         &self,

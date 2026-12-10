@@ -562,6 +562,10 @@ impl ControlService {
             None => self.store.load_checkpoint(&gid)?,
         };
         let epoch = self.store.get_reconcile_epoch(&gid)?;
+        let waiting_for_consumer = live.as_ref().is_some_and(|snap| {
+            rec.run.as_ref().is_some_and(|run| run.boundary.is_finite())
+                && snap.consumers.is_empty()
+        });
         Ok(DiagnosticsView {
             group_id: id.to_string(),
             running,
@@ -625,6 +629,7 @@ impl ControlService {
                 }
             }),
             source_missing: epoch.as_ref().map(|e| e.source_missing),
+            waiting_for_consumer,
         })
     }
 
@@ -864,9 +869,14 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence, kind: &str) -
         run_id: None,
         reconcile: None,
         capabilities: None,
+        waiting_for_consumer: false,
     };
     super::dto::apply_run_to_view(&mut view, &run);
-    let caps = crate::core::contract_validate::capabilities_for(kind, rec.source_spec.as_ref());
+    let caps = if matches!(kind, "s3" | "file") {
+        crate::core::object_capabilities(rec.source_spec.as_ref())
+    } else {
+        crate::core::contract_validate::capabilities_for(kind, rec.source_spec.as_ref())
+    };
     view.capabilities = Some(CapabilityView {
         best_effort: caps.best_effort,
         monotonic: caps.monotonic,

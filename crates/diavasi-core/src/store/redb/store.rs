@@ -28,8 +28,8 @@ use crate::store::trait_::StateStore;
 use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 
 use crate::core::{
-    IdentityLedgerEntry, OrderingValue, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry,
-    RedrivePending, identity_key,
+    IdentityLedgerEntry, IdentityLedgerState, OrderingValue, QuarantineEntry, QuarantineReason,
+    ReconcileEpoch, RedriveAuditEntry, RedrivePending, identity_row_key, parse_identity_key,
 };
 
 use super::keys::{
@@ -123,7 +123,7 @@ impl RedbStore {
         Ok(())
     }
 
-    /// Tables for schema 3 are already open in the caller's write transaction.
+    /// Tables for the migration are already open in the caller's write transaction.
     /// Returning here drops that transaction, so a crash between table creation
     /// and the version write leaves the previous schema version on disk.
     fn abort_migration_before_version_write() -> StoreResult<()> {
@@ -194,7 +194,7 @@ impl RedbStore {
                 for (key, bytes) in updates {
                     groups.insert(key.as_str(), bytes.as_slice())?;
                 }
-                // Continue into v3 tables in the same transaction.
+                // Continue into the current tables in the same transaction.
                 let _ = txn.open_table(IDENTITY_LEDGER)?;
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
                 let _ = txn.open_table(QUARANTINE)?;
@@ -208,7 +208,7 @@ impl RedbStore {
             txn.commit()?;
             return Ok(());
         }
-        // v2 -> v3: create identity ledger / reconcile / quarantine tables.
+        // v2 -> current: create identity ledger / reconcile / quarantine tables.
         // Does not reinterpret existing groups as reconciled.
         if from == 2 {
             let txn = self.db.begin_write()?;
@@ -226,10 +226,34 @@ impl RedbStore {
             txn.commit()?;
             return Ok(());
         }
+        // v3 -> v4: tagged v0.15.0 stored identity_json and window_*_json.
+        // The unreleased fixes branch stored OrderingValue at schema 3, keyed
+        // by JSON text that does not sort like the value. Both become the
+        // schema 4 row shape, keyed by identity_row_key, in one transaction.
+        if from == 3 {
+            return self.migrate_v3_to_v4();
+        }
         Err(StoreError::SchemaVersion {
             found: from,
             supported: SCHEMA_VERSION,
         })
+    }
+
+    fn migrate_v3_to_v4(&self) -> StoreResult<()> {
+        let txn = self.db.begin_write()?;
+        {
+            rewrite_composite(&txn, IDENTITY_LEDGER, decode_ledger_v3)?;
+            rewrite_composite(&txn, QUARANTINE, decode_quarantine_v3)?;
+            rewrite_epochs(&txn)?;
+            rewrite_pending(&txn)?;
+            rewrite_audit(&txn)?;
+            let _ = txn.open_table(LEASE_EPOCH)?;
+            Self::abort_migration_before_version_write()?;
+            let mut meta = txn.open_table(META)?;
+            meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Write a consistent copy of the store to `path`, which must not exist.
@@ -504,7 +528,7 @@ impl StateStore for RedbStore {
         group_id: &GroupId,
         entry: &IdentityLedgerEntry,
     ) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(&entry.identity));
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
@@ -520,7 +544,7 @@ impl StateStore for RedbStore {
         group_id: &GroupId,
         identity: &OrderingValue,
     ) -> StoreResult<Option<IdentityLedgerEntry>> {
-        let key = composite_key(group_id.as_str(), &identity_key(identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(identity));
         let txn = self.db.begin_read()?;
         let table = match txn.open_table(IDENTITY_LEDGER) {
             Ok(t) => t,
@@ -575,7 +599,7 @@ impl StateStore for RedbStore {
     }
 
     fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(&entry.identity));
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
@@ -587,7 +611,7 @@ impl StateStore for RedbStore {
     }
 
     fn delete_quarantine(&self, group_id: &GroupId, identity: &OrderingValue) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(identity));
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(QUARANTINE)?;
@@ -615,6 +639,37 @@ impl StateStore for RedbStore {
         Ok(out)
     }
 
+    fn list_identity_ledger_span(
+        &self,
+        group_id: &GroupId,
+        after: Option<&OrderingValue>,
+        through: Option<&OrderingValue>,
+    ) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(IDENTITY_LEDGER) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let start = match after {
+            Some(value) => format!("{}\0{}\0", group_id.as_str(), identity_row_key(value)),
+            None => format!("{}\0", group_id.as_str()),
+        };
+        let end = match through {
+            Some(value) => format!("{}\0{}\0", group_id.as_str(), identity_row_key(value)),
+            None => {
+                let id = group_id.as_str();
+                format!("{id}\u{1}")
+            }
+        };
+        let mut out = Vec::new();
+        for item in table.range(start.as_str()..end.as_str())? {
+            let (_, v) = item?;
+            out.push(Self::decode(v.value())?);
+        }
+        Ok(out)
+    }
+
     fn list_identity_ledger(&self, group_id: &GroupId) -> StoreResult<Vec<IdentityLedgerEntry>> {
         let prefix = format!("{}\0", group_id.as_str());
         let txn = self.db.begin_read()?;
@@ -637,7 +692,7 @@ impl StateStore for RedbStore {
         group_id: &GroupId,
         identity: &OrderingValue,
     ) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(identity));
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(IDENTITY_LEDGER)?;
@@ -696,7 +751,7 @@ impl StateStore for RedbStore {
             if !ledger.is_empty() {
                 let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
                 for entry in ledger {
-                    let row_key = composite_key(key, &identity_key(&entry.identity));
+                    let row_key = composite_key(key, &identity_row_key(&entry.identity));
                     let bytes = Self::encode(entry)?;
                     ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
                 }
@@ -719,7 +774,7 @@ impl StateStore for RedbStore {
         {
             let mut table = txn.open_table(IDENTITY_LEDGER)?;
             for entry in entries {
-                let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
+                let key = composite_key(group_id.as_str(), &identity_row_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 table.insert(key.as_str(), bytes.as_slice())?;
             }
@@ -754,13 +809,13 @@ impl StateStore for RedbStore {
             checkpoints.insert(key, checkpoint_bytes.as_slice())?;
             let mut quarantine_table = txn.open_table(QUARANTINE)?;
             for entry in quarantine {
-                let row_key = composite_key(key, &identity_key(&entry.identity));
+                let row_key = composite_key(key, &identity_row_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 quarantine_table.insert(row_key.as_str(), bytes.as_slice())?;
             }
             let mut ledger_table = txn.open_table(IDENTITY_LEDGER)?;
             for entry in ledger {
-                let row_key = composite_key(key, &identity_key(&entry.identity));
+                let row_key = composite_key(key, &identity_row_key(&entry.identity));
                 let bytes = Self::encode(entry)?;
                 ledger_table.insert(row_key.as_str(), bytes.as_slice())?;
             }
@@ -775,7 +830,7 @@ impl StateStore for RedbStore {
             "{}\0{:020}\0{}",
             group_id.as_str(),
             entry.at_ms,
-            identity_key(&entry.identity)
+            identity_row_key(&entry.identity)
         );
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
@@ -788,7 +843,7 @@ impl StateStore for RedbStore {
     }
 
     fn put_redrive_pending(&self, group_id: &GroupId, entry: &RedrivePending) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(&entry.identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(&entry.identity));
         let bytes = Self::encode(entry)?;
         let txn = self.db.begin_write()?;
         {
@@ -821,7 +876,7 @@ impl StateStore for RedbStore {
         group_id: &GroupId,
         identity: &OrderingValue,
     ) -> StoreResult<()> {
-        let key = composite_key(group_id.as_str(), &identity_key(identity));
+        let key = composite_key(group_id.as_str(), &identity_row_key(identity));
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(REDRIVE_PENDING)?;
@@ -836,4 +891,202 @@ impl StateStore for RedbStore {
 fn prefix_bounds(prefix: &str) -> (String, String) {
     let id = prefix.trim_end_matches('\0');
     (format!("{id}\0"), format!("{id}\u{1}"))
+}
+
+fn bad_row(msg: impl std::fmt::Display) -> StoreError {
+    use serde::de::Error;
+    StoreError::Serde(serde_json::Error::custom(msg.to_string()))
+}
+
+fn ordering_from_json(raw: &str) -> StoreResult<OrderingValue> {
+    parse_identity_key(raw).ok_or_else(|| bad_row(format!("not an ordering value: {raw}")))
+}
+
+#[derive(serde::Deserialize)]
+struct V015LedgerRow {
+    identity_json: String,
+    first_seen_epoch: u64,
+    last_seen_epoch: u64,
+    state: IdentityLedgerState,
+    attempts: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct V015QuarantineRow {
+    identity_json: String,
+    reason: QuarantineReason,
+    attempts: u32,
+    quarantined_at_ms: u64,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct V015EpochRow {
+    epoch_id: u64,
+    #[serde(default)]
+    window_hi_json: Option<String>,
+    #[serde(default)]
+    window_lo_json: Option<String>,
+    #[serde(default)]
+    continuation_json: Option<String>,
+    completed: bool,
+    rediscovered: u64,
+    late_beyond_window: u64,
+}
+
+fn decode_ledger_v3(bytes: &[u8]) -> StoreResult<(OrderingValue, Vec<u8>)> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let entry = if value.get("identity_json").is_some() {
+        let old: V015LedgerRow = serde_json::from_value(value)?;
+        IdentityLedgerEntry {
+            identity: ordering_from_json(&old.identity_json)?,
+            first_seen_epoch: old.first_seen_epoch,
+            last_seen_epoch: old.last_seen_epoch,
+            state: old.state,
+            attempts: old.attempts,
+        }
+    } else {
+        serde_json::from_value(value)?
+    };
+    let encoded = serde_json::to_vec(&entry)?;
+    Ok((entry.identity, encoded))
+}
+
+fn decode_quarantine_v3(bytes: &[u8]) -> StoreResult<(OrderingValue, Vec<u8>)> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let entry = if value.get("identity_json").is_some() {
+        let old: V015QuarantineRow = serde_json::from_value(value)?;
+        QuarantineEntry {
+            identity: ordering_from_json(&old.identity_json)?,
+            reason: old.reason,
+            attempts: old.attempts,
+            quarantined_at_ms: old.quarantined_at_ms,
+            note: old.note,
+            history: Vec::new(),
+        }
+    } else {
+        serde_json::from_value(value)?
+    };
+    let encoded = serde_json::to_vec(&entry)?;
+    Ok((entry.identity, encoded))
+}
+
+type CompositeDecode = fn(&[u8]) -> StoreResult<(OrderingValue, Vec<u8>)>;
+
+fn rewrite_composite(
+    txn: &::redb::WriteTransaction,
+    def: ::redb::TableDefinition<'_, &str, &[u8]>,
+    decode: CompositeDecode,
+) -> StoreResult<()> {
+    let mut table = txn.open_table(def)?;
+    let mut rows = Vec::new();
+    for item in table.iter()? {
+        let (key, value) = item?;
+        rows.push((key.value().to_string(), value.value().to_vec()));
+    }
+    for (key, bytes) in rows {
+        let (identity, encoded) = decode(&bytes)?;
+        let (group, _) = key
+            .split_once('\0')
+            .ok_or_else(|| bad_row(format!("row key has no group: {key}")))?;
+        let new_key = composite_key(group, &identity_row_key(&identity));
+        if new_key != key {
+            table.remove(key.as_str())?;
+        }
+        table.insert(new_key.as_str(), encoded.as_slice())?;
+    }
+    Ok(())
+}
+
+fn rewrite_epochs(txn: &::redb::WriteTransaction) -> StoreResult<()> {
+    let mut table = txn.open_table(RECONCILE_EPOCHS)?;
+    let mut rows = Vec::new();
+    for item in table.iter()? {
+        let (key, value) = item?;
+        rows.push((key.value().to_string(), value.value().to_vec()));
+    }
+    for (key, bytes) in rows {
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let legacy = value.get("window_lo_json").is_some()
+            || value.get("window_hi_json").is_some()
+            || value.get("continuation_json").is_some()
+            || (value.get("bands").is_none() && value.get("ledger_rows").is_none());
+        let epoch = if legacy {
+            let old: V015EpochRow = serde_json::from_value(value)?;
+            ReconcileEpoch {
+                epoch_id: old.epoch_id,
+                window_hi: old
+                    .window_hi_json
+                    .as_deref()
+                    .map(ordering_from_json)
+                    .transpose()?,
+                window_lo: old
+                    .window_lo_json
+                    .as_deref()
+                    .map(ordering_from_json)
+                    .transpose()?,
+                continuation: old
+                    .continuation_json
+                    .as_deref()
+                    .map(ordering_from_json)
+                    .transpose()?,
+                completed: old.completed,
+                rediscovered: old.rediscovered,
+                late_beyond_window: old.late_beyond_window,
+                ..ReconcileEpoch::default()
+            }
+        } else {
+            serde_json::from_value(value)?
+        };
+        let encoded = serde_json::to_vec(&epoch)?;
+        table.insert(key.as_str(), encoded.as_slice())?;
+    }
+    Ok(())
+}
+
+fn rewrite_pending(txn: &::redb::WriteTransaction) -> StoreResult<()> {
+    let mut table = txn.open_table(REDRIVE_PENDING)?;
+    let mut rows = Vec::new();
+    for item in table.iter()? {
+        let (key, value) = item?;
+        rows.push((key.value().to_string(), value.value().to_vec()));
+    }
+    for (key, bytes) in rows {
+        let entry: RedrivePending = serde_json::from_slice(&bytes)?;
+        let (group, _) = key
+            .split_once('\0')
+            .ok_or_else(|| bad_row(format!("pending key has no group: {key}")))?;
+        let new_key = composite_key(group, &identity_row_key(&entry.identity));
+        if new_key != key {
+            table.remove(key.as_str())?;
+        }
+        table.insert(new_key.as_str(), bytes.as_slice())?;
+    }
+    Ok(())
+}
+
+fn rewrite_audit(txn: &::redb::WriteTransaction) -> StoreResult<()> {
+    let mut table = txn.open_table(REDRIVE_AUDIT)?;
+    let mut rows = Vec::new();
+    for item in table.iter()? {
+        let (key, value) = item?;
+        rows.push((key.value().to_string(), value.value().to_vec()));
+    }
+    for (key, bytes) in rows {
+        let entry: RedriveAuditEntry = serde_json::from_slice(&bytes)?;
+        let (group, _) = key
+            .split_once('\0')
+            .ok_or_else(|| bad_row(format!("audit key has no group: {key}")))?;
+        let new_key = format!(
+            "{group}\0{:020}\0{}",
+            entry.at_ms,
+            identity_row_key(&entry.identity)
+        );
+        if new_key != key {
+            table.remove(key.as_str())?;
+        }
+        table.insert(new_key.as_str(), bytes.as_slice())?;
+    }
+    Ok(())
 }

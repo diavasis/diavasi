@@ -73,7 +73,6 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
             sealed: true,
             reconciled: false,
         },
-        "s3" | "file" => object_capabilities(source_spec),
         _ => SourceCapabilities {
             best_effort: true,
             monotonic: false,
@@ -86,7 +85,10 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
 /// Mode matrix for `s3` and `file`. Lexicographic listing is not monotonic
 /// arrival: monotonic is offered only when the operator sets `ordering` to
 /// `producer_monotonic`, and never for a directory bucket.
-fn object_capabilities(source_spec: Option<&serde_json::Value>) -> SourceCapabilities {
+///
+/// Factories call this. [`capabilities_for`] does not, so a kind string in
+/// the core crate cannot pretend to be an object source.
+pub fn object_capabilities(source_spec: Option<&serde_json::Value>) -> SourceCapabilities {
     let mode = source_spec
         .and_then(|spec| spec.get("mode"))
         .and_then(|value| value.as_str())
@@ -167,6 +169,18 @@ pub fn resolve_boundary(
     source_spec: Option<&serde_json::Value>,
 ) -> Result<SourceBoundary, ContractValidationError> {
     if let Some(b) = boundary {
+        if let SourceBoundary::Snapshot { snapshot_id } = b {
+            if let Some(sha) = source_spec
+                .and_then(|spec| spec.pointer("/manifest/sha256"))
+                .and_then(|value| value.as_str())
+            {
+                if !sha.is_empty() && snapshot_id != sha {
+                    return Err(ContractValidationError(
+                        "source_boundary snapshot_id must match manifest.sha256".into(),
+                    ));
+                }
+            }
+        }
         return Ok(b.clone());
     }
     if kind == "synthetic" && total_records > 0 && mode == ConsumptionMode::Sealed {
@@ -292,7 +306,11 @@ pub fn validate_contract(
             "inventory mode is deferred; AWS Inventory reports are untested".into(),
         ));
     }
-    let caps = capabilities_for(kind, source_spec);
+    let caps = if matches!(kind, "s3" | "file") {
+        object_capabilities(source_spec)
+    } else {
+        capabilities_for(kind, source_spec)
+    };
     if !caps.supports(mode) {
         if matches!(kind, "s3" | "file") && mode == ConsumptionMode::Monotonic {
             let directory = source_spec
@@ -669,17 +687,17 @@ mod tests {
     #[test]
     fn object_modes_match_the_matrix_and_pin_the_digest() {
         let list = serde_json::json!({"mode": "list"});
-        let caps = capabilities_for("s3", Some(&list));
+        let caps = object_capabilities(Some(&list));
         assert!(caps.best_effort);
         assert!(!caps.monotonic);
         let ordered = serde_json::json!({"mode": "list", "ordering": "producer_monotonic"});
-        assert!(capabilities_for("s3", Some(&ordered)).monotonic);
+        assert!(object_capabilities(Some(&ordered)).monotonic);
         let directory = serde_json::json!({
             "mode": "list",
             "ordering": "producer_monotonic",
             "bucket_type": "directory"
         });
-        assert!(!capabilities_for("s3", Some(&directory)).monotonic);
+        assert!(!object_capabilities(Some(&directory)).monotonic);
         let err = validate_contract(
             "s3",
             Some("s3"),
@@ -695,7 +713,7 @@ mod tests {
             "mode": "manifest",
             "manifest": {"sha256": "abc"}
         });
-        assert!(capabilities_for("file", Some(&manifest)).sealed);
+        assert!(object_capabilities(Some(&manifest)).sealed);
         let boundary =
             resolve_boundary("s3", 0, ConsumptionMode::Sealed, None, Some(&manifest)).unwrap();
         assert_eq!(

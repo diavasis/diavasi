@@ -12,12 +12,12 @@ A consumer group should be able to hand work to many workers when the work is "p
 
 One crate, `diavasi-adapter-object`, registers kinds `s3` and `file`. The payload is a `diavasi.object.v1` JSON envelope: source id, key, identity, an opaque version, and a retrieval descriptor (`bucket` plus an optional endpoint, or `root_id` plus a relative path). There is no credential and no signed URL. The worker fetches the bytes itself and acks only after its own durable work. A missing object or a failed version check is a NACK (`missing` or `version_mismatch`). The server does not substitute a newer object.
 
-The S3 client is Apache Arrow `object_store` 0.11.2 (Apache-2.0), feature `aws`, not the AWS SDK. The APIs this release calls are:
+The S3 client is Apache Arrow `object_store` 0.14.2 (Apache-2.0), feature `aws`, not the AWS SDK. 0.11.2 pulled `quick-xml` 0.37 (`RUSTSEC-2026-0194` and `RUSTSEC-2026-0195`). 0.14.2 depends on `quick-xml` 0.41, which closes both, so `deny.toml` has no advisory ignore for them. The builder is `AmazonS3Builder::new()` plus an allowlist of credential and region variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`). 0.14.2 has the file form of the container authorization token and no raw `AWS_CONTAINER_AUTHORIZATION_TOKEN`. `AWS_ENDPOINT` and `AWS_ALLOW_HTTP` are not copied; the endpoint and HTTP policy come from the spec. A custom CA is added to client options that already carry proxy settings. `RetryConfig` retries transport failures. The outer loop retries only `Throttled`. Errors match `object_store::Error` variants. A `Generic` error uses the HTTP status from its source chain, not a search of the object key. The APIs this release calls are:
 
-- `AmazonS3Builder::{new, from_env, with_bucket_name, with_region, with_endpoint, with_access_key_id, with_secret_access_key, with_token, with_virtual_hosted_style_request, with_allow_http, with_client_options, build}`
-- `ClientOptions::with_root_certificate` and `Certificate::from_pem`
-- `ObjectStore::list_with_offset`, `get`, `get_opts`, `put`, `head`
-- `ObjectMeta::{e_tag, version, size}`
+- `AmazonS3Builder::{new, with_config, with_bucket_name, with_region, with_endpoint, with_access_key_id, with_secret_access_key, with_token, with_virtual_hosted_style_request, with_retry, with_client_options, build}`
+- `ClientOptions::{with_allow_http, with_proxy_url, with_proxy_excludes, with_root_certificate}` and `Certificate::from_pem`
+- `ObjectStore::{list, list_with_offset, get_opts}` (`head` is `get_opts` with `head: true`; `put` is `ObjectStoreExt::put` on a concrete client)
+- `ObjectMeta::{e_tag, version, size}` and `GetOptions::{if_match, version}`
 - `GetOptions::{if_match, version}`
 
 `list_with_offset` returns keys strictly greater than the offset. The trait does not promise order. S3 listings are lexicographic and the adapter sorts each page by key before emitting it. Continuation tokens stay inside one scan. The cursor is the last key.

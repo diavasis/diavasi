@@ -95,7 +95,7 @@ pub enum RuntimeCommand {
         /// The requested identities.
         keys: Vec<OrderingValue>,
         /// The records those identities currently have, or why the read failed.
-        result: Result<Vec<Record>, SourceError>,
+        result: Result<crate::core::ExactPage, SourceError>,
     },
     /// Read positions, counts, and consumers in one call.
     LiveSnapshot {

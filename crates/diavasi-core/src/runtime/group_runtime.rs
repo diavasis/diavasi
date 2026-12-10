@@ -201,7 +201,9 @@ where
         let mut reconcile_turn = false;
         // A redrive's exact fetch must land before an empty forward fetch
         // drains a finite group. Draining drops rediscovery on the floor.
-        let mut exact_pending = false;
+        // A counter, not a bool: a second send that fails must not clear an
+        // in-flight request, and each reply decrements once.
+        let mut exact_pending: u32 = 0;
         // A command taken from the mailbox while collecting acks, handled next.
         let mut stashed: Option<RuntimeCommand> = None;
         let mut last_checkpoint = Instant::now();
@@ -218,12 +220,16 @@ where
             durable.apply_reconcile_policy_to_engine();
             durable.snapshot_to_store()?;
             if let Some(requests) = &fetch_requests {
-                let keys = durable.external_scheduled()?;
-                if !keys.is_empty() {
-                    exact_pending = requests.try_send(FetchRequest::Exact { keys }).is_ok();
+                let mut keys = durable.external_scheduled()?;
+                for row in durable.list_redrive_pending()? {
+                    if !keys.contains(&row.identity) {
+                        keys.push(row.identity);
+                    }
+                }
+                if !keys.is_empty() && requests.try_send(FetchRequest::Exact { keys }).is_ok() {
+                    exact_pending = exact_pending.saturating_add(1);
                 }
             }
-            durable.clear_redrive_pending()?;
             loop {
                 let cmd = match stashed.take() {
                     Some(cmd) => cmd,
@@ -415,11 +421,14 @@ where
                             Ok(applied) => {
                                 if let Some(ordering) = applied.fetch.clone() {
                                     if let Some(requests) = &fetch_requests {
-                                        exact_pending = requests
+                                        if requests
                                             .try_send(FetchRequest::Exact {
                                                 keys: vec![ordering],
                                             })
-                                            .is_ok();
+                                            .is_ok()
+                                        {
+                                            exact_pending = exact_pending.saturating_add(1);
+                                        }
                                     }
                                 }
                                 if !dry_run {
@@ -541,11 +550,48 @@ where
                             }
                         }
                     }
-                    RuntimeCommand::ExactFetched { keys: _, result } => {
-                        exact_pending = false;
+                    RuntimeCommand::ExactFetched { keys, result } => {
+                        exact_pending = exact_pending.saturating_sub(1);
                         match result {
-                            Ok(records) => {
-                                if let Err(err) = durable.engine_mut().ingest_rediscovery(records) {
+                            Ok(page) => {
+                                for key in &keys {
+                                    if page.records.iter().any(|record| &record.ordering == key) {
+                                        continue;
+                                    }
+                                    let label = page
+                                        .misses
+                                        .iter()
+                                        .find(|(missed, _)| missed == key)
+                                        .map(|(_, kind)| match kind {
+                                            crate::core::ExactMissKind::VersionMismatch => {
+                                                "version_mismatch"
+                                            }
+                                            crate::core::ExactMissKind::SourceMissing => {
+                                                "source_missing"
+                                            }
+                                        })
+                                        .unwrap_or("source_missing");
+                                    if let Err(err) = durable.note_exact_miss(key, label) {
+                                        tracing::warn!(
+                                            group_id = %group_label,
+                                            error = %err,
+                                            "redrive miss bookkeeping failed"
+                                        );
+                                    }
+                                }
+                                for record in &page.records {
+                                    if let Err(err) = durable.note_exact_injected(&record.ordering)
+                                    {
+                                        tracing::warn!(
+                                            group_id = %group_label,
+                                            error = %err,
+                                            "redrive inject bookkeeping failed"
+                                        );
+                                    }
+                                }
+                                if let Err(err) =
+                                    durable.engine_mut().ingest_rediscovery(page.records)
+                                {
                                     tracing::warn!(
                                         group_id = %group_label,
                                         error = %err,
@@ -554,6 +600,25 @@ where
                                 }
                             }
                             Err(err) => {
+                                if matches!(
+                                    err,
+                                    SourceError::Missing(_) | SourceError::VersionMismatch(_)
+                                ) {
+                                    let label = if matches!(err, SourceError::VersionMismatch(_)) {
+                                        "version_mismatch"
+                                    } else {
+                                        "source_missing"
+                                    };
+                                    for key in &keys {
+                                        if let Err(note) = durable.note_exact_miss(key, label) {
+                                            tracing::warn!(
+                                                group_id = %group_label,
+                                                error = %note,
+                                                "redrive miss bookkeeping failed"
+                                            );
+                                        }
+                                    }
+                                }
                                 observe.record_adapter_error(&group_label, &adapter);
                                 tracing::warn!(
                                     group_id = %group_label,
@@ -601,11 +666,16 @@ where
                             }
                         }
                         reconcile_turn = false;
+                        // A finite group that fetches before anyone joins can
+                        // return an empty page, drain, and then refuse the
+                        // join. Hold the forward read until a consumer is
+                        // joined. This applies to every finite boundary, not
+                        // only object and file groups.
                         if durable.run().boundary.is_finite() && !durable.engine().has_consumers() {
                             continue;
                         }
                         let slots = durable.engine().buffer_free_records();
-                        if slots == 0 || exact_pending {
+                        if slots == 0 || exact_pending > 0 {
                             continue;
                         }
                         match &fetch_requests {
@@ -633,7 +703,7 @@ where
                                     );
                                 }
                                 pacing.record(fetched == 0, Instant::now());
-                                if fetched == 0 && !exact_pending {
+                                if fetched == 0 && exact_pending == 0 {
                                     maybe_exhaust_finite(&mut durable)?;
                                 }
                             }
@@ -680,7 +750,7 @@ where
                             );
                         }
                         pacing.record(empty, Instant::now());
-                        if empty && !exact_pending {
+                        if empty && exact_pending == 0 {
                             maybe_exhaust_finite(&mut durable)?;
                         }
                     }

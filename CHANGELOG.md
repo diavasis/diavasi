@@ -11,6 +11,8 @@ In review. Not tagged.
 - Local files are confined with a directory file descriptor (`openat2` and `RESOLVE_BENEATH` on Linux when the syscall works; `O_NOFOLLOW` component walks elsewhere). A string prefix is not the confinement check.
 - Metrics: `diavasi_object_source_errors_total`, list calls, listed keys, metadata bytes, and scan progress. Labels do not contain keys or paths.
 - Group GET and `diavasi group show` include the resolved capabilities and `source_spec.mode`.
+- A finite group does not fetch until a consumer has joined. The group would otherwise drain on an empty first page and then refuse the join. Group GET and diagnostics report `waiting_for_consumer` while that wait holds.
+- The S3 client is `object_store` 0.14.2. That closes the `quick-xml` advisories pinned by 0.11.2. Credential environment variables are an allowlist. `AWS_ENDPOINT` is not one of them. An empty connection secret is accepted for `s3` and `file` and rejected for every other kind.
 
 ### Rust API
 
@@ -22,7 +24,7 @@ In review. Not tagged.
 
 ### Upgrade and rollback
 
-Schema stays at 3. A 0.15 store opens unchanged. Object groups do not exist in a 0.15 store, so there is no cursor to migrate. Rolling back to 0.15 means not opening object groups; the 0.15 binary does not know kinds `s3` and `file` and will refuse to start those groups. Copy the store before upgrading if you need a 0.15 process to keep serving the same file.
+Schema is 4. Opening a store from tag `v0.15.0` (schema 3) rewrites `identity_ledger`, `quarantine`, and `reconcile_epochs` in one transaction: `identity_json` and `window_*_json` become `OrderingValue` fields, new columns take their defaults, and ledger and quarantine rows are re-keyed so the key order matches the ordering value. `redrive_audit`, `redrive_pending`, and `lease_epoch` are created empty when they are missing. A crash before that transaction commits leaves schema 3. There is no downgrade. Copy the store with `diavasi store backup <path>` before the first open. To roll back, stop the server and start the 0.15 binary on that copy. A 0.15 binary refuses schema 4. `v0.15.1` is not tagged; this migration is the upgrade path from tag `v0.15.0`. The 0.15 binary does not know kinds `s3` and `file`.
 
 ## 0.15.0 — Reconciliation and recovery
 

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +23,19 @@ pub struct RedriveApply {
     /// An identity the engine could not build locally. The runtime loads it
     /// with `fetch_exact`.
     pub fetch: Option<OrderingValue>,
+}
+
+/// Snapshot scheduling compares the first atom with the forward frontier.
+/// A missing frontier schedules nothing: those keys still belong to the
+/// forward read.
+fn snapshot_key_in_scope(ordering: &OrderingValue, frontier: &LogicalCursor) -> bool {
+    let Some(frontier) = frontier else {
+        return false;
+    };
+    match (ordering.atoms().first(), frontier.atoms().first()) {
+        (Some(key), Some(frontier_key)) => key <= frontier_key,
+        _ => false,
+    }
 }
 
 fn unix_ms() -> u64 {
@@ -539,7 +553,19 @@ impl<S: StateStore> DurableGroup<S> {
                 fetch: None,
             });
         }
-        self.store.delete_quarantine(&gid, &row.identity)?;
+        let synthetic = self.engine.synthetic_record(&ordering);
+        if synthetic.is_some() {
+            self.store.delete_quarantine(&gid, &row.identity)?;
+        } else {
+            self.store.put_redrive_pending(
+                &gid,
+                &RedrivePending {
+                    identity: ordering.clone(),
+                    actor: actor.to_string(),
+                    at_ms: unix_ms(),
+                },
+            )?;
+        }
         self.store.put_identity_ledger(
             &gid,
             &IdentityLedgerEntry {
@@ -561,7 +587,7 @@ impl<S: StateStore> DurableGroup<S> {
             },
         )?;
         self.engine.forget_quarantine(&ordering);
-        if let Some(record) = self.engine.synthetic_record(&ordering) {
+        if let Some(record) = synthetic {
             self.engine.ingest_rediscovery(vec![record])?;
             return Ok(RedriveApply {
                 redriven: true,
@@ -630,8 +656,47 @@ impl<S: StateStore> DurableGroup<S> {
         Ok(true)
     }
 
+    /// Pending redrives waiting for `fetch_exact`.
+    pub fn list_redrive_pending(&self) -> StoreResult<Vec<RedrivePending>> {
+        self.store.list_redrive_pending(self.group_id())
+    }
+
+    /// The exact fetch injected this identity. Drop its pending marker.
+    /// Quarantine was already cleared when the redrive was accepted.
+    pub fn note_exact_injected(&self, identity: &OrderingValue) -> StoreResult<()> {
+        self.store.delete_quarantine(self.group_id(), identity)?;
+        self.store.delete_redrive_pending(self.group_id(), identity)
+    }
+
+    /// Record that an exact fetch did not inject `identity`. The quarantine
+    /// row stays. `result` is `source_missing` or `version_mismatch`.
+    pub fn note_exact_miss(&mut self, identity: &OrderingValue, result: &str) -> StoreResult<()> {
+        let gid = self.group_id().clone();
+        self.store.put_identity_ledger(
+            &gid,
+            &IdentityLedgerEntry {
+                identity: identity.clone(),
+                first_seen_epoch: 0,
+                last_seen_epoch: 0,
+                state: IdentityLedgerState::SourceMissing,
+                attempts: 0,
+            },
+        )?;
+        self.store.put_redrive_audit(
+            &gid,
+            &RedriveAuditEntry {
+                identity: identity.clone(),
+                at_ms: unix_ms(),
+                previous_reason: result.to_string(),
+                actor: "fetch_exact".into(),
+                result: result.to_string(),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Drop pending redrive markers. Ledger `Scheduled` rows stay so open
-    /// replays them. Call this once the runtime has started.
+    /// replays them.
     pub fn clear_redrive_pending(&self) -> StoreResult<()> {
         let rows = self.store.list_redrive_pending(self.group_id())?;
         for row in rows {
@@ -804,7 +869,11 @@ impl<S: StateStore> DurableGroup<S> {
         let mut entries = Vec::new();
         let mut records = Vec::new();
         let mut inserted = 0u64;
+        let frontier = self.engine.fetched_cursor().clone();
         for record in page.records {
+            if snapshot && !snapshot_key_in_scope(&record.ordering, &frontier) {
+                continue;
+            }
             if epoch.ledger_rows.saturating_add(inserted) >= quota {
                 self.note_quota_exhausted(&mut epoch, on_quota);
                 break;
@@ -860,7 +929,15 @@ impl<S: StateStore> DurableGroup<S> {
             scan_hi.is_some()
         };
         if scan_this_page {
-            let ledger = self.store.list_identity_ledger(&gid)?;
+            let through = if snapshot && page.window_complete {
+                None
+            } else {
+                scan_hi.as_ref()
+            };
+            let ledger =
+                self.store
+                    .list_identity_ledger_span(&gid, scan_start.as_ref(), through)?;
+            let returned_set: HashSet<&OrderingValue> = returned.iter().collect();
             let mut missing_rows = Vec::new();
             for entry in ledger {
                 let id = &entry.identity;
@@ -880,7 +957,7 @@ impl<S: StateStore> DurableGroup<S> {
                 } else {
                     false
                 };
-                if !in_span || returned.iter().any(|seen| seen == id) {
+                if !in_span || returned_set.contains(id) {
                     continue;
                 }
                 if !matches!(
@@ -928,7 +1005,13 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.completed = true;
         }
         if epoch.completed {
-            if let Some(lo) = epoch.window_lo.clone() {
+            if snapshot {
+                if let Some(frontier) = self.engine.fetched_cursor().clone() {
+                    epoch.snapshot_frontier = Some(frontier.clone());
+                    let pruned = self.prune_snapshot(&frontier, epoch.epoch_id)?;
+                    epoch.ledger_rows = epoch.ledger_rows.saturating_sub(pruned);
+                }
+            } else if let Some(lo) = epoch.window_lo.clone() {
                 let pruned = self.prune_acknowledged_below(&lo)?;
                 epoch.ledger_rows = epoch.ledger_rows.saturating_sub(pruned);
             }
@@ -965,6 +1048,38 @@ impl<S: StateStore> DurableGroup<S> {
         let stop = self.quota_stop;
         self.quota_stop = false;
         stop
+    }
+
+    /// Delete acknowledged and source-missing rows from an older snapshot
+    /// epoch when their key is at or below `frontier`. Rows above the frontier
+    /// were not in the scan: a restart reads forward from the commit point,
+    /// and an out-of-order ack above the frontier must stay.
+    fn prune_snapshot(&mut self, frontier: &OrderingValue, epoch_id: u64) -> StoreResult<u64> {
+        let Some(frontier_key) = frontier.atoms().first() else {
+            return Ok(0);
+        };
+        let gid = self.group_id().clone();
+        let entries = self.store.list_identity_ledger(&gid)?;
+        let mut removed = 0u64;
+        for entry in entries {
+            if !matches!(
+                entry.state,
+                IdentityLedgerState::Acknowledged | IdentityLedgerState::SourceMissing
+            ) {
+                continue;
+            }
+            if entry.last_seen_epoch >= epoch_id {
+                continue;
+            }
+            let Some(key) = entry.identity.atoms().first() else {
+                continue;
+            };
+            if key <= frontier_key {
+                self.store.delete_identity_ledger(&gid, &entry.identity)?;
+                removed = removed.saturating_add(1);
+            }
+        }
+        Ok(removed)
     }
 
     /// Delete acknowledged ledger rows that are below the window and at or

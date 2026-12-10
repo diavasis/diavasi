@@ -18,7 +18,7 @@ List and walk cursors are the key or the relative path. An overwrite of a key al
 
 ## S3 connection
 
-`config_json` holds `endpoint`, `region`, `path_style`, `allow_http` (default false), and an optional `ca_pem` path. The secret is `{"access_key_id","secret_access_key","session_token?"}` or empty. An empty secret uses the `object_store` environment chain: access keys, ECS task role, web identity, and instance metadata. It does not read AWS shared-config profiles or SSO.
+`config_json` holds `endpoint`, `region`, `path_style`, `allow_http` (default false), and an optional `ca_pem` path. The secret is `{"access_key_id","secret_access_key","session_token?"}` or empty. An empty secret does not call `AmazonS3Builder::from_env()`. The client copies only these variables, when they are set: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`. `object_store` 0.14.2 has the file form of the container token and no raw `AWS_CONTAINER_AUTHORIZATION_TOKEN`. `AWS_ENDPOINT`, `AWS_ALLOW_HTTP`, and other endpoint or transport variables are ignored. The endpoint and HTTP policy come from `config_json`. If none of the credential variables are set, the builder still uses instance metadata. Shared-config profiles and SSO are not read. `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` are applied on the same client options as `ca_pem`, so a custom CA does not drop the proxy.
 
 `source_spec` holds `bucket`, `prefix`, `mode`, and the manifest. Those fields are part of the run fingerprint. Connection settings are not.
 

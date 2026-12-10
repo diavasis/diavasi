@@ -478,14 +478,19 @@ impl Client {
                         eprintln!("error: invalid --config-json: {e}");
                         ExitCode::from(2)
                     })?;
+                let secret = secret.resolve().map_err(|err| {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                })?;
+                if secret.is_empty() && kind != "s3" && kind != "file" {
+                    eprintln!("error: connection secret is empty");
+                    return Err(ExitCode::from(2));
+                }
                 let body = ConnectionCreateRequest {
                     id,
                     kind,
                     config_json: config,
-                    secret: secret.resolve().map_err(|err| {
-                        eprintln!("error: {err}");
-                        ExitCode::from(2)
-                    })?,
+                    secret,
                 };
                 let v = self.post_json("/v1/connections", &body).await?;
                 self.print_value(&v, |v| {

@@ -198,6 +198,329 @@ pub fn hash_capped(bytes: &[u8], max_bytes: u64) -> Result<String, String> {
     Ok(sha256_hex(bytes))
 }
 
+/// Pulls one manifest entry at a time. The buffer holds the current entry, not the file.
+pub struct EntryPump {
+    buf: Vec<u8>,
+    header_done: bool,
+    finished: bool,
+    /// Entries already returned.
+    pub index: u64,
+    /// Set once the header has been checked.
+    pub namespace: Option<String>,
+    pub(crate) jsonl: bool,
+}
+
+impl EntryPump {
+    /// `jsonl` selects a header line plus one JSON object per line.
+    pub fn new(jsonl: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            header_done: false,
+            finished: false,
+            index: 0,
+            namespace: None,
+            jsonl,
+        }
+    }
+
+    /// Feed the next chunk. Completed entries are returned and dropped from the buffer.
+    pub fn push(&mut self, chunk: &[u8], max_entry: u64) -> Result<Vec<ManifestEntry>, String> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.buf.extend_from_slice(chunk);
+        self.drain(max_entry, false)
+    }
+
+    /// End of the object. A partial entry is an error.
+    pub fn finish(&mut self, max_entry: u64) -> Result<Vec<ManifestEntry>, String> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        let entries = self.drain(max_entry, true)?;
+        self.finished = true;
+        if !self.buf.iter().all(u8::is_ascii_whitespace) {
+            return Err("manifest ended inside an entry".into());
+        }
+        self.buf.clear();
+        Ok(entries)
+    }
+
+    fn drain(&mut self, max_entry: u64, eof: bool) -> Result<Vec<ManifestEntry>, String> {
+        let mut out = Vec::new();
+        if self.jsonl {
+            self.drain_jsonl(max_entry, eof, &mut out)?;
+        } else {
+            self.drain_json(max_entry, eof, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn drain_jsonl(
+        &mut self,
+        max_entry: u64,
+        eof: bool,
+        out: &mut Vec<ManifestEntry>,
+    ) -> Result<(), String> {
+        while let Some(split) = self.buf.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=split).collect();
+            self.take_line(&line, max_entry, out)?;
+        }
+        if eof && !self.buf.is_empty() {
+            let line = std::mem::take(&mut self.buf);
+            self.take_line(&line, max_entry, out)?;
+        }
+        if self.buf.len() as u64 > max_entry {
+            return Err(format!("manifest entry exceeds {max_entry} bytes"));
+        }
+        Ok(())
+    }
+
+    fn take_line(
+        &mut self,
+        line: &[u8],
+        max_entry: u64,
+        out: &mut Vec<ManifestEntry>,
+    ) -> Result<(), String> {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
+        }
+        if line.len() as u64 > max_entry {
+            return Err(format!("manifest entry exceeds {max_entry} bytes"));
+        }
+        if !self.header_done {
+            let header: Header =
+                serde_json::from_slice(line).map_err(|err| format!("manifest header: {err}"))?;
+            check_header(&header, true)?;
+            self.namespace = Some(header.namespace);
+            self.header_done = true;
+            return Ok(());
+        }
+        let entry: ManifestEntry =
+            serde_json::from_slice(line).map_err(|err| format!("manifest entry: {err}"))?;
+        self.index += 1;
+        out.push(entry);
+        Ok(())
+    }
+
+    fn drain_json(
+        &mut self,
+        max_entry: u64,
+        eof: bool,
+        out: &mut Vec<ManifestEntry>,
+    ) -> Result<(), String> {
+        if !self.header_done {
+            let Some(start) = find_entries_array(&self.buf) else {
+                if self.buf.len() as u64 > max_entry {
+                    return Err(format!("manifest header exceeds {max_entry} bytes"));
+                }
+                if eof {
+                    return Err("manifest has no entries array".into());
+                }
+                return Ok(());
+            };
+            let header_bytes = &self.buf[..start];
+            let header = header_from_prefix(header_bytes)?;
+            check_header(&header, false)?;
+            self.namespace = Some(header.namespace);
+            self.header_done = true;
+            self.buf.drain(..start);
+        }
+        loop {
+            let trimmed = trim_start(&self.buf);
+            if trimmed == self.buf.len() {
+                self.buf.clear();
+                break;
+            }
+            if self.buf[trimmed] == b']' {
+                self.finished = true;
+                self.buf.clear();
+                break;
+            }
+            if self.buf[trimmed] == b',' {
+                self.buf.drain(..=trimmed);
+                continue;
+            }
+            let Some(end) = json_object_end(&self.buf[trimmed..]) else {
+                if (self.buf.len() - trimmed) as u64 > max_entry {
+                    return Err(format!("manifest entry exceeds {max_entry} bytes"));
+                }
+                if eof {
+                    return Err("manifest ended inside an entry".into());
+                }
+                break;
+            };
+            let object = &self.buf[trimmed..trimmed + end];
+            let entry: ManifestEntry =
+                serde_json::from_slice(object).map_err(|err| format!("manifest entry: {err}"))?;
+            self.index += 1;
+            out.push(entry);
+            self.buf.drain(..trimmed + end);
+        }
+        Ok(())
+    }
+}
+
+fn check_header(header: &Header, jsonl: bool) -> Result<(), String> {
+    if header.schema != MANIFEST_SCHEMA {
+        return Err(format!("unknown manifest schema {}", header.schema));
+    }
+    if !header.sealed {
+        return Err("manifest sealed must be true".into());
+    }
+    if header.namespace.is_empty() || header.manifest_id.is_empty() {
+        return Err("manifest namespace and manifest_id are required".into());
+    }
+    if jsonl && header.entries.is_some() {
+        return Err("jsonl manifest header must not include entries".into());
+    }
+    Ok(())
+}
+
+fn header_from_prefix(prefix: &[u8]) -> Result<Header, String> {
+    let text = std::str::from_utf8(prefix).map_err(|_| "manifest is not utf-8".to_string())?;
+    let cut = text
+        .rfind("\"entries\"")
+        .ok_or("manifest has no entries array")?;
+    let mut stub = text[..cut].trim_end().trim_end_matches(',').to_string();
+    stub.push('}');
+    serde_json::from_str(&stub).map_err(|err| format!("manifest: {err}"))
+}
+
+fn find_entries_array(buf: &[u8]) -> Option<usize> {
+    let needle = b"\"entries\"";
+    let pos = buf
+        .windows(needle.len())
+        .position(|window| window == needle)?;
+    let mut rest = pos + needle.len();
+    while rest < buf.len() && buf[rest].is_ascii_whitespace() {
+        rest += 1;
+    }
+    if rest >= buf.len() || buf[rest] != b':' {
+        return None;
+    }
+    rest += 1;
+    while rest < buf.len() && buf[rest].is_ascii_whitespace() {
+        rest += 1;
+    }
+    if rest >= buf.len() || buf[rest] != b'[' {
+        return None;
+    }
+    Some(rest + 1)
+}
+
+fn trim_start(buf: &[u8]) -> usize {
+    buf.iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(buf.len())
+}
+
+fn json_object_end(buf: &[u8]) -> Option<usize> {
+    if buf.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, byte) in buf.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if *byte == b'\\' {
+                escape = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A positioned manifest reader. Pages resume from `pump.index`; a rewind seeks to 0.
+pub struct ManifestRead<R> {
+    reader: R,
+    /// Parser state. `index` is the next entry.
+    pub pump: EntryPump,
+    pending: std::collections::VecDeque<ManifestEntry>,
+    hasher: Sha256,
+    expected: String,
+    eof: bool,
+    max_entry: u64,
+    delivered: u64,
+}
+
+impl<R: std::io::Read> ManifestRead<R> {
+    /// Start at the beginning of `reader`.
+    pub fn new(reader: R, jsonl: bool, expected: String, max_entry: u64) -> Self {
+        Self {
+            reader,
+            pump: EntryPump::new(jsonl),
+            pending: std::collections::VecDeque::new(),
+            hasher: Sha256::new(),
+            expected,
+            eof: false,
+            max_entry,
+            delivered: 0,
+        }
+    }
+
+    /// Index of the next entry [`Self::pull`] will return.
+    pub fn delivered(&self) -> u64 {
+        self.delivered
+    }
+
+    /// Next `n` entries. The digest is checked when the reader reaches EOF.
+    pub fn pull(&mut self, n: usize) -> Result<Vec<ManifestEntry>, String> {
+        while self.pending.len() < n && !self.eof {
+            let mut buf = [0u8; 8 * 1024];
+            let read = self.reader.read(&mut buf).map_err(|err| err.to_string())?;
+            if read == 0 {
+                self.eof = true;
+                self.pending.extend(self.pump.finish(self.max_entry)?);
+                let digest = hex::encode(self.hasher.clone().finalize());
+                if !digest.eq_ignore_ascii_case(&self.expected) {
+                    return Err("manifest sha256 does not match the object bytes".into());
+                }
+                break;
+            }
+            self.hasher.update(&buf[..read]);
+            self.pending
+                .extend(self.pump.push(&buf[..read], self.max_entry)?);
+        }
+        let take = n.min(self.pending.len());
+        self.delivered += take as u64;
+        Ok(self.pending.drain(..take).collect())
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> ManifestRead<R> {
+    /// Drop parsed state and read from the start again.
+    pub fn rewind(&mut self) -> Result<(), String> {
+        self.reader
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|err| err.to_string())?;
+        let jsonl = self.pump.jsonl;
+        self.pump = EntryPump::new(jsonl);
+        self.pending.clear();
+        self.hasher = Sha256::new();
+        self.eof = false;
+        self.delivered = 0;
+        Ok(())
+    }
+}
+
 /// Compare an operator digest to the bytes just read.
 pub fn require_digest(bytes: &[u8], expected: &str, max_bytes: u64) -> Result<(), String> {
     let got = hash_capped(bytes, max_bytes)?;

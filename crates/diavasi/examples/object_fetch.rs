@@ -3,7 +3,9 @@
 //! Decodes the envelope, optionally fetches the bytes (conditional GET or a
 //! confined file open), and acks only after that work returns. A missing
 //! object or a failed validator is a poison NACK with reason `missing` or
-//! `version_mismatch`. The server never downloads the body.
+//! `version_mismatch`. Any other fetch error is a requeue NACK. A payload
+//! that does not decode is a poison NACK with reason `decode`. The server
+//! never downloads the body.
 //!
 //! ```text
 //! DIAVASI_DATA_ADDR=127.0.0.1:18781
@@ -23,7 +25,7 @@ use std::time::Duration;
 use diavasi::dataplane::pb::data_plane_client::DataPlaneClient;
 use diavasi::dataplane::pb::envelope::Body;
 use diavasi::dataplane::{
-    PROTOCOL_VERSION, ack, flow_control, hello, join_group, leave, nack_poison,
+    PROTOCOL_VERSION, ack, flow_control, hello, join_group, leave, nack, nack_poison,
 };
 use diavasi_adapter_object::{decode_envelope, get_object_bytes, read_confined, sha256_hex};
 use futures::StreamExt;
@@ -120,19 +122,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tx.send(flow_control(1)).await?;
             }
             Some(Body::RecordBatch(batch)) => {
-                let mut nack_reason: Option<&'static str> = None;
+                let mut poison: Option<&'static str> = None;
+                let mut retry = false;
                 for record in &batch.records {
                     match work(&record.payload, fetch).await {
-                        Ok(key) => println!("ack {key}"),
-                        Err(reason) => {
+                        Work::Ack(key) => println!("ack {key}"),
+                        Work::Poison(reason) => {
                             println!("nack {reason}");
-                            nack_reason = Some(reason);
+                            poison = Some(reason);
+                        }
+                        Work::Retry(reason) => {
+                            println!("nack {reason}");
+                            retry = true;
                         }
                     }
                 }
-                if let Some(reason) = nack_reason {
+                if let Some(reason) = poison {
                     tx.send(nack_poison(batch.batch_id, batch.attempt_id, reason))
                         .await?;
+                } else if retry {
+                    tx.send(nack(batch.batch_id)).await?;
                 } else {
                     tx.send(ack(batch.batch_id)).await?;
                 }
@@ -155,22 +164,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn work(payload: &[u8], fetch: bool) -> Result<String, &'static str> {
-    let envelope = decode_envelope(payload).map_err(|_| "missing")?;
+enum Work {
+    Ack(String),
+    Poison(&'static str),
+    Retry(&'static str),
+}
+
+async fn work(payload: &[u8], fetch: bool) -> Work {
+    let envelope = match decode_envelope(payload) {
+        Ok(envelope) => envelope,
+        Err(_) => return Work::Poison("decode"),
+    };
     if !fetch {
-        return Ok(envelope.key);
+        return Work::Ack(envelope.key);
     }
     match &envelope.retrieval {
         diavasi_adapter_object::Retrieval::Object { bucket, .. } => {
-            let config = std::env::var("DIAVASI_S3_CONFIG").map_err(|_| "missing")?;
+            let Ok(config) = std::env::var("DIAVASI_S3_CONFIG") else {
+                return Work::Retry("config");
+            };
             let secret = std::env::var("DIAVASI_S3_SECRET").unwrap_or_default();
-            let config: serde_json::Value = serde_json::from_str(&config).map_err(|_| "missing")?;
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&config) else {
+                return Work::Retry("config");
+            };
             let version_is_id = std::env::var("DIAVASI_VERSION_IS_ID").ok().as_deref() == Some("1");
             let token = envelope
                 .version
                 .as_deref()
                 .filter(|value| !value.is_empty());
-            get_object_bytes(
+            match get_object_bytes(
                 &config,
                 secret.as_bytes(),
                 bucket,
@@ -180,26 +202,35 @@ async fn work(payload: &[u8], fetch: bool) -> Result<String, &'static str> {
                 1024 * 1024,
             )
             .await
-            .map_err(|err| {
-                if err.starts_with("missing") {
-                    "missing"
-                } else {
-                    "version_mismatch"
+            {
+                Ok(_) => {}
+                Err(err) if err.starts_with("missing") => return Work::Poison("missing"),
+                Err(err) if err.starts_with("version_mismatch") => {
+                    return Work::Poison("version_mismatch");
                 }
-            })?;
+                Err(_) => return Work::Retry("fetch"),
+            }
         }
         diavasi_adapter_object::Retrieval::File { path, .. } => {
-            let root = std::env::var("DIAVASI_FILE_ROOT").map_err(|_| "missing")?;
-            let bytes = read_confined(std::path::Path::new(&root), path).map_err(|_| "missing")?;
+            let Ok(root) = std::env::var("DIAVASI_FILE_ROOT") else {
+                return Work::Retry("config");
+            };
+            let bytes = match read_confined(std::path::Path::new(&root), path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.contains("not found") || err.contains("errno:2:") => {
+                    return Work::Poison("missing");
+                }
+                Err(_) => return Work::Retry("fetch"),
+            };
             if let Some(checksum) = &envelope.checksum {
                 let got = sha256_hex(&bytes);
                 if !got.eq_ignore_ascii_case(checksum) {
-                    return Err("version_mismatch");
+                    return Work::Poison("version_mismatch");
                 }
             }
         }
     }
-    Ok(envelope.key)
+    Work::Ack(envelope.key)
 }
 
 fn env(name: &str) -> Result<String, String> {

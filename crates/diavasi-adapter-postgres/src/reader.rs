@@ -246,10 +246,10 @@ impl RecordSource for PostgresSource {
     fn fetch_exact<'a>(
         &'a mut self,
         keys: &'a [diavasi::core::OrderingValue],
-    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+    ) -> BoxFuture<'a, Result<diavasi::core::ExactPage, SourceError>> {
         Box::pin(async move {
             if keys.is_empty() {
-                return Ok(Vec::new());
+                return Ok(diavasi::core::ExactPage::records(Vec::new()));
             }
             if self.spec.order_by.len() != 1 {
                 return Err(SourceError::Contract(
@@ -278,9 +278,11 @@ impl RecordSource for PostgresSource {
                 .query(&sql, &refs)
                 .await
                 .map_err(|err| SourceError::Transient(error_chain(&err)))?;
-            rows.iter()
+            let records = rows
+                .iter()
                 .map(|row| decode_row(&self.layout, row).map_err(SourceError::Contract))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(diavasi::core::ExactPage::records(records))
         })
     }
 }

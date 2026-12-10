@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use diavasi::core::{
-    LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage, Record, RecordSource,
-    SourceError,
+    ExactMissKind, ExactPage, LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage,
+    Record, RecordSource, SourceError,
 };
 use diavasi::observe::ObjectMetrics;
 use diavasi::runtime::SourceOpen;
@@ -17,7 +17,7 @@ use object_store::{GetOptions, ObjectMeta, ObjectStore};
 
 use crate::envelope::{
     ObjectEnvelope, Retrieval, decode_envelope, encode_envelope, identity_bytes, ordering_bytes,
-    ordering_index,
+    ordering_index, ordering_versioned,
 };
 use crate::manifest::{parse_manifest, require_digest};
 use crate::spec::{DiscoveryMode, S3Config, S3Spec, parse_secret};
@@ -50,11 +50,43 @@ impl ObjectSource {
         ))
     }
 
-    /// Validate the spec and that the client can be built. Does not list.
+    /// Check that the bucket or manifest answers. One HEAD or one list object.
+    /// A digest mismatch is left for the first fetch.
     pub async fn validate(request: SourceOpen) -> Result<(), String> {
         let spec = S3Spec::parse(&request.source_spec)?;
         let config = S3Config::parse(&request.connection.config_json)?;
-        let _ = build_store(&config, &request.secret, &spec.bucket)?;
+        let store = build_store(&config, &request.secret, &spec.bucket)?;
+        match spec.mode {
+            DiscoveryMode::Manifest => {
+                let key = spec
+                    .manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.key.as_deref())
+                    .ok_or("manifest.key is required")?;
+                let path = parse_key(key).map_err(|err| err.message().to_string())?;
+                store
+                    .get_opts(
+                        &path,
+                        GetOptions {
+                            head: true,
+                            ..GetOptions::default()
+                        },
+                    )
+                    .await
+                    .map_err(|err| classify(&err).message().to_string())?;
+            }
+            DiscoveryMode::List | DiscoveryMode::Relist => {
+                let (prefix, _) =
+                    list_bounds(&spec.prefix).map_err(|err| err.message().to_string())?;
+                let mut stream = store.list(prefix.as_ref());
+                if let Some(item) = stream.next().await {
+                    item.map_err(|err| classify(&err).message().to_string())?;
+                }
+            }
+            DiscoveryMode::Walk | DiscoveryMode::Rewalk => {
+                return Err("file modes are not served by the s3 source".into());
+            }
+        }
         Ok(())
     }
 
@@ -89,25 +121,31 @@ impl ObjectSource {
         &self,
         after_key: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<ObjectMeta>, SourceError> {
+    ) -> Result<(Vec<ObjectMeta>, bool), SourceError> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
-        let prefix = prefix_path(&self.spec.prefix)?;
-        let offset = match after_key {
+        let (list_prefix, raw) = list_bounds(&self.spec.prefix)?;
+        let start = later_key(after_key, raw_offset(raw.as_str()));
+        let offset = match start {
             Some(key) => Some(parse_key(key)?),
             None => None,
         };
-        let metas = with_retry(|| async {
+        let (metas, complete) = with_retry(|| async {
             let mut stream = match &offset {
-                Some(offset) => self.store.list_with_offset(prefix.as_ref(), offset),
-                None => self.store.list(prefix.as_ref()),
+                Some(offset) => self.store.list_with_offset(list_prefix.as_ref(), offset),
+                None => self.store.list(list_prefix.as_ref()),
             };
             let mut out = Vec::new();
+            let mut complete = false;
             while let Some(item) = stream.next().await {
                 let meta = item?;
                 let key = meta.location.to_string();
-                if !self.spec.prefix.is_empty() && !key.starts_with(&self.spec.prefix) {
+                if !raw.is_empty() && !key.starts_with(&raw) {
+                    if start.is_none_or(|start| key.as_str() > start) {
+                        complete = true;
+                        break;
+                    }
                     continue;
                 }
                 if after_key.is_some_and(|after| key.as_str() <= after) {
@@ -118,11 +156,14 @@ impl ObjectSource {
                     break;
                 }
             }
+            if out.len() < limit {
+                complete = true;
+            }
             out.sort_by(|left, right| left.location.as_ref().cmp(right.location.as_ref()));
-            Ok(out)
+            Ok((out, complete))
         })
         .await
-        .inspect_err(|err| self.note_error(class_of(err)))?;
+        .inspect_err(|err| self.note_error(class_of(err, "list")))?;
         let metadata_bytes: u64 = metas
             .iter()
             .map(|meta| meta.location.as_ref().len() as u64)
@@ -131,7 +172,7 @@ impl ObjectSource {
             metrics.record_list(&self.group_id, "s3", metas.len() as u64, metadata_bytes);
             metrics.set_scan_progress(&self.group_id, "s3", metas.len() as u64);
         }
-        Ok(metas)
+        Ok((metas, complete))
     }
 
     fn record_from_meta(
@@ -149,7 +190,7 @@ impl ObjectSource {
             key,
             identity,
             version,
-            size: Some(meta.size as u64),
+            size: Some(meta.size),
             content_type: None,
             checksum: None,
             retrieval: Retrieval::Object {
@@ -227,9 +268,9 @@ impl ObjectSource {
         key: &str,
     ) -> Result<(Vec<u8>, Option<String>), SourceError> {
         let path = parse_key(key)?;
-        let get = with_retry(|| self.store.get(&path))
+        let get = with_retry(|| self.store.get_opts(&path, GetOptions::default()))
             .await
-            .inspect_err(|err| self.note_error(class_of(err)))?;
+            .inspect_err(|err| self.note_error(class_of(err, "get")))?;
         let etag = get.meta.e_tag.clone();
         let bytes = read_capped(get, self.spec.max_manifest_bytes).await?;
         Ok((bytes, etag))
@@ -253,7 +294,7 @@ impl ObjectSource {
         }
         let get = with_retry(|| self.store.get_opts(&path, options.clone()))
             .await
-            .inspect_err(|err| self.note_error(class_of(err)))?;
+            .inspect_err(|err| self.note_error(class_of(err, "get")))?;
         read_capped(get, self.spec.max_manifest_bytes).await
     }
 
@@ -318,13 +359,13 @@ impl RecordSource for ObjectSource {
                 }
                 DiscoveryMode::List | DiscoveryMode::Relist => {
                     let after = cursor_key(cursor, self.spec.mode)?;
-                    let metas = self.list_after(after.as_deref(), limit).await?;
+                    let (metas, _) = self.list_after(after.as_deref(), limit).await?;
                     let mut records = Vec::with_capacity(metas.len());
                     for meta in &metas {
                         let key = meta.location.to_string();
                         let version = meta.version.clone().or_else(|| meta.e_tag.clone());
                         let ordering = if self.spec.mode == DiscoveryMode::Relist {
-                            ordering_bytes(&identity_bytes(&key, version.as_deref()))
+                            ordering_versioned(&key, version.as_deref())
                                 .map_err(SourceError::Contract)?
                         } else {
                             ordering_bytes(key.as_bytes()).map_err(SourceError::Contract)?
@@ -343,9 +384,10 @@ impl RecordSource for ObjectSource {
     fn fetch_exact<'a>(
         &'a mut self,
         keys: &'a [OrderingValue],
-    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
         Box::pin(async move {
             let mut out = Vec::new();
+            let mut misses = Vec::new();
             match self.spec.mode {
                 DiscoveryMode::Manifest => {
                     self.ensure_manifest().await?;
@@ -363,23 +405,53 @@ impl RecordSource for ObjectSource {
                 }
                 DiscoveryMode::List | DiscoveryMode::Relist => {
                     for key in keys {
-                        let Some(bytes) = bytes_atom(key) else {
+                        let Some((key_bytes, pinned)) = key_and_version(key) else {
                             continue;
                         };
-                        let key_str = std::str::from_utf8(
-                            bytes.split(|byte| *byte == 0).next().unwrap_or(bytes),
-                        )
-                        .map_err(|_| SourceError::Contract("object key is not utf-8".into()))?;
+                        let key_str = std::str::from_utf8(key_bytes)
+                            .map_err(|_| SourceError::Contract("object key is not utf-8".into()))?;
                         let path = parse_key(key_str)?;
-                        let meta = with_retry(|| self.store.head(&path))
-                            .await
-                            .inspect_err(|err| self.note_error(class_of(err)))?;
+                        let meta = match with_retry(|| {
+                            self.store.get_opts(
+                                &path,
+                                GetOptions {
+                                    head: true,
+                                    ..GetOptions::default()
+                                },
+                            )
+                        })
+                        .await
+                        {
+                            Ok(get) => get.meta,
+                            Err(SourceError::Missing(_)) => {
+                                misses.push((key.clone(), ExactMissKind::SourceMissing));
+                                continue;
+                            }
+                            Err(err) => {
+                                self.note_error(class_of(&err, "head"));
+                                return Err(err);
+                            }
+                        };
+                        if let Some(pinned) = pinned {
+                            let current = meta
+                                .version
+                                .as_deref()
+                                .or(meta.e_tag.as_deref())
+                                .unwrap_or("");
+                            if current.as_bytes() != pinned {
+                                misses.push((key.clone(), ExactMissKind::VersionMismatch));
+                                continue;
+                            }
+                        }
                         out.push(self.record_from_meta(&meta, key.clone())?);
                     }
                 }
                 DiscoveryMode::Walk | DiscoveryMode::Rewalk => {}
             }
-            Ok(out)
+            Ok(ExactPage {
+                records: out,
+                misses,
+            })
         })
     }
 
@@ -402,14 +474,13 @@ impl RecordSource for ObjectSource {
                 ));
             }
             let after = cursor_key(continuation, DiscoveryMode::Relist)?;
-            let metas = self.list_after(after.as_deref(), limit).await?;
-            let complete = metas.len() < limit;
+            let (metas, complete) = self.list_after(after.as_deref(), limit).await?;
             let mut records = Vec::with_capacity(metas.len());
             for meta in &metas {
                 let key = meta.location.to_string();
                 let version = meta.version.clone().or_else(|| meta.e_tag.clone());
-                let ordering = ordering_bytes(&identity_bytes(&key, version.as_deref()))
-                    .map_err(SourceError::Contract)?;
+                let ordering =
+                    ordering_versioned(&key, version.as_deref()).map_err(SourceError::Contract)?;
                 records.push(self.record_from_meta(meta, ordering)?);
             }
             let continuation = if complete {
@@ -436,17 +507,47 @@ pub fn path_round_trips(key: &str) -> bool {
     }
 }
 
-fn prefix_path(prefix: &str) -> Result<Option<Path>, SourceError> {
+/// List scope and the raw prefix string.
+///
+/// A trailing slash is a directory. Anything else, such as `logs/2026-`, lists
+/// the parent segment and keeps keys that start with the raw string.
+fn list_bounds(prefix: &str) -> Result<(Option<Path>, String), SourceError> {
     if prefix.is_empty() {
-        return Ok(None);
+        return Ok((None, String::new()));
     }
-    // A trailing slash is a directory prefix. Path rejects it, so the parent
-    // path is listed and keys are filtered by the original string.
-    let trimmed = prefix.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Ok(None);
+    if prefix.ends_with('/') {
+        let trimmed = prefix.trim_end_matches('/');
+        let path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(parse_key(trimmed)?)
+        };
+        return Ok((path, prefix.to_string()));
     }
-    Ok(Some(parse_key(trimmed)?))
+    match prefix.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => {
+            Ok((Some(parse_key(parent)?), prefix.to_string()))
+        }
+        _ => Ok((None, prefix.to_string())),
+    }
+}
+
+/// Exclusive list offset. A directory prefix is not itself a path.
+fn raw_offset(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.ends_with('/') {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn later_key<'a>(cursor: Option<&'a str>, prefix: Option<&'a str>) -> Option<&'a str> {
+    match (cursor, prefix) {
+        (Some(cursor), Some(prefix)) => Some(if cursor > prefix { cursor } else { prefix }),
+        (Some(cursor), None) => Some(cursor),
+        (None, Some(prefix)) => Some(prefix),
+        (None, None) => None,
+    }
 }
 
 fn parse_key(key: &str) -> Result<Path, SourceError> {
@@ -460,9 +561,16 @@ fn u64_atom(value: &OrderingValue) -> Option<u64> {
     }
 }
 
-fn bytes_atom(value: &OrderingValue) -> Option<&[u8]> {
+/// Key bytes and the pinned version, from a two-atom ordering or a legacy
+/// `key\0version` blob.
+fn key_and_version(value: &OrderingValue) -> Option<(&[u8], Option<&[u8]>)> {
     match value.atoms() {
-        [OrderingAtom::Bytes(bytes)] => Some(bytes),
+        [OrderingAtom::Bytes(key), OrderingAtom::Bytes(version)] => Some((key, Some(version))),
+        [OrderingAtom::Bytes(bytes)] => {
+            let mut parts = bytes.split(|byte| *byte == 0);
+            let key = parts.next().unwrap_or(bytes);
+            Some((key, parts.next()))
+        }
         _ => None,
     }
 }
@@ -484,7 +592,7 @@ fn cursor_key(cursor: &LogicalCursor, mode: DiscoveryMode) -> Result<Option<Stri
         return Ok(None);
     };
     let bytes = match value.atoms() {
-        [OrderingAtom::Bytes(bytes)] => bytes,
+        [OrderingAtom::Bytes(bytes), ..] => bytes,
         _ => {
             return Err(SourceError::Contract(
                 "object cursor must be key bytes".into(),
@@ -501,22 +609,74 @@ fn cursor_key(cursor: &LogicalCursor, mode: DiscoveryMode) -> Result<Option<Stri
     Ok(Some(key.to_string()))
 }
 
+/// Credential and region variables copied into the client.
+///
+/// `object_store` 0.14.2 has `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` and no
+/// raw `AWS_CONTAINER_AUTHORIZATION_TOKEN`. Endpoint and transport keys are
+/// not in this list; those come from the spec.
+const CREDENTIAL_ENV: &[(&str, object_store::aws::AmazonS3ConfigKey)] = &[
+    (
+        "AWS_ACCESS_KEY_ID",
+        object_store::aws::AmazonS3ConfigKey::AccessKeyId,
+    ),
+    (
+        "AWS_SECRET_ACCESS_KEY",
+        object_store::aws::AmazonS3ConfigKey::SecretAccessKey,
+    ),
+    (
+        "AWS_SESSION_TOKEN",
+        object_store::aws::AmazonS3ConfigKey::Token,
+    ),
+    ("AWS_REGION", object_store::aws::AmazonS3ConfigKey::Region),
+    (
+        "AWS_DEFAULT_REGION",
+        object_store::aws::AmazonS3ConfigKey::DefaultRegion,
+    ),
+    (
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        object_store::aws::AmazonS3ConfigKey::WebIdentityTokenFile,
+    ),
+    (
+        "AWS_ROLE_ARN",
+        object_store::aws::AmazonS3ConfigKey::RoleArn,
+    ),
+    (
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        object_store::aws::AmazonS3ConfigKey::ContainerCredentialsRelativeUri,
+    ),
+    (
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        object_store::aws::AmazonS3ConfigKey::ContainerCredentialsFullUri,
+    ),
+    (
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        object_store::aws::AmazonS3ConfigKey::ContainerAuthorizationTokenFile,
+    ),
+];
+
 fn build_store(
     config: &S3Config,
     secret: &[u8],
     bucket: &str,
 ) -> Result<Arc<dyn ObjectStore>, String> {
     let keys = parse_secret(secret)?;
-    let mut builder = if keys.is_none() {
-        object_store::aws::AmazonS3Builder::from_env()
-    } else {
-        object_store::aws::AmazonS3Builder::new()
-    };
+    let mut builder = object_store::aws::AmazonS3Builder::new();
+    for (name, key) in CREDENTIAL_ENV {
+        if let Ok(value) = std::env::var(name) {
+            if !value.is_empty() {
+                builder = builder.with_config(*key, value);
+            }
+        }
+    }
     builder = builder
         .with_bucket_name(bucket)
         .with_region(&config.region)
         .with_virtual_hosted_style_request(!config.path_style)
-        .with_allow_http(config.allow_http);
+        .with_retry(object_store::RetryConfig {
+            max_retries: 3,
+            retry_timeout: Duration::from_secs(20),
+            ..Default::default()
+        });
     if let Some(endpoint) = &config.endpoint {
         builder = builder.with_endpoint(endpoint);
     }
@@ -528,17 +688,28 @@ fn build_store(
             builder = builder.with_token(token);
         }
     }
+    let mut options = object_store::ClientOptions::new().with_allow_http(config.allow_http);
+    if let Some(proxy) = env_first(&["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) {
+        options = options.with_proxy_url(proxy);
+    }
+    if let Some(excludes) = env_first(&["NO_PROXY", "no_proxy"]) {
+        options = options.with_proxy_excludes(excludes);
+    }
     if let Some(ca) = &config.ca_pem {
         let pem = std::fs::read(ca).map_err(|err| format!("reading ca_pem: {err}"))?;
         let cert = object_store::Certificate::from_pem(&pem)
             .map_err(|err| format!("parsing ca_pem: {err}"))?;
-        let options = object_store::ClientOptions::new()
-            .with_allow_http(config.allow_http)
-            .with_root_certificate(cert);
-        builder = builder.with_client_options(options);
+        options = options.with_root_certificate(cert);
     }
+    builder = builder.with_client_options(options);
     let store = builder.build().map_err(|err| format!("s3 client: {err}"))?;
     Ok(Arc::new(store))
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
 async fn with_retry<T, F, Fut>(mut op: F) -> Result<T, SourceError>
@@ -553,7 +724,7 @@ where
             Ok(value) => return Ok(value),
             Err(err) => {
                 let mapped = classify(&err);
-                if mapped.is_transient() && attempt < 4 {
+                if matches!(mapped, SourceError::Throttled(_)) && attempt < 4 {
                     attempt += 1;
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(1));
@@ -565,34 +736,54 @@ where
     }
 }
 
-fn classify(err: &object_store::Error) -> SourceError {
+pub(crate) fn classify(err: &object_store::Error) -> SourceError {
     let text = err.to_string();
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("slowdown")
-        || lower.contains("throttl")
-        || lower.contains("too many requests")
-        || lower.contains("503")
-        || lower.contains("429")
-    {
-        SourceError::Throttled(text)
-    } else if lower.contains("not found") || lower.contains("404") || lower.contains("nosuchkey") {
-        SourceError::Missing(text)
-    } else if lower.contains("precondition") || lower.contains("412") || lower.contains("conflict")
-    {
-        SourceError::VersionMismatch(text)
-    } else {
-        SourceError::Transient(text)
+    match err {
+        object_store::Error::NotFound { .. } => SourceError::Missing(text),
+        object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. } => {
+            SourceError::VersionMismatch(text)
+        }
+        object_store::Error::Generic { source, .. } => match http_status(source.as_ref()) {
+            Some(404) => SourceError::Missing(text),
+            Some(409 | 412) => SourceError::VersionMismatch(text),
+            Some(429 | 503) => SourceError::Throttled(text),
+            _ => SourceError::Transient(text),
+        },
+        _ => SourceError::Transient(text),
     }
 }
 
-fn class_of(err: &SourceError) -> &'static str {
+/// HTTP status from the error's source chain, not from the object key.
+fn http_status(err: &dyn std::error::Error) -> Option<u16> {
+    let mut current = Some(err);
+    let mut found = None;
+    while let Some(err) = current {
+        if let Some(status) = status_in(&err.to_string()) {
+            found = Some(status);
+        }
+        current = err.source();
+    }
+    found
+}
+
+fn status_in(text: &str) -> Option<u16> {
+    let rest = text.split("status code: ").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3 {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn class_of(err: &SourceError, op: &'static str) -> &'static str {
     match err {
         SourceError::Missing(_) => "missing",
         SourceError::VersionMismatch(_) => "version_mismatch",
         SourceError::Throttled(_) => "throttle",
         SourceError::Contract(_) => "get_meta",
-        SourceError::Transient(_) => "list",
-        _ => "list",
+        SourceError::Transient(_) => op,
+        _ => op,
     }
 }
 
@@ -658,11 +849,14 @@ fn _decode(bytes: &[u8]) -> Result<ObjectEnvelope, String> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     use super::*;
     use crate::envelope::decode_envelope;
-    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
 
@@ -748,7 +942,10 @@ mod tests {
                     if previous > 0 {
                         Err(object_store::Error::Generic {
                             store: "s3",
-                            source: "SlowDown".into(),
+                            source: Box::new(HttpStatus {
+                                status: 503,
+                                body: "SlowDown",
+                            }),
                         })
                     } else {
                         Ok(7)
@@ -764,6 +961,147 @@ mod tests {
         let value = task.await.unwrap().unwrap();
         assert_eq!(value, 7);
         assert!(started.elapsed() >= std::time::Duration::from_millis(20));
+    }
+
+    #[derive(Debug)]
+    struct HttpStatus {
+        status: u16,
+        body: &'static str,
+    }
+
+    impl std::fmt::Display for HttpStatus {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "Server returned non-2xx status code: {}: {}",
+                self.status, self.body
+            )
+        }
+    }
+
+    impl std::error::Error for HttpStatus {}
+
+    #[derive(Debug)]
+    struct Plain(&'static str);
+
+    impl std::fmt::Display for Plain {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Plain {}
+
+    #[test]
+    fn classify_ignores_404_inside_the_key() {
+        let err = object_store::Error::Generic {
+            store: "s3",
+            source: Box::new(Plain(
+                "error sending request for reports/2404/x: connection reset",
+            )),
+        };
+        assert!(classify(&err).is_transient());
+        let missing = object_store::Error::NotFound {
+            path: "reports/2404/x".into(),
+            source: Box::new(Plain("not found")),
+        };
+        assert!(matches!(classify(&missing), SourceError::Missing(_)));
+        let slow = object_store::Error::Generic {
+            store: "s3",
+            source: Box::new(HttpStatus {
+                status: 503,
+                body: "SlowDown",
+            }),
+        };
+        assert!(matches!(classify(&slow), SourceError::Throttled(_)));
+    }
+
+    #[tokio::test]
+    async fn partial_prefix_starts_in_range_and_stops() {
+        let store = InMemory::new();
+        for i in 0..20 {
+            store
+                .put(
+                    &Path::from(format!("logs/2025-{i:02}")),
+                    bytes::Bytes::from_static(b"x").into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &Path::from(format!("logs/2027-{i:02}")),
+                    bytes::Bytes::from_static(b"y").into(),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .put(
+                &Path::from("logs/2026-01"),
+                bytes::Bytes::from_static(b"z").into(),
+            )
+            .await
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": "docs",
+            "prefix": "logs/2026-",
+            "mode": "list"
+        }))
+        .unwrap();
+        let mut source =
+            ObjectSource::from_store(Arc::new(store), spec, "s3".into(), None, "g".into(), None);
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            source.fetch_after(&None, 5),
+        )
+        .await
+        .expect("prefix scan did not stop")
+        .unwrap();
+        let keys: Vec<_> = page
+            .iter()
+            .map(|record| decode_envelope(&record.payload).unwrap().key)
+            .collect();
+        assert_eq!(keys, vec!["logs/2026-01".to_string()]);
+        let next = source
+            .fetch_after(&Some(page[0].ordering.clone()), 5)
+            .await
+            .unwrap();
+        assert!(next.is_empty());
+    }
+
+    #[tokio::test]
+    async fn endpoint_is_not_taken_from_the_environment() {
+        let previous = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let previous = std::env::var("AWS_ENDPOINT").ok();
+            // SAFETY: ENV_LOCK is held while the variable is written.
+            unsafe { std::env::set_var("AWS_ENDPOINT", "http://127.0.0.1:9") };
+            previous
+        };
+        let config = S3Config::parse(&serde_json::json!({"region": "us-east-1"})).unwrap();
+        let secret = br#"{"access_key_id":"AKIATEST","secret_access_key":"secret"}"#;
+        let store = build_store(&config, secret, "docs").unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            store.get_opts(&Path::from("k"), GetOptions::default()),
+        )
+        .await;
+        let _guard = ENV_LOCK.lock().unwrap();
+        if let Some(value) = previous {
+            // SAFETY: same lock as the set above; the previous value is restored.
+            unsafe { std::env::set_var("AWS_ENDPOINT", value) };
+        } else {
+            // SAFETY: same lock; the variable was unset when the test started.
+            unsafe { std::env::remove_var("AWS_ENDPOINT") };
+        }
+        match result {
+            Ok(Err(err)) => assert!(
+                !err.to_string().contains("127.0.0.1"),
+                "spec without an endpoint followed AWS_ENDPOINT: {err}"
+            ),
+            Err(_timeout) => {}
+            Ok(Ok(_)) => panic!("head succeeded without a bucket"),
+        }
     }
 
     #[test]

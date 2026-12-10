@@ -146,6 +146,34 @@ impl SourceError {
     }
 }
 
+/// Why an exact fetch did not return a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactMissKind {
+    /// The source has no object for this identity.
+    SourceMissing,
+    /// The object is there, but not at the pinned version or ETag.
+    VersionMismatch,
+}
+
+/// Records an exact fetch found, plus identities it refused to inject.
+#[derive(Clone, Debug, Default)]
+pub struct ExactPage {
+    /// Identities the source could load.
+    pub records: Vec<Record>,
+    /// Identities the source refused, with the reason.
+    pub misses: Vec<(OrderingValue, ExactMissKind)>,
+}
+
+impl ExactPage {
+    /// A page of records and no misses.
+    pub fn records(records: Vec<Record>) -> Self {
+        Self {
+            records,
+            misses: Vec::new(),
+        }
+    }
+}
+
 /// One page from a reconcile lookback scan.
 ///
 /// A mid-window page has `window_complete: false` and `continuation: Some(last_key)`.
@@ -201,7 +229,7 @@ pub struct BandCount {
 /// ```
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// use bytes::Bytes;
-/// use diavasi::core::{OrderingValue, Record, RecordSource, SourceError};
+/// use diavasi::core::{ExactPage, OrderingValue, Record, RecordSource, SourceError};
 /// use futures::future::BoxFuture;
 ///
 /// struct VecSource { rows: Vec<Record> }
@@ -269,12 +297,12 @@ pub struct BandCount {
 ///     fn fetch_exact<'a>(
 ///         &'a mut self,
 ///         keys: &'a [OrderingValue],
-///     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+///     ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
 ///         let records = keys
 ///             .iter()
 ///             .filter_map(|key| self.rows.iter().find(|row| &row.ordering == key).cloned())
 ///             .collect();
-///         Box::pin(async move { Ok(records) })
+///         Box::pin(async move { Ok(ExactPage::records(records)) })
 ///     }
 /// }
 ///
@@ -319,7 +347,7 @@ pub struct BandCount {
 ///     .fetch_exact(&[OrderingValue::single_u64(2)])
 ///     .await
 ///     .unwrap();
-/// assert_eq!(exact.len(), 1);
+/// assert_eq!(exact.records.len(), 1);
 ///
 /// struct ForwardOnly;
 /// impl RecordSource for ForwardOnly {
@@ -371,7 +399,7 @@ pub trait RecordSource: Send {
     fn fetch_exact<'a>(
         &'a mut self,
         keys: &'a [OrderingValue],
-    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
         let _ = keys;
         Box::pin(async {
             Err(SourceError::Contract(
@@ -490,7 +518,7 @@ impl RecordSource for SyntheticSource {
     fn fetch_exact<'a>(
         &'a mut self,
         keys: &'a [OrderingValue],
-    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
         let mut records = Vec::new();
         for key in keys {
             if let [super::ordering::OrderingAtom::U64(id)] = key.atoms() {
@@ -499,7 +527,7 @@ impl RecordSource for SyntheticSource {
                 }
             }
         }
-        Box::pin(async move { Ok(records) })
+        Box::pin(async move { Ok(ExactPage::records(records)) })
     }
 }
 

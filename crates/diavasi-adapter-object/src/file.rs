@@ -6,9 +6,10 @@
 use std::ffi::CString;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use diavasi::core::{
-    LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage, Record, RecordSource,
+    ExactPage, LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage, Record, RecordSource,
     SourceError,
 };
 use diavasi::observe::ObjectMetrics;
@@ -18,24 +19,40 @@ use rustix::fs::{CWD, Mode, OFlags};
 
 use crate::envelope::{
     ObjectEnvelope, Retrieval, encode_envelope, identity_bytes, ordering_bytes, ordering_index,
+    ordering_versioned,
 };
-use crate::manifest::{parse_manifest, require_digest, sha256_hex};
+use crate::manifest::{ManifestRead, sha256_hex};
 use crate::order::{DirEntryName, walk_names};
 use crate::spec::{DiscoveryMode, FileConfig, FileSpec};
 
 /// A directory walk, a sealed manifest, or a reconciled re-walk.
+///
+/// Walks, digests, and manifest reads run on `spawn_blocking`. The state sits
+/// behind a mutex so that task can own it without borrowing the future.
 pub struct FileSource {
+    body: Arc<Mutex<FileBody>>,
+}
+
+struct FileBody {
     root: OwnedFd,
     spec: FileSpec,
     source_id: String,
     group_id: String,
     metrics: Option<ObjectMetrics>,
-    manifest: Option<crate::manifest::Manifest>,
+    manifest: Option<ManifestRead<std::fs::File>>,
+    /// Hint only: `(dev, ino, size, mtime_ns)` can collide when a rewrite
+    /// lands inside one mtime tick and keeps the same size.
     digest_cache: std::collections::HashMap<(u64, u64, u64, i64), String>,
     weaker_logged: bool,
+    skipped_symlink: u64,
+    skipped_special: u64,
 }
 
 impl FileSource {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FileBody> {
+        self.body.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Open `config_json.root` and keep the directory fd.
     pub async fn open(request: SourceOpen) -> Result<Self, String> {
         let spec = FileSpec::parse(&request.source_spec)?;
@@ -49,11 +66,27 @@ impl FileSource {
         )
     }
 
-    /// Check the spec and that the root is an existing directory.
+    /// Check the spec and that the root, prefix, or manifest path can be opened.
+    /// The manifest body is not read.
     pub async fn validate(request: SourceOpen) -> Result<(), String> {
         let spec = FileSpec::parse(&request.source_spec)?;
         let config = FileConfig::parse(&request.connection.config_json)?;
-        let _ = Self::open_root(spec, config, request.connection.id, String::new(), None)?;
+        let source = Self::open_root(spec, config, request.connection.id, String::new(), None)?;
+        let body = source.lock();
+        let target = if body.spec.mode == DiscoveryMode::Manifest {
+            body.spec
+                .manifest
+                .as_ref()
+                .and_then(|manifest| manifest.path.clone())
+                .ok_or("manifest.path is required")?
+        } else {
+            body.spec.prefix.trim_matches('/').to_string()
+        };
+        if target.is_empty() {
+            return Ok(());
+        }
+        let want_dir = body.spec.mode != DiscoveryMode::Manifest;
+        open_beneath(&body.root, &target, want_dir)?;
         Ok(())
     }
 
@@ -76,30 +109,51 @@ impl FileSource {
         )
         .map_err(|err| format!("opening root: {err}"))?;
         Ok(Self {
-            root,
-            spec,
-            source_id,
-            group_id,
-            metrics,
-            manifest: None,
-            digest_cache: std::collections::HashMap::new(),
-            weaker_logged: false,
+            body: Arc::new(Mutex::new(FileBody {
+                root,
+                spec,
+                source_id,
+                group_id,
+                metrics,
+                manifest: None,
+                digest_cache: std::collections::HashMap::new(),
+                weaker_logged: false,
+                skipped_symlink: 0,
+                skipped_special: 0,
+            })),
         })
     }
+}
 
+impl FileBody {
     fn strict(&self) -> bool {
         !matches!(self.spec.mode, DiscoveryMode::Walk)
             || self.spec.ordering.as_deref() == Some("producer_monotonic")
     }
 
-    fn list_dir(&self, rel: &str) -> Result<Vec<DirEntryName>, String> {
-        let dir = if rel.is_empty() {
+    fn note_skip(&mut self, class: &'static str) {
+        if class == "skipped_symlink" {
+            self.skipped_symlink = self.skipped_symlink.saturating_add(1);
+        } else {
+            self.skipped_special = self.skipped_special.saturating_add(1);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.record_error(&self.group_id, "file", class);
+        }
+    }
+
+    /// Directory `rel` is relative to the configured prefix, which is the walk root.
+    fn list_dir(&mut self, rel: &str) -> Result<Vec<DirEntryName>, String> {
+        let full = self.qualify(rel);
+        let dir = if full.is_empty() {
             dup_dir(&self.root)?
         } else {
-            open_beneath(&self.root, rel, true)?
+            open_beneath(&self.root, &full, true)?
         };
         let mut names = Vec::new();
-        let mut reader = rustix::fs::Dir::read_from(dir).map_err(|err| err.to_string())?;
+        let mut reader =
+            rustix::fs::Dir::read_from(dir.try_clone().map_err(|err| err.to_string())?)
+                .map_err(|err| err.to_string())?;
         while let Some(entry) = reader.read() {
             let entry = entry.map_err(|err| err.to_string())?;
             let raw = entry.file_name().to_bytes();
@@ -110,6 +164,7 @@ impl FileSource {
                 if self.strict() {
                     return Err("a directory entry is not utf-8".into());
                 }
+                self.note_skip("skipped_name");
                 continue;
             };
             if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -121,17 +176,24 @@ impl FileSource {
             if !self.spec.partial_suffix.is_empty() && name.ends_with(&self.spec.partial_suffix) {
                 continue;
             }
-            let kind = entry.file_type();
-            let is_symlink = kind.is_symlink()
-                || (!kind.is_file() && !kind.is_dir() && self.is_symlink(rel, name)?);
-            if is_symlink {
+            let c_name = CString::new(name).map_err(|_| "path contains NUL".to_string())?;
+            let stat = rustix::fs::statat(
+                &dir,
+                c_name.as_c_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|err| err.to_string())?;
+            let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            if kind == rustix::fs::FileType::Symlink {
                 if self.strict() {
                     return Err("symlink is not followed".into());
                 }
+                self.note_skip("skipped_symlink");
                 continue;
             }
-            let is_dir = kind.is_dir() || self.is_dir(rel, name)?;
-            if !is_dir && !kind.is_file() && !self.is_file(rel, name)? {
+            let is_dir = kind == rustix::fs::FileType::Directory;
+            if !is_dir && kind != rustix::fs::FileType::RegularFile {
+                self.note_skip("skipped_name");
                 continue;
             }
             names.push(DirEntryName {
@@ -142,39 +204,53 @@ impl FileSource {
         Ok(names)
     }
 
-    fn is_symlink(&self, parent: &str, name: &str) -> Result<bool, String> {
-        let rel = join(parent, name);
-        match open_beneath(&self.root, &rel, false) {
-            Err(err) if err.contains("symlink") => Ok(true),
-            Err(err) => Err(err),
-            Ok(_) => Ok(false),
+    fn cursor_under_prefix(&self, cursor: &LogicalCursor) -> Result<Option<Vec<u8>>, SourceError> {
+        let Some(bytes) = Self::cursor_path(cursor)? else {
+            return Ok(None);
+        };
+        let prefix = self.spec.prefix.trim_matches('/');
+        if prefix.is_empty() {
+            return Ok(Some(bytes));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| SourceError::Contract("file cursor is not utf-8".into()))?;
+        let rest = text
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .ok_or_else(|| SourceError::Contract("file cursor is outside the prefix".into()))?;
+        Ok(Some(rest.as_bytes().to_vec()))
+    }
+
+    fn qualify(&self, rel: &str) -> String {
+        let prefix = self.spec.prefix.trim_matches('/');
+        if prefix.is_empty() {
+            rel.to_string()
+        } else if rel.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/{rel}")
         }
     }
 
-    fn is_dir(&self, parent: &str, name: &str) -> Result<bool, String> {
-        let rel = join(parent, name);
-        Ok(open_beneath(&self.root, &rel, true).is_ok())
-    }
-
-    fn is_file(&self, parent: &str, name: &str) -> Result<bool, String> {
-        let rel = join(parent, name);
-        Ok(open_beneath(&self.root, &rel, false).is_ok())
-    }
-
     fn digest(&mut self, rel: &str) -> Result<String, SourceError> {
-        let fd = open_beneath(&self.root, rel, false).map_err(SourceError::Contract)?;
+        let fd = open_beneath(&self.root, rel, false).map_err(map_open_error)?;
         let stat = rustix::fs::fstat(&fd).map_err(|err| SourceError::Transient(err.to_string()))?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+            return Err(SourceError::Contract("not a regular file".into()));
+        }
         let key = (
             stat.st_dev as u64,
             stat.st_ino as u64,
             stat.st_size as u64,
             mtime_ns(&stat),
         );
+        if self.digest_cache.len() > 1024 {
+            self.digest_cache.clear();
+        }
         if let Some(hit) = self.digest_cache.get(&key) {
             return Ok(hit.clone());
         }
-        let bytes = read_fd(fd).map_err(|err| SourceError::Transient(err.to_string()))?;
-        let digest = sha256_hex(&bytes);
+        let digest = hash_fd(fd).map_err(SourceError::Transient)?;
         self.digest_cache.insert(key, digest.clone());
         Ok(digest)
     }
@@ -182,25 +258,23 @@ impl FileSource {
     fn records_for(&mut self, paths: &[String]) -> Result<Vec<Record>, SourceError> {
         let mut out = Vec::with_capacity(paths.len());
         for rel in paths {
-            if self.spec.prefix_skips(rel) {
-                continue;
-            }
+            let rel = self.qualify(rel);
             let digest =
                 if self.spec.identity == "digest" || self.spec.mode == DiscoveryMode::Rewalk {
-                    Some(self.digest(rel)?)
+                    Some(self.digest(&rel)?)
                 } else {
                     None
                 };
-            let ordering_raw = if let Some(digest) = &digest {
-                identity_bytes(rel, Some(digest))
+            let ordering = if digest.is_some() {
+                ordering_versioned(&rel, digest.as_deref()).map_err(SourceError::Contract)?
             } else {
-                rel.as_bytes().to_vec()
+                ordering_bytes(rel.as_bytes()).map_err(SourceError::Contract)?
             };
             let envelope = ObjectEnvelope {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
                 source_id: self.source_id.clone(),
                 key: rel.clone(),
-                identity: String::from_utf8(identity_bytes(rel, digest.as_deref()))
+                identity: String::from_utf8(identity_bytes(&rel, digest.as_deref()))
                     .unwrap_or_else(|_| rel.clone()),
                 version: digest.clone(),
                 size: None,
@@ -210,10 +284,10 @@ impl FileSource {
                     root_id: self.spec.root_id.clone(),
                     path: rel.clone(),
                 },
-                weaker: digest.is_none() && self.spec.mode == DiscoveryMode::Manifest,
+                weaker: false,
             };
             out.push(Record {
-                ordering: ordering_bytes(&ordering_raw).map_err(SourceError::Contract)?,
+                ordering,
                 payload: encode_envelope(&envelope).map_err(SourceError::Contract)?,
             });
         }
@@ -225,7 +299,7 @@ impl FileSource {
             return Ok(None);
         };
         match value.atoms() {
-            [OrderingAtom::Bytes(bytes)] => {
+            [OrderingAtom::Bytes(bytes), ..] => {
                 let path = bytes.split(|byte| *byte == 0).next().unwrap_or(bytes);
                 Ok(Some(path.to_vec()))
             }
@@ -235,7 +309,7 @@ impl FileSource {
         }
     }
 
-    async fn ensure_manifest(&mut self) -> Result<(), SourceError> {
+    fn ensure_manifest(&mut self) -> Result<(), SourceError> {
         if self.manifest.is_some() {
             return Ok(());
         }
@@ -248,41 +322,83 @@ impl FileSource {
             .path
             .clone()
             .ok_or_else(|| SourceError::Contract("manifest.path is required".into()))?;
-        let first = self.read_file(&path)?;
-        require_digest(&first, &manifest_ref.sha256, self.spec.max_manifest_bytes)
-            .map_err(SourceError::Contract)?;
-        let second = self.read_file(&path)?;
-        if sha256_hex(&second) != sha256_hex(&first) {
-            return Err(SourceError::VersionMismatch(
-                "manifest changed between the hash pass and the read".into(),
-            ));
-        }
-        let manifest = parse_manifest(
-            &second,
+        let jsonl = manifest_ref.format == "jsonl";
+        let fd = open_beneath(&self.root, &path, false).map_err(map_open_error)?;
+        let mut pass = ManifestRead::new(
+            std::fs::File::from(fd),
+            jsonl,
+            manifest_ref.sha256.clone(),
             self.spec.max_manifest_bytes,
-            self.spec.max_manifest_entries,
-        )
-        .map_err(SourceError::Contract)?;
-        if manifest.weaker && !self.weaker_logged {
+        );
+        self.drain_checks(&mut pass)?;
+        pass.rewind().map_err(SourceError::Contract)?;
+        self.manifest = Some(pass);
+        Ok(())
+    }
+
+    fn drain_checks(&mut self, pass: &mut ManifestRead<std::fs::File>) -> Result<(), SourceError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut weaker = false;
+        let mut count = 0u64;
+        loop {
+            let batch = pass.pull(64).map_err(manifest_error)?;
+            if batch.is_empty() {
+                break;
+            }
+            for entry in batch {
+                count += 1;
+                if count > self.spec.max_manifest_entries {
+                    return Err(SourceError::Contract(format!(
+                        "manifest has more than {} entries",
+                        self.spec.max_manifest_entries
+                    )));
+                }
+                if entry.identity.is_empty() || entry.key.is_empty() {
+                    return Err(SourceError::Contract(
+                        "manifest entry needs identity and key".into(),
+                    ));
+                }
+                let hash = identity_fingerprint(&entry.identity);
+                if !seen.insert(hash) {
+                    return Err(SourceError::Contract(format!(
+                        "manifest identity {} is duplicated",
+                        entry.identity
+                    )));
+                }
+                if !key_under_prefix(&entry.key, &self.spec.prefix) {
+                    return Err(SourceError::Contract(format!(
+                        "manifest key {} is outside the prefix",
+                        entry.key
+                    )));
+                }
+                if entry.version.as_deref().unwrap_or("").is_empty()
+                    && entry.etag.as_deref().unwrap_or("").is_empty()
+                {
+                    weaker = true;
+                }
+            }
+        }
+        let namespace = pass
+            .pump
+            .namespace
+            .clone()
+            .ok_or_else(|| SourceError::Contract("manifest has no namespace".into()))?;
+        if namespace != self.spec.root_id
+            && !namespace.starts_with(&format!("{}/", self.spec.root_id))
+        {
+            return Err(SourceError::Contract(format!(
+                "manifest namespace {namespace} does not match root_id {}",
+                self.spec.root_id
+            )));
+        }
+        if weaker && !self.weaker_logged {
             tracing::warn!(
                 adapter = "file",
                 "sealed manifest has entries without a version; the contract is weaker"
             );
             self.weaker_logged = true;
         }
-        self.manifest = Some(manifest);
         Ok(())
-    }
-
-    fn read_file(&self, rel: &str) -> Result<Vec<u8>, SourceError> {
-        let fd = open_beneath(&self.root, rel, false).map_err(|err| {
-            if err.contains("not found") {
-                SourceError::Missing(err)
-            } else {
-                SourceError::Contract(err)
-            }
-        })?;
-        read_fd(fd).map_err(|err| SourceError::Transient(err.to_string()))
     }
 
     fn manifest_records(
@@ -290,21 +406,28 @@ impl FileSource {
         cursor: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Record>, SourceError> {
-        let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0) as usize;
-        let entries: Vec<_> = self
+        let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0);
+        let pass = self
             .manifest
-            .as_ref()
-            .ok_or_else(|| SourceError::Contract("manifest is not loaded".into()))?
-            .entries
-            .iter()
+            .as_mut()
+            .ok_or_else(|| SourceError::Contract("manifest is not loaded".into()))?;
+        if pass.delivered() > start {
+            pass.rewind().map_err(SourceError::Transient)?;
+        }
+        while pass.delivered() < start {
+            let skipped = pass.pull(1).map_err(manifest_error)?;
+            if skipped.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let entries = pass.pull(limit).map_err(manifest_error)?;
+        let entries: Vec<_> = entries
+            .into_iter()
             .enumerate()
-            .skip(start)
-            .take(limit)
-            .map(|(index, entry)| (index, entry.clone()))
+            .map(|(offset, entry)| (start as usize + offset, entry))
             .collect();
         let mut out = Vec::new();
         for (index, entry) in entries {
-            let _ = self.read_file(&entry.key)?;
             let version = entry.version.clone().or(entry.etag.clone());
             let envelope = ObjectEnvelope {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
@@ -328,6 +451,120 @@ impl FileSource {
         }
         Ok(out)
     }
+
+    fn fetch_after_sync(
+        &mut self,
+        cursor: &LogicalCursor,
+        limit: usize,
+    ) -> Result<Vec<Record>, SourceError> {
+        match self.spec.mode {
+            DiscoveryMode::Manifest => {
+                self.ensure_manifest()?;
+                let index = match cursor {
+                    None => None,
+                    Some(value) => match value.atoms() {
+                        [OrderingAtom::U64(index)] => Some(*index),
+                        _ => {
+                            return Err(SourceError::Contract(
+                                "manifest cursor must be an entry index".into(),
+                            ));
+                        }
+                    },
+                };
+                self.manifest_records(index, limit)
+            }
+            DiscoveryMode::Walk | DiscoveryMode::Rewalk => {
+                let cursor_bytes = self.cursor_under_prefix(cursor)?;
+                let depth = self.spec.max_depth;
+                let paths = walk_names(
+                    |dir| self.list_dir(dir),
+                    cursor_bytes.as_deref(),
+                    limit,
+                    depth,
+                )
+                .map_err(SourceError::Contract)?;
+                let records = self.records_for(&paths)?;
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
+                    metrics.set_scan_progress(&self.group_id, "file", records.len() as u64);
+                }
+                Ok(records)
+            }
+            DiscoveryMode::List | DiscoveryMode::Relist => Err(SourceError::Contract(
+                "s3 modes are not served by the file source".into(),
+            )),
+        }
+    }
+
+    fn fetch_exact_sync(&mut self, keys: &[OrderingValue]) -> Result<ExactPage, SourceError> {
+        let mut out = Vec::new();
+        if self.spec.mode == DiscoveryMode::Manifest {
+            self.ensure_manifest()?;
+            for key in keys {
+                let Some(index) = (match key.atoms() {
+                    [OrderingAtom::U64(index)] => Some(*index),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let page = self.manifest_records(index.checked_sub(1), 1)?;
+                if let Some(record) = page.into_iter().next() {
+                    if &record.ordering == key {
+                        out.push(record);
+                    }
+                }
+            }
+        }
+        Ok(ExactPage::records(out))
+    }
+
+    fn reconcile_sync(
+        &mut self,
+        window_lo: &LogicalCursor,
+        window_hi: &LogicalCursor,
+        continuation: &LogicalCursor,
+        limit: usize,
+    ) -> Result<ReconcileScanPage, SourceError> {
+        if self.spec.mode != DiscoveryMode::Rewalk {
+            return Err(SourceError::Contract(
+                "file reconcile requires source_spec.mode of rewalk".into(),
+            ));
+        }
+        if window_lo.is_some() || window_hi.is_some() {
+            return Err(SourceError::Contract(
+                "snapshot reconcile does not use a key window".into(),
+            ));
+        }
+        if continuation.is_none() {
+            self.digest_cache.clear();
+        }
+        let cursor_bytes = self.cursor_under_prefix(continuation)?;
+        let depth = self.spec.max_depth;
+        let paths = walk_names(
+            |dir| self.list_dir(dir),
+            cursor_bytes.as_deref(),
+            limit,
+            depth,
+        )
+        .map_err(SourceError::Contract)?;
+        let complete = paths.len() < limit;
+        let records = self.records_for(&paths)?;
+        let continuation = if complete {
+            None
+        } else {
+            records.last().map(|record| record.ordering.clone())
+        };
+        if let Some(metrics) = &self.metrics {
+            metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
+        }
+        Ok(ReconcileScanPage {
+            records,
+            continuation,
+            window_complete: complete,
+            below_window_hint: 0,
+            band_counts: Vec::new(),
+        })
+    }
 }
 
 impl RecordSource for FileSource {
@@ -336,70 +573,29 @@ impl RecordSource for FileSource {
         cursor: &'a LogicalCursor,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        let body = Arc::clone(&self.body);
+        let cursor = cursor.clone();
         Box::pin(async move {
-            match self.spec.mode {
-                DiscoveryMode::Manifest => {
-                    self.ensure_manifest().await?;
-                    let index = match cursor {
-                        None => None,
-                        Some(value) => match value.atoms() {
-                            [OrderingAtom::U64(index)] => Some(*index),
-                            _ => {
-                                return Err(SourceError::Contract(
-                                    "manifest cursor must be an entry index".into(),
-                                ));
-                            }
-                        },
-                    };
-                    self.manifest_records(index, limit)
-                }
-                DiscoveryMode::Walk | DiscoveryMode::Rewalk => {
-                    let cursor_bytes = Self::cursor_path(cursor)?;
-                    let paths = walk_names(
-                        |dir| self.list_dir(dir),
-                        cursor_bytes.as_deref(),
-                        limit,
-                        self.spec.max_depth,
-                    )
-                    .map_err(SourceError::Contract)?;
-                    let records = self.records_for(&paths)?;
-                    if let Some(metrics) = &self.metrics {
-                        metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
-                        metrics.set_scan_progress(&self.group_id, "file", records.len() as u64);
-                    }
-                    Ok(records)
-                }
-                DiscoveryMode::List | DiscoveryMode::Relist => Err(SourceError::Contract(
-                    "s3 modes are not served by the file source".into(),
-                )),
-            }
+            spawn_file(move || {
+                let mut body = lock_body(&body);
+                body.fetch_after_sync(&cursor, limit)
+            })
+            .await
         })
     }
 
     fn fetch_exact<'a>(
         &'a mut self,
         keys: &'a [OrderingValue],
-    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
+        let body = Arc::clone(&self.body);
+        let keys = keys.to_vec();
         Box::pin(async move {
-            let mut out = Vec::new();
-            if self.spec.mode == crate::spec::DiscoveryMode::Manifest {
-                self.ensure_manifest().await?;
-                for key in keys {
-                    let Some(index) = (match key.atoms() {
-                        [OrderingAtom::U64(index)] => Some(*index),
-                        _ => None,
-                    }) else {
-                        continue;
-                    };
-                    let page = self.manifest_records(index.checked_sub(1), 1)?;
-                    if let Some(record) = page.into_iter().next() {
-                        if &record.ordering == key {
-                            out.push(record);
-                        }
-                    }
-                }
-            }
-            Ok(out)
+            spawn_file(move || {
+                let mut body = lock_body(&body);
+                body.fetch_exact_sync(&keys)
+            })
+            .await
         })
     }
 
@@ -410,43 +606,30 @@ impl RecordSource for FileSource {
         continuation: &'a LogicalCursor,
         limit: usize,
     ) -> BoxFuture<'a, Result<ReconcileScanPage, SourceError>> {
+        let body = Arc::clone(&self.body);
+        let window_lo = window_lo.clone();
+        let window_hi = window_hi.clone();
+        let continuation = continuation.clone();
         Box::pin(async move {
-            if self.spec.mode != DiscoveryMode::Rewalk {
-                return Err(SourceError::Contract(
-                    "file reconcile requires source_spec.mode of rewalk".into(),
-                ));
-            }
-            if window_lo.is_some() || window_hi.is_some() {
-                return Err(SourceError::Contract(
-                    "snapshot reconcile does not use a key window".into(),
-                ));
-            }
-            let cursor_bytes = Self::cursor_path(continuation)?;
-            let paths = walk_names(
-                |dir| self.list_dir(dir),
-                cursor_bytes.as_deref(),
-                limit,
-                self.spec.max_depth,
-            )
-            .map_err(SourceError::Contract)?;
-            let complete = paths.len() < limit;
-            let records = self.records_for(&paths)?;
-            let continuation = if complete {
-                None
-            } else {
-                records.last().map(|record| record.ordering.clone())
-            };
-            if let Some(metrics) = &self.metrics {
-                metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
-            }
-            Ok(ReconcileScanPage {
-                records,
-                continuation,
-                window_complete: complete,
-                below_window_hint: 0,
-                band_counts: Vec::new(),
+            spawn_file(move || {
+                let mut body = lock_body(&body);
+                body.reconcile_sync(&window_lo, &window_hi, &continuation, limit)
             })
+            .await
         })
+    }
+}
+
+fn lock_body(body: &Mutex<FileBody>) -> std::sync::MutexGuard<'_, FileBody> {
+    body.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+async fn spawn_file<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => Err(SourceError::Transient(err.to_string())),
     }
 }
 
@@ -468,14 +651,6 @@ pub fn read_confined(root: &std::path::Path, rel: &str) -> Result<Vec<u8>, Strin
     .map_err(|err| format!("opening root: {err}"))?;
     let file = open_beneath(&fd, rel, false)?;
     read_fd(file)
-}
-
-fn join(parent: &str, name: &str) -> String {
-    if parent.is_empty() {
-        name.to_string()
-    } else {
-        format!("{parent}/{name}")
-    }
 }
 
 fn dup_dir(root: &OwnedFd) -> Result<OwnedFd, String> {
@@ -501,30 +676,34 @@ fn open_beneath(root: &OwnedFd, rel: &str, want_dir: bool) -> Result<OwnedFd, St
     }
     #[cfg(target_os = "linux")]
     if let Some(fd) = open_beneath_linux(root, rel, want_dir) {
-        return fd;
+        let current = fd?;
+        if !want_dir {
+            let stat = rustix::fs::fstat(&current).map_err(|err| err.to_string())?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                != rustix::fs::FileType::RegularFile
+            {
+                return Err(format!("not a regular file: {rel}"));
+            }
+        }
+        return Ok(current);
     }
     let mut current = dup_dir(root)?;
     let parts: Vec<&str> = rel.split('/').collect();
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
-        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         if !last || want_dir {
             flags |= OFlags::DIRECTORY;
         }
         let name = CString::new(*part).map_err(|_| "path contains NUL".to_string())?;
-        current =
-            rustix::fs::openat(&current, name.as_c_str(), flags, Mode::empty()).map_err(|err| {
-                let text = err.to_string();
-                if err == rustix::io::Errno::NOENT {
-                    format!("not found: {rel}")
-                } else if text.to_ascii_lowercase().contains("symbolic")
-                    || err == rustix::io::Errno::LOOP
-                {
-                    "symlink is not followed".into()
-                } else {
-                    format!("opening {rel}: {err}")
-                }
-            })?;
+        current = rustix::fs::openat(&current, name.as_c_str(), flags, Mode::empty())
+            .map_err(|err| io_err(err, format!("opening {rel}")))?;
+    }
+    if !want_dir {
+        let stat = rustix::fs::fstat(&current).map_err(|err| err.to_string())?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+            return Err(format!("not a regular file: {rel}"));
+        }
     }
     Ok(current)
 }
@@ -536,7 +715,7 @@ fn open_beneath_linux(
     want_dir: bool,
 ) -> Option<Result<OwnedFd, String>> {
     use rustix::fs::ResolveFlags;
-    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     if want_dir {
         flags |= OFlags::DIRECTORY;
     }
@@ -544,7 +723,7 @@ fn open_beneath_linux(
     match rustix::fs::openat2(root, rel, flags, Mode::empty(), resolve) {
         Ok(fd) => Some(Ok(fd)),
         Err(err) if err == rustix::io::Errno::NOSYS => None,
-        Err(err) => Some(Err(format!("opening {rel}: {err}"))),
+        Err(err) => Some(Err(io_err(err, format!("opening {rel}")))),
     }
 }
 
@@ -559,20 +738,84 @@ fn read_fd(fd: OwnedFd) -> Result<Vec<u8>, String> {
 fn mtime_ns(stat: &rustix::fs::Stat) -> i64 {
     #[allow(clippy::unnecessary_cast)]
     let nsec = stat.st_mtime_nsec as i64;
-    stat.st_mtime.saturating_mul(1_000_000_000) + nsec
+    stat.st_mtime
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec)
 }
 
-trait PrefixSkip {
-    fn prefix_skips(&self, rel: &str) -> bool;
+fn io_err(err: rustix::io::Errno, detail: impl std::fmt::Display) -> String {
+    format!("errno:{}: {detail}", err.raw_os_error())
 }
 
-impl PrefixSkip for FileSpec {
-    fn prefix_skips(&self, rel: &str) -> bool {
-        if self.prefix.is_empty() {
-            return false;
-        }
-        !rel.starts_with(&self.prefix)
+fn identity_fingerprint(identity: &str) -> [u8; 16] {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(identity.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn key_under_prefix(key: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return path_key_ok(key);
     }
+    key == prefix || key.starts_with(&format!("{prefix}/"))
+}
+
+fn path_key_ok(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('/')
+        && !key.contains('\0')
+        && key
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn manifest_error(err: String) -> SourceError {
+    if err.contains("sha256") {
+        SourceError::VersionMismatch(err)
+    } else {
+        SourceError::Contract(err)
+    }
+}
+
+fn map_open_error(err: String) -> SourceError {
+    let code = err
+        .strip_prefix("errno:")
+        .and_then(|rest| rest.split(':').next()?.parse::<i32>().ok());
+    match code.map(rustix::io::Errno::from_raw_os_error) {
+        Some(rustix::io::Errno::NOENT) => SourceError::Missing(err),
+        Some(rustix::io::Errno::LOOP) => {
+            SourceError::Contract(format!("symlink is not followed: {err}"))
+        }
+        Some(rustix::io::Errno::ACCESS | rustix::io::Errno::NOTDIR) => SourceError::Contract(err),
+        Some(_) => SourceError::Transient(err),
+        None if err.contains("not found") => SourceError::Missing(err),
+        None => SourceError::Contract(err),
+    }
+}
+
+fn hash_fd(fd: OwnedFd) -> Result<String, String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::from(fd);
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, &buf[..n]);
+    }
+    Ok(hex_sha(&hasher))
+}
+
+fn hex_sha(hasher: &sha2::Sha256) -> String {
+    use sha2::Digest;
+    let digest = hasher.clone().finalize();
+    sha256_hex(&digest)
 }
 
 /// Ordering helper kept for the confined-read tests.
@@ -746,6 +989,81 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&nested, perms).unwrap();
         assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn fifo_does_not_block_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        let fifo = dir.path().join("p");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut source = source(dir.path(), "walk", None);
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            source.fetch_after(&None, 10),
+        )
+        .await
+        .expect("fifo blocked the walk");
+        let page = page.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(decode_key(&page[0].payload), "a");
+    }
+
+    #[tokio::test]
+    async fn prefix_is_a_directory_not_a_string() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("a{i}")), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("z")).unwrap();
+        std::fs::write(dir.path().join("z").join("want"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs").join("a"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("docs2")).unwrap();
+        std::fs::write(dir.path().join("docs2").join("secret"), b"x").unwrap();
+
+        let z =
+            FileSpec::parse(&serde_json::json!({"root_id": "r", "mode": "walk", "prefix": "z/"}))
+                .unwrap();
+        let mut source = FileSource::open_root(
+            z,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let page = source.fetch_after(&None, 2).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(decode_key(&page[0].payload), "z/want");
+
+        let docs =
+            FileSpec::parse(&serde_json::json!({"root_id": "r", "mode": "walk", "prefix": "docs"}))
+                .unwrap();
+        let mut source = FileSource::open_root(
+            docs,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let page = source.fetch_after(&None, 10).await.unwrap();
+        let keys: Vec<_> = page
+            .iter()
+            .map(|record| decode_key(&record.payload))
+            .collect();
+        assert_eq!(keys, vec!["docs/a".to_string()]);
     }
 
     fn decode_key(payload: &[u8]) -> String {

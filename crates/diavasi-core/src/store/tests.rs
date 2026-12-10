@@ -82,10 +82,10 @@ fn schema_open_reopen_idempotent() {
     let path = dir.path().join("diavasi.redb");
     {
         let store = RedbStore::create(&path).unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.schema_version(), 4);
     assert!(store.list_groups().unwrap().is_empty());
 }
 
@@ -590,7 +590,7 @@ fn schema_version_too_new_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 99,
-                supported: 3
+                supported: 4
             }
         ),
         "{err:?}"
@@ -624,7 +624,7 @@ fn schema_version_too_old_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 0,
-                supported: 3
+                supported: 4
             }
         ),
         "{err:?}"
@@ -676,7 +676,7 @@ fn schema_v1_migrates_to_v2_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.schema_version(), 4);
     let group = store
         .get_group(&GroupId::new("legacy-g").unwrap())
         .unwrap()
@@ -1072,6 +1072,7 @@ fn schema3_identity_quarantine_and_redrive() {
         ledger_rows: 0,
         quota_exhausted: false,
         source_missing: 0,
+        snapshot_frontier: None,
     };
     store.put_reconcile_epoch(&gid, &epoch).unwrap();
     assert_eq!(
@@ -1154,6 +1155,7 @@ fn reconcile_ledger_quota_stops_scheduling() {
                 ledger_rows: 0,
                 quota_exhausted: false,
                 source_missing: 0,
+                snapshot_frontier: None,
             },
         )
         .unwrap();
@@ -1351,31 +1353,258 @@ fn snapshot_domain_scans_the_whole_set_without_a_frontier() {
         ordering: key(name),
         payload: Bytes::from_static(br#"{"k":1}"#),
     };
+    // No forward frontier yet: keys ahead of it must not be scheduled.
     let (accepted, _) = group
         .apply_reconcile_page(ReconcileScanPage {
             records: vec![row(b"a"), row(b"b")],
             continuation: None,
-            window_complete: true,
+            window_complete: false,
             below_window_hint: 0,
             band_counts: vec![],
         })
         .unwrap();
-    assert_eq!(accepted, 2);
-    let again = group.prepare_reconcile_scan().unwrap().unwrap();
-    assert!(again.window_lo.is_none() && again.window_hi.is_none());
+    assert_eq!(accepted, 0);
+    group.engine_mut().ingest(vec![row(b"b")]).unwrap();
     let (accepted, _) = group
         .apply_reconcile_page(ReconcileScanPage {
-            records: vec![row(b"b"), row(b"c")],
+            records: vec![row(b"a"), row(b"b"), row(b"c")],
             continuation: None,
             window_complete: true,
             below_window_hint: 0,
             band_counts: vec![],
         })
         .unwrap();
-    assert!(accepted >= 1, "the new identity is scheduled");
+    assert_eq!(
+        accepted, 1,
+        "only `a` is new; `b` is already buffered; `c` is ahead"
+    );
+    assert_eq!(group.reconcile_epoch().unwrap().unwrap().source_missing, 0);
+}
+
+#[test]
+fn snapshot_does_not_redeliver_keys_ahead_of_the_frontier() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, ReconcileDomain, ReconcilePolicy, ReconcileScanPage,
+        Record, RunMeta, RunOutcome,
+    };
+    use bytes::Bytes;
+    use std::collections::HashMap;
+    let (_dir, store) = temp_store();
+    let run = RunMeta {
+        run_id: "snapdup".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            domain: Some(ReconcileDomain::Snapshot),
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("snapdup", 8, 4, 1),
+        "s3",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    let mut seen: HashMap<OrderingValue, u32> = HashMap::new();
+    let mut consume = |g: &mut DurableGroup<RedbStore>| {
+        while let Ok(batch) = g.assign_batch(&c) {
+            for record in &batch.records {
+                *seen.entry(record.ordering.clone()).or_default() += 1;
+            }
+            g.ack(batch.id).unwrap();
+        }
+    };
+    g.poll_fetch().unwrap();
+    consume(&mut g);
+    g.persist_progress().unwrap();
+    g.prepare_reconcile_scan().unwrap().unwrap();
+    let page: Vec<Record> = (1..=8u64)
+        .map(|k| Record {
+            ordering: OrderingValue::single_u64(k),
+            payload: Bytes::from_static(b"x"),
+        })
+        .collect();
+    g.apply_reconcile_page(ReconcileScanPage {
+        records: page,
+        continuation: None,
+        window_complete: true,
+        below_window_hint: 0,
+        band_counts: vec![],
+    })
+    .unwrap();
+    consume(&mut g);
+    for _ in 0..4 {
+        g.poll_fetch().unwrap();
+        consume(&mut g);
+    }
+    let dupes: Vec<_> = seen
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert!(dupes.is_empty(), "delivered more than once: {dupes:?}");
+    assert!(seen.contains_key(&OrderingValue::single_u64(8)));
+}
+
+#[test]
+fn snapshot_delivers_an_overwrite_at_the_frontier_once() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, OrderingAtom, ReconcileDomain, ReconcilePolicy,
+        ReconcileScanPage, Record, RunMeta, RunOutcome,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let run = RunMeta {
+        run_id: "over".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            domain: Some(ReconcileDomain::Snapshot),
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("over", 0, 8, 1),
+        "s3",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    let version = |tag: &str| {
+        OrderingValue::new(vec![
+            OrderingAtom::Bytes(b"X".to_vec()),
+            OrderingAtom::Bytes(tag.as_bytes().to_vec()),
+        ])
+        .unwrap()
+    };
+    let record = |tag: &str| Record {
+        ordering: version(tag),
+        payload: Bytes::from_static(b"x"),
+    };
+    g.engine_mut().ingest(vec![record("1")]).unwrap();
+    let c = ConsumerId::new("c").unwrap();
+    g.join_consumer(c.clone()).unwrap();
+    let batch = g.assign_batch(&c).unwrap();
+    g.ack(batch.id).unwrap();
+    g.prepare_reconcile_scan().unwrap().unwrap();
+    let (accepted, _) = g
+        .apply_reconcile_page(ReconcileScanPage {
+            records: vec![record("1"), record("2")],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        accepted, 1,
+        "the new version of the frontier key is delivered once"
+    );
+    let batch = g.assign_batch(&c).unwrap();
+    assert_eq!(batch.records[0].ordering, version("2"));
+}
+
+#[test]
+fn snapshot_prune_keeps_rows_above_the_frontier() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, IdentityLedgerEntry, IdentityLedgerState,
+        OrderingAtom, ReconcileDomain, ReconcilePolicy, ReconcileScanPage, Record, RunMeta,
+        RunOutcome,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("prune").unwrap();
+    let run = RunMeta {
+        run_id: "prune".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            domain: Some(ReconcileDomain::Snapshot),
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut g = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("prune", 0, 8, 1),
+        "s3",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    g.start().unwrap();
+    let key = |name: &[u8]| OrderingValue::new(vec![OrderingAtom::Bytes(name.to_vec())]).unwrap();
+    g.engine_mut()
+        .ingest(vec![Record {
+            ordering: key(b"b"),
+            payload: Bytes::from_static(b"b"),
+        }])
+        .unwrap();
+    for name in [b"a".as_slice(), b"c".as_slice()] {
+        store
+            .put_identity_ledger(
+                &gid,
+                &IdentityLedgerEntry {
+                    identity: key(name),
+                    first_seen_epoch: 0,
+                    last_seen_epoch: 0,
+                    state: IdentityLedgerState::Acknowledged,
+                    attempts: 1,
+                },
+            )
+            .unwrap();
+    }
+    g.prepare_reconcile_scan().unwrap().unwrap();
+    g.apply_reconcile_page(ReconcileScanPage {
+        records: vec![
+            Record {
+                ordering: key(b"a"),
+                payload: Bytes::from_static(b"a"),
+            },
+            Record {
+                ordering: key(b"b"),
+                payload: Bytes::from_static(b"b"),
+            },
+            Record {
+                ordering: key(b"c"),
+                payload: Bytes::from_static(b"c"),
+            },
+        ],
+        continuation: None,
+        window_complete: true,
+        below_window_hint: 0,
+        band_counts: vec![],
+    })
+    .unwrap();
     assert!(
-        group.reconcile_epoch().unwrap().unwrap().source_missing >= 1,
-        "a key missing from the full scan is recorded"
+        store
+            .get_identity_ledger(&gid, &key(b"a"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_identity_ledger(&gid, &key(b"c"))
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -1635,7 +1864,7 @@ fn schema_v2_migrates_to_v3_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.schema_version(), 4);
     let gid = GroupId::new("v2g").unwrap();
     let group = store.get_group(&gid).unwrap().unwrap();
     let run = group.run.expect("v2 run is kept");
@@ -1663,7 +1892,7 @@ fn schema_v2_migrates_to_v3_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.schema_version(), 4);
     assert_eq!(
         store.load_checkpoint(&gid).unwrap(),
         Some(OrderingValue::single_u64(7))
@@ -1942,9 +2171,9 @@ fn git_output(workspace: &std::path::Path, args: &[std::ffi::OsString]) -> std::
         .unwrap_or_else(|err| panic!("git {args:?}: {err}"))
 }
 
-/// A GitHub Actions checkout is shallow and has no tags. Fetch `v0.14.0` when
+/// A GitHub Actions checkout is shallow and has no tags. Fetch `tag` when
 /// this clone does not already have it.
-fn ensure_v014_worktree(workspace: &std::path::Path, src: &std::path::Path) {
+fn ensure_tag_worktree(workspace: &std::path::Path, src: &std::path::Path, tag: &str) {
     if src.join("Cargo.toml").exists() {
         return;
     }
@@ -1954,7 +2183,7 @@ fn ensure_v014_worktree(workspace: &std::path::Path, src: &std::path::Path) {
             "rev-parse".into(),
             "--verify".into(),
             "--quiet".into(),
-            "v0.14.0^{commit}".into(),
+            format!("{tag}^{{commit}}").into(),
         ],
     );
     if !have.status.success() {
@@ -1965,12 +2194,12 @@ fn ensure_v014_worktree(workspace: &std::path::Path, src: &std::path::Path) {
                 "--depth".into(),
                 "1".into(),
                 "origin".into(),
-                "refs/tags/v0.14.0:refs/tags/v0.14.0".into(),
+                format!("refs/tags/{tag}:refs/tags/{tag}").into(),
             ],
         );
         assert!(
             fetch.status.success(),
-            "git fetch origin tag v0.14.0 failed\nstdout:\n{}\nstderr:\n{}",
+            "git fetch origin tag {tag} failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&fetch.stdout),
             String::from_utf8_lossy(&fetch.stderr)
         );
@@ -1982,12 +2211,12 @@ fn ensure_v014_worktree(workspace: &std::path::Path, src: &std::path::Path) {
             "add".into(),
             "--detach".into(),
             src.as_os_str().to_os_string(),
-            "v0.14.0".into(),
+            tag.into(),
         ],
     );
     assert!(
         add.status.success(),
-        "git worktree add v0.14.0 failed\nstdout:\n{}\nstderr:\n{}",
+        "git worktree add {tag} failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&add.stdout),
         String::from_utf8_lossy(&add.stderr)
     );
@@ -2004,7 +2233,7 @@ fn v014_probe() -> std::path::PathBuf {
             .parent()
             .unwrap();
         let src = workspace.join("target/v0.14.0-src");
-        ensure_v014_worktree(workspace, &src);
+        ensure_tag_worktree(workspace, &src, "v0.14.0");
         let example = src.join("crates/diavasi-core/examples/v014_probe.rs");
         std::fs::create_dir_all(example.parent().unwrap()).unwrap();
         std::fs::write(&example, include_str!("../../tests/fixtures/v014_probe.rs")).unwrap();
@@ -2035,10 +2264,10 @@ fn run_probe(cmd: &str, path: &std::path::Path) -> std::process::Output {
         .expect("run v0.14 probe")
 }
 
-/// Review §7 item 8. A store written by the v0.14.0 library migrates to schema 3
-/// with its cursor and run kept. A crash after the v3 tables are opened and
+/// A store written by the v0.14.0 library migrates to schema 4
+/// with its cursor and run kept. A crash after the new tables are opened and
 /// before `schema_version` is written leaves schema 2, which that same v0.14
-/// binary still opens. The v0.14 binary refuses a schema 3 file.
+/// binary still opens. The v0.14 binary refuses a schema 4 file.
 #[test]
 fn v014_binary_migrates_and_fails_closed_on_schema_3() {
     use crate::core::{ConsumptionMode, RunOutcome};
@@ -2069,7 +2298,7 @@ fn v014_binary_migrates_and_fails_closed_on_schema_3() {
     assert_eq!(
         v2_file_facts(&v2_path),
         (2, false),
-        "an uncommitted migration must not leave schema 3 tables"
+        "an uncommitted migration must not leave the new tables"
     );
     let still_v2 = run_probe("open", &v2_path);
     assert!(
@@ -2086,7 +2315,7 @@ fn v014_binary_migrates_and_fails_closed_on_schema_3() {
 
     let store = RedbStore::open(&v2_path).unwrap();
     let gid = GroupId::new("v2g").unwrap();
-    assert_eq!(store.schema_version(), 3);
+    assert_eq!(store.schema_version(), 4);
     assert_eq!(store.count_identity_ledger(&gid).unwrap(), 0);
     let group = store.get_group(&gid).unwrap().unwrap();
     let run = group.run.expect("v0.14 run meta");
@@ -2112,7 +2341,137 @@ fn v014_binary_migrates_and_fails_closed_on_schema_3() {
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        err.contains("schema version mismatch: found 3, supported 2"),
+        err.contains("schema version mismatch: found 4, supported 2"),
+        "{err}"
+    );
+}
+
+fn v015_probe() -> std::path::PathBuf {
+    use std::process::Command;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src = workspace.join("target/v0.15.0-src");
+        ensure_tag_worktree(workspace, &src, "v0.15.0");
+        let example = src.join("crates/diavasi-core/examples/v015_probe.rs");
+        std::fs::create_dir_all(example.parent().unwrap()).unwrap();
+        std::fs::write(&example, include_str!("../../tests/fixtures/v015_probe.rs")).unwrap();
+        let build = Command::new("cargo")
+            .args(["build", "-p", "diavasi-core", "--example", "v015_probe"])
+            .current_dir(&src)
+            .env("RUSTUP_TOOLCHAIN", "1.97.1")
+            .output()
+            .expect("cargo build v0.15 probe");
+        assert!(
+            build.status.success(),
+            "v0.15 probe build failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let bin = src.join("target/debug/examples/v015_probe");
+        assert!(bin.is_file(), "missing {}", bin.display());
+        bin
+    })
+    .clone()
+}
+
+fn run_v015(cmd: &str, path: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(v015_probe())
+        .arg(cmd)
+        .arg(path)
+        .output()
+        .expect("run v0.15 probe")
+}
+
+/// A store written by tag v0.15.0 migrates to schema 4. Ledger, quarantine,
+/// and epoch fields survive. A crash before the version write leaves schema 3.
+/// The v0.15.0 binary refuses schema 4.
+#[test]
+fn v015_binary_migrates_and_fails_closed_on_schema_4() {
+    use crate::core::{IdentityLedgerState, QuarantineReason};
+    use crate::store::arm_migration_crash;
+    let probe_dir = tempfile::tempdir().unwrap();
+    let path = probe_dir.path().join("from-v015.redb");
+    let wrote = run_v015("write", &path);
+    assert!(
+        wrote.status.success(),
+        "write\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
+    );
+    assert_eq!(v2_file_facts(&path).0, 3);
+
+    arm_migration_crash();
+    let interrupted = match RedbStore::open(&path) {
+        Err(err) => err,
+        Ok(_) => panic!("expected the migration to abort before commit"),
+    };
+    assert!(
+        matches!(
+            interrupted,
+            StoreError::SimulatedCrash(crate::store::CrashPoint::BeforeTxnCommit)
+        ),
+        "{interrupted:?}"
+    );
+    assert_eq!(
+        v2_file_facts(&path).0,
+        3,
+        "an uncommitted migration stays on schema 3"
+    );
+    let still = run_v015("open", &path);
+    assert!(
+        still.status.success(),
+        "v0.15 should still open the interrupted file\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&still.stdout),
+        String::from_utf8_lossy(&still.stderr)
+    );
+
+    let store = RedbStore::open(&path).unwrap();
+    let gid = GroupId::new("v15g").unwrap();
+    assert_eq!(store.schema_version(), 4);
+    assert_eq!(
+        store.load_checkpoint(&gid).unwrap(),
+        Some(OrderingValue::single_u64(4))
+    );
+    let ledger = store
+        .get_identity_ledger(&gid, &OrderingValue::single_u64(9))
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(ledger.first_seen_epoch, 1);
+    assert_eq!(ledger.last_seen_epoch, 2);
+    assert_eq!(ledger.state, IdentityLedgerState::Acknowledged);
+    assert_eq!(ledger.attempts, 1);
+    let quarantine = store.list_quarantine(&gid).unwrap();
+    assert_eq!(quarantine.len(), 1);
+    assert_eq!(quarantine[0].identity, OrderingValue::single_u64(3));
+    assert_eq!(quarantine[0].reason, QuarantineReason::PoisonNack);
+    assert_eq!(quarantine[0].attempts, 2);
+    assert_eq!(quarantine[0].quarantined_at_ms, 42);
+    assert_eq!(quarantine[0].note.as_deref(), Some("probe"));
+    assert!(quarantine[0].history.is_empty());
+    let epoch = store.get_reconcile_epoch(&gid).unwrap().unwrap();
+    assert_eq!(epoch.epoch_id, 2);
+    assert_eq!(epoch.window_lo, Some(OrderingValue::single_u64(6)));
+    assert_eq!(epoch.window_hi, Some(OrderingValue::single_u64(10)));
+    assert_eq!(epoch.continuation, Some(OrderingValue::single_u64(8)));
+    assert!(!epoch.completed);
+    assert_eq!(epoch.rediscovered, 1);
+    assert_eq!(epoch.late_beyond_window, 2);
+    assert_eq!(epoch.ledger_rows, 0);
+    drop(store);
+
+    let schema4 = probe_dir.path().join("schema4.redb");
+    drop(RedbStore::create(&schema4).unwrap());
+    let refused = run_v015("open", &schema4);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("schema version mismatch: found 4, supported 3"),
         "{err}"
     );
 }

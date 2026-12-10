@@ -157,6 +157,10 @@ pub struct GroupView {
     /// What the connection kind can promise for this group's source spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<CapabilityView>,
+    /// True while a finite group is running and nobody has joined. The forward
+    /// read waits, so the group does not drain before a consumer can join.
+    #[serde(default)]
+    pub waiting_for_consumer: bool,
 }
 
 /// Resolved source capabilities for one group.
@@ -327,6 +331,9 @@ pub struct DiagnosticsView {
     /// Ledger identities a reconcile page walked past and did not return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_missing: Option<u64>,
+    /// True while a finite group is running and nobody has joined.
+    #[serde(default)]
+    pub waiting_for_consumer: bool,
 }
 
 /// `GET /v1/groups/{id}/quarantine`.

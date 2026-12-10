@@ -65,5 +65,5 @@ diavasi-adapter-mongodb = { version = "0.15.0", path = "crates/diavasi-adapter-m
 diavasi-adapter-redis = { version = "0.15.0", path = "crates/diavasi-adapter-redis" }
 diavasi-adapter-scylla = { version = "0.15.0", path = "crates/diavasi-adapter-scylla" }
 diavasi-adapter-object = { version = "0.15.0", path = "crates/diavasi-adapter-object" }
-object_store = { version = "0.11.2", default-features = false, features = ["aws"] }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 rustix = { version = "1", features = ["fs"] }

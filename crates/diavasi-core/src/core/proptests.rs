@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 
 use crate::core::{
-    ConsumerId, CoreError, GroupConfig, GroupEngine, GroupId, OrderingValue, Record,
+    ConsumerId, CoreError, GroupConfig, GroupEngine, GroupId, OrderingAtom, OrderingValue, Record,
+    identity_row_key,
 };
 
 fn cfg(total: u64) -> GroupConfig {
@@ -424,5 +425,24 @@ proptest! {
             engine.committed_cursor(),
             &Some(OrderingValue::single_u64(total))
         );
+    }
+}
+
+fn arb_atom() -> impl Strategy<Value = OrderingAtom> {
+    prop_oneof![
+        any::<i64>().prop_map(OrderingAtom::I64),
+        any::<u64>().prop_map(OrderingAtom::U64),
+        prop::collection::vec(any::<u8>(), 0..16).prop_map(OrderingAtom::Bytes),
+    ]
+}
+
+fn arb_ordering() -> impl Strategy<Value = OrderingValue> {
+    prop::collection::vec(arb_atom(), 1..4).prop_map(|atoms| OrderingValue::new(atoms).unwrap())
+}
+
+proptest! {
+    #[test]
+    fn identity_row_key_order_matches_ordering_value(a in arb_ordering(), b in arb_ordering()) {
+        prop_assert_eq!(a.cmp(&b), identity_row_key(&a).cmp(&identity_row_key(&b)));
     }
 }

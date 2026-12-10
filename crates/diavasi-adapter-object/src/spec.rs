@@ -62,6 +62,8 @@ pub struct ManifestRef {
     pub etag: Option<String>,
     /// Required SHA-256 hex of the manifest bytes.
     pub sha256: String,
+    /// `json` or `jsonl`.
+    pub format: String,
 }
 
 /// S3 source spec.
@@ -147,6 +149,8 @@ struct RawManifest {
     etag: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -256,7 +260,7 @@ impl FileSpec {
         if raw.root_id.is_empty() || raw.root_id.contains('/') || raw.root_id.contains('\0') {
             return Err("source_spec.root_id must be a single path segment".into());
         }
-        if raw.prefix.starts_with('/') || raw.prefix.split('/').any(|part| part == "..") {
+        if !prefix_segments_ok(&raw.prefix) {
             return Err("source_spec.prefix must stay under the root".into());
         }
         let identity = raw.identity.unwrap_or_else(|| {
@@ -311,22 +315,47 @@ fn manifest_ref(
     if sha.len() != 64 || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err("manifest.sha256 must be 64 hex characters".into());
     }
+    let format = raw.format.as_deref().unwrap_or("json");
+    if format != "json" && format != "jsonl" {
+        return Err("manifest.format must be json or jsonl".into());
+    }
     if object {
         if raw.key.as_deref().unwrap_or("").is_empty() {
             return Err("manifest.key is required".into());
         }
-    } else if raw.path.as_deref().unwrap_or("").is_empty()
-        || raw.path.as_deref().unwrap_or("").contains("..")
-    {
-        return Err("manifest.path must be a relative path under the root".into());
+    } else {
+        if raw.version_id.is_some() || raw.etag.is_some() {
+            return Err("file manifests do not take version_id or etag".into());
+        }
+        if !path_segments_ok(raw.path.as_deref().unwrap_or("")) {
+            return Err("manifest.path must be a relative path under the root".into());
+        }
     }
     Ok(Some(ManifestRef {
         key: raw.key.clone(),
         path: raw.path.clone(),
         version_id: raw.version_id.clone(),
         etag: raw.etag.clone(),
+        format: format.to_string(),
         sha256: sha.to_string(),
     }))
+}
+
+fn prefix_segments_ok(prefix: &str) -> bool {
+    if prefix.contains('\0') {
+        return false;
+    }
+    let trimmed = prefix.trim_matches('/');
+    trimmed.is_empty() || path_segments_ok(trimmed)
+}
+
+/// `a..b` is a name. `.`, `..`, an empty segment, NUL, and an absolute path are not.
+fn path_segments_ok(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 impl S3Config {

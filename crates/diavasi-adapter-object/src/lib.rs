@@ -34,6 +34,13 @@ impl SourceFactory for S3Factory {
         "s3"
     }
 
+    fn capabilities(
+        &self,
+        source_spec: Option<&serde_json::Value>,
+    ) -> diavasi::core::SourceCapabilities {
+        diavasi::core::object_capabilities(source_spec)
+    }
+
     fn open(
         &self,
         request: SourceOpen,
@@ -52,6 +59,13 @@ impl SourceFactory for S3Factory {
 impl SourceFactory for FileFactory {
     fn kind(&self) -> &str {
         "file"
+    }
+
+    fn capabilities(
+        &self,
+        source_spec: Option<&serde_json::Value>,
+    ) -> diavasi::core::SourceCapabilities {
+        diavasi::core::object_capabilities(source_spec)
     }
 
     fn open(

@@ -3,7 +3,7 @@
 //! Prints one JSON object: the manifest key, its sha256, and the first
 //! object's ETag. The tutorial overwrites that object to force a mismatch.
 
-use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use serde_json::json;

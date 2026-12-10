@@ -98,6 +98,24 @@ pub(crate) fn ordering_bytes(bytes: &[u8]) -> Result<diavasi::core::OrderingValu
         .map_err(|err| err.to_string())
 }
 
+/// Relist and rewalk ordering: the key, then the version. The forward read
+/// resumes by the first atom, so an overwrite of a key already passed is a
+/// new identity the snapshot can schedule.
+pub(crate) fn ordering_versioned(
+    key: &str,
+    version: Option<&str>,
+) -> Result<diavasi::core::OrderingValue, String> {
+    let mut atoms = vec![diavasi::core::OrderingAtom::Bytes(key.as_bytes().to_vec())];
+    if let Some(version) = version {
+        if !version.is_empty() {
+            atoms.push(diavasi::core::OrderingAtom::Bytes(
+                version.as_bytes().to_vec(),
+            ));
+        }
+    }
+    diavasi::core::OrderingValue::new(atoms).map_err(|err| err.to_string())
+}
+
 pub(crate) fn ordering_index(index: u64) -> diavasi::core::OrderingValue {
     diavasi::core::OrderingValue::single_u64(index)
 }

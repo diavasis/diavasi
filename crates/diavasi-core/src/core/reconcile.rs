@@ -117,8 +117,12 @@ pub enum ReconcileDomain {
     /// A full scan of a defined set (an object prefix or a file root).
     ///
     /// `lookback_keys` is not a window over byte keys. Each epoch lists the
-    /// whole set with `window_lo` and `window_hi` unset. New identities go
-    /// through the ledger.
+    /// whole set with `window_lo` and `window_hi` unset. A record is scheduled
+    /// only when its first atom is at or below the forward frontier's first
+    /// atom. Keys past that frontier stay with the forward read, so an object
+    /// is not delivered twice. At the end of a completed epoch, acknowledged
+    /// and source-missing rows older than the epoch are deleted only when
+    /// their key is at or below the frontier stored on the epoch.
     Snapshot,
 }
 
@@ -260,6 +264,10 @@ pub struct ReconcileEpoch {
     /// ack is normal.
     #[serde(default)]
     pub source_missing: u64,
+    /// Forward frontier when a snapshot epoch completed. Prune uses the first
+    /// atom and leaves rows above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_frontier: Option<super::ordering::OrderingValue>,
 }
 
 /// A fixed key range counted once when it left the window, then recounted.
@@ -461,6 +469,27 @@ pub fn ordering_distance(later: &OrderingValue, earlier: &OrderingValue) -> Opti
 /// ```
 pub fn identity_key(ordering: &OrderingValue) -> String {
     serde_json::to_string(ordering).unwrap_or_else(|_| "null".into())
+}
+
+/// Ledger and quarantine row key. Byte order matches [`OrderingValue`].
+///
+/// [`identity_key`] stays the JSON form the redrive API accepts. That text
+/// does not sort like the value, so a range read would return the wrong rows.
+///
+/// ```
+/// use diavasi::core::{identity_row_key, parse_identity_row_key, OrderingValue};
+/// let nine = OrderingValue::single_u64(9);
+/// let ten = OrderingValue::single_u64(10);
+/// assert!(identity_row_key(&nine) < identity_row_key(&ten));
+/// assert_eq!(parse_identity_row_key(&identity_row_key(&ten)), Some(ten));
+/// ```
+pub fn identity_row_key(ordering: &OrderingValue) -> String {
+    super::ordering::order_key(ordering)
+}
+
+/// Inverse of [`identity_row_key`].
+pub fn parse_identity_row_key(key: &str) -> Option<OrderingValue> {
+    super::ordering::parse_order_key(key)
 }
 
 /// Decode a ledger key. Returns `None` when `key` is not an ordering value.
