@@ -1314,6 +1314,72 @@ fn band_recount_reports_only_new_rows() {
 }
 
 #[test]
+fn snapshot_domain_scans_the_whole_set_without_a_frontier() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, OrderingAtom, ReconcileDomain, ReconcilePolicy,
+        ReconcileScanPage, Record, RunMeta, RunOutcome,
+    };
+    use bytes::Bytes;
+    let (_dir, store) = temp_store();
+    let run = RunMeta {
+        run_id: "snap".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            domain: Some(ReconcileDomain::Snapshot),
+            ..ReconcilePolicy::default()
+        }),
+    };
+    let mut group = DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("snap", 0, 32, 4),
+        "s3",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    group.start().unwrap();
+    assert!(group.engine().fetched_cursor().is_none());
+    let prepared = group.prepare_reconcile_scan().unwrap().unwrap();
+    assert!(prepared.window_lo.is_none() && prepared.window_hi.is_none());
+    let key = |name: &[u8]| OrderingValue::new(vec![OrderingAtom::Bytes(name.to_vec())]).unwrap();
+    let row = |name: &[u8]| Record {
+        ordering: key(name),
+        payload: Bytes::from_static(br#"{"k":1}"#),
+    };
+    let (accepted, _) = group
+        .apply_reconcile_page(ReconcileScanPage {
+            records: vec![row(b"a"), row(b"b")],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: vec![],
+        })
+        .unwrap();
+    assert_eq!(accepted, 2);
+    let again = group.prepare_reconcile_scan().unwrap().unwrap();
+    assert!(again.window_lo.is_none() && again.window_hi.is_none());
+    let (accepted, _) = group
+        .apply_reconcile_page(ReconcileScanPage {
+            records: vec![row(b"b"), row(b"c")],
+            continuation: None,
+            window_complete: true,
+            below_window_hint: 0,
+            band_counts: vec![],
+        })
+        .unwrap();
+    assert!(accepted >= 1, "the new identity is scheduled");
+    assert!(
+        group.reconcile_epoch().unwrap().unwrap().source_missing >= 1,
+        "a key missing from the full scan is recorded"
+    );
+}
+
+#[test]
 fn quarantine_checkpoint_crash_leaves_neither() {
     let (dir, store) = temp_store();
     let gid = GroupId::new("qcrash").unwrap();

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.16.0 — Object and file references
+
+In review. Not tagged.
+
+- Connection kinds `s3` and `file` (`diavasi-adapter-object`). The payload is a `diavasi.object.v1` reference envelope. The server does not download object bodies.
+- Discovery modes: S3 `list`, `manifest`, and `relist`; files `walk`, `manifest`, and `rewalk`. `inventory` is rejected. Lexicographic order is not arrival order: monotonic mode requires `ordering: producer_monotonic` and is reported as operator-asserted. Directory buckets cannot use monotonic mode.
+- `ReconcileDomain::Snapshot` lists the whole prefix or root. `lookback_keys` is not applied to byte keys. New identities go through the existing ledger.
+- A sealed manifest's `sha256` is the run's snapshot boundary. A changed digest is a new run. A missing object or a failed ETag, version id, or digest stops the group instead of substituting newer bytes.
+- Local files are confined with a directory file descriptor (`openat2` and `RESOLVE_BENEATH` on Linux when the syscall works; `O_NOFOLLOW` component walks elsewhere). A string prefix is not the confinement check.
+- Metrics: `diavasi_object_source_errors_total`, list calls, listed keys, metadata bytes, and scan progress. Labels do not contain keys or paths.
+- Group GET and `diavasi group show` include the resolved capabilities and `source_spec.mode`.
+
+### Rust API
+
+- `SourceError` is `#[non_exhaustive]` and adds `Missing`, `VersionMismatch`, and `Throttled`. `Throttled` is retried. `Missing` and `VersionMismatch` stop the group.
+- `SourceFactory::capabilities` reports what a spec can promise. Existing kinds keep their previous answers.
+- `SourceOpen` carries `group_id` and an optional `ObjectMetrics` handle.
+- `ReconcileDomain::Snapshot` is the domain for object and file re-scans.
+- `provenance_for` reports object and file monotonic groups as `OperatorAsserted`.
+
+### Upgrade and rollback
+
+Schema stays at 3. A 0.15 store opens unchanged. Object groups do not exist in a 0.15 store, so there is no cursor to migrate. Rolling back to 0.15 means not opening object groups; the 0.15 binary does not know kinds `s3` and `file` and will refuse to start those groups. Copy the store before upgrading if you need a 0.15 process to keep serving the same file.
+
 ## 0.15.0 — Reconciliation and recovery
 
 - `ConsumptionMode::Reconciled` enabled for a single integer or `timestamptz` key. Synthetic uses the same integer lookback as a test source. Composite, text, bytea, and uuid keys are rejected. Redis/Scylla/Mongo still reject reconciled mode.

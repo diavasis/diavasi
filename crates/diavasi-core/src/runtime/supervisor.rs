@@ -102,6 +102,7 @@ pub struct StartPlan<S: StateStore> {
     store: Arc<S>,
     factory: Option<Arc<dyn SourceFactory>>,
     key: Option<StoreKey>,
+    observe: Observe,
     failures: u32,
     recovery: bool,
 }
@@ -141,6 +142,7 @@ impl<S: StateStore + 'static> StartPlan<S> {
                 self.factory.as_ref(),
                 self.key.as_ref(),
                 &self.id,
+                &self.observe,
             )
             .await?;
             Ok::<_, RuntimeError>((durable, adapter, source))
@@ -470,7 +472,7 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
                 Ok(Ok(_)) => {
                     self.set_outcome(&id, reason, false);
                 }
-                Ok(Err(RuntimeError::Source(SourceError::Contract(_)))) => {
+                Ok(Err(RuntimeError::Source(err))) if err.stops_the_group() => {
                     tracing::error!(
                         group_id = %id,
                         reason = %reason,
@@ -590,6 +592,7 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
             store: Arc::clone(&self.store),
             factory: self.source_factory.clone(),
             key: self.store_key.clone(),
+            observe: self.observe.clone(),
             failures,
             recovery,
         }
@@ -674,6 +677,7 @@ async fn open_source<S: StateStore>(
     factory: Option<&Arc<dyn SourceFactory>>,
     key: Option<&StoreKey>,
     id: &GroupId,
+    observe: &crate::observe::Observe,
 ) -> RuntimeResult<(String, Option<Box<dyn RecordSource>>)> {
     let group = store
         .get_group(id)?
@@ -706,6 +710,8 @@ async fn open_source<S: StateStore>(
             connection,
             source_spec,
             secret,
+            group_id: id.as_str().to_string(),
+            metrics: Some(observe.object_metrics()),
         })
         .await
         .map_err(transient)?;
@@ -731,11 +737,11 @@ fn exit_reason(result: &Result<RuntimeResult<GroupExit>, tokio::task::JoinError>
         Ok(Ok(GroupExit::Paused)) => StopReason::Paused,
         Ok(Ok(GroupExit::Drained)) => StopReason::Drained,
         Ok(Ok(GroupExit::Shutdown)) => StopReason::Shutdown,
-        Ok(Err(RuntimeError::Source(SourceError::Transient(text)))) => {
-            StopReason::SourceUnavailable(text.clone())
+        Ok(Err(RuntimeError::Source(err))) if err.is_transient() => {
+            StopReason::SourceUnavailable(err.message().to_string())
         }
-        Ok(Err(RuntimeError::Source(SourceError::Contract(text)))) => {
-            StopReason::BadData(text.clone())
+        Ok(Err(RuntimeError::Source(err))) if err.stops_the_group() => {
+            StopReason::BadData(err.message().to_string())
         }
         Ok(Err(err)) => StopReason::Error(err.to_string()),
         Err(err) if err.is_panic() => StopReason::Panicked,

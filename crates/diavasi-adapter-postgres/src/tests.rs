@@ -963,6 +963,8 @@ fn source_open(lab: &Lab, spec: serde_json::Value) -> SourceOpen {
         },
         source_spec: spec,
         secret: password.into_bytes(),
+        group_id: String::new(),
+        metrics: None,
     }
 }
 

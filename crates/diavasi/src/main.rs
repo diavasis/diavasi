@@ -199,9 +199,6 @@ impl SecretSource {
             .strip_suffix('\n')
             .map(|rest| rest.strip_suffix('\r').unwrap_or(rest))
             .unwrap_or(&raw);
-        if secret.is_empty() {
-            return Err("the secret is empty".into());
-        }
         Ok(secret.to_string())
     }
 }
@@ -618,12 +615,14 @@ impl Client {
                 let v = self.get_json(&format!("/v1/groups/{id}")).await?;
                 self.print_value(&v, |v| {
                     println!(
-                        "group={} running={} lifecycle={} records={} mode={} outcome={} fingerprint={}",
+                        "group={} running={} lifecycle={} records={} mode={} provenance={} source_mode={} outcome={} fingerprint={}",
                         v["group_id"].as_str().unwrap_or("?"),
                         v["running"],
                         text(&v["lifecycle"]),
                         v["total_records"],
                         text(&v["consumption_mode"]),
+                        text(&v["guarantee_provenance"]),
+                        text(&v["capabilities"]["source_mode"]),
                         text(&v["run_outcome"]),
                         text(&v["run_fingerprint"]),
                     );

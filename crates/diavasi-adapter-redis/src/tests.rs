@@ -304,6 +304,8 @@ async fn setid_rewinds_a_read_that_was_not_checkpointed() {
             .unwrap(),
         source_spec: lab.spec(serde_json::json!({})),
         secret,
+        group_id: String::new(),
+        metrics: None,
     })
     .await
     .unwrap();
@@ -486,6 +488,8 @@ async fn connection_loss_reconnects() {
             .unwrap(),
         source_spec: lab.spec(serde_json::json!({})),
         secret,
+        group_id: String::new(),
+        metrics: None,
     })
     .await
     .unwrap();
@@ -592,6 +596,8 @@ async fn open_source(lab: &Lab) -> RedisSource {
             .unwrap(),
         source_spec: lab.spec(serde_json::json!({})),
         secret,
+        group_id: String::new(),
+        metrics: None,
     })
     .await
     .unwrap()

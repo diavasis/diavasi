@@ -419,6 +419,11 @@ impl GroupEngine {
         Ok(engine)
     }
 
+    /// True when at least one consumer is joined.
+    pub fn has_consumers(&self) -> bool {
+        !self.consumers.is_empty()
+    }
+
     /// Join a consumer. A draining group accepts no new consumers.
     pub fn join_consumer(&mut self, id: ConsumerId) -> CoreResult<()> {
         self.ensure_dispatch()?;

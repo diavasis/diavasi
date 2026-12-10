@@ -939,6 +939,8 @@ async fn connection_loss_reconnects() {
             "order_by": int_order("id", "int64", "asc")
         })),
         secret,
+        group_id: String::new(),
+        metrics: None,
     })
     .await
     .unwrap();

@@ -17,6 +17,8 @@ impl RoutingFactory {
                 Arc::new(diavasi_adapter_mongodb::MongoFactory),
                 Arc::new(diavasi_adapter_redis::RedisFactory),
                 Arc::new(diavasi_adapter_scylla::ScyllaFactory),
+                Arc::new(diavasi_adapter_object::S3Factory),
+                Arc::new(diavasi_adapter_object::FileFactory),
             ],
         }
     }
@@ -76,13 +78,15 @@ mod tests {
             },
             source_spec: serde_json::json!({}),
             secret: Vec::new(),
+            group_id: String::new(),
+            metrics: None,
         }
     }
 
     #[test]
     fn routes_postgres_mongodb_redis_and_scylla() {
         let factory = RoutingFactory::installed();
-        for kind in ["postgres", "mongodb", "redis", "scylla"] {
+        for kind in ["postgres", "mongodb", "redis", "scylla", "s3", "file"] {
             assert!(factory.supports(kind), "{kind}");
         }
         assert!(!factory.supports("kafka"));
@@ -93,7 +97,7 @@ mod tests {
     #[tokio::test]
     async fn validate_reaches_the_adapter_for_each_kind() {
         let factory = RoutingFactory::installed();
-        for kind in ["postgres", "mongodb", "redis", "scylla"] {
+        for kind in ["postgres", "mongodb", "redis", "scylla", "s3", "file"] {
             let err = factory.validate(request(kind)).await.unwrap_err();
             assert!(
                 !err.contains("unsupported connection kind"),

@@ -12,9 +12,9 @@ use crate::store::{
 };
 
 use super::dto::{
-    BackupRequest, BackupView, CheckpointView, ConnectionCreateRequest, ConnectionView,
-    ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView, QuarantineListView,
-    ReconcileRequest, ReconcileView, RedriveRequest, RedriveView, StatusView,
+    BackupRequest, BackupView, CapabilityView, CheckpointView, ConnectionCreateRequest,
+    ConnectionView, ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView,
+    QuarantineListView, ReconcileRequest, ReconcileView, RedriveRequest, RedriveView, StatusView,
     group_config_from_create,
 };
 use super::error::{ControlError, ControlResult};
@@ -324,6 +324,8 @@ impl ControlService {
                     connection,
                     source_spec,
                     secret,
+                    group_id: String::new(),
+                    metrics: None,
                 })
                 .await
                 .map_err(ControlError::BadRequest)?;
@@ -397,7 +399,10 @@ impl ControlService {
         sup.collect_finished();
         Ok(records
             .iter()
-            .map(|rec| group_view(rec, presence(&sup, rec.group_id())))
+            .map(|rec| {
+                let kind = connection_kind(self.store.as_ref(), rec);
+                group_view(rec, presence(&sup, rec.group_id()), &kind)
+            })
             .collect())
     }
 
@@ -410,7 +415,11 @@ impl ControlService {
             .ok_or_else(|| ControlError::NotFound(format!("group not found: {id}")))?;
         let mut sup = self.supervisor.lock().await;
         sup.collect_finished();
-        Ok(group_view(&rec, presence(&sup, &gid)))
+        Ok(group_view(
+            &rec,
+            presence(&sup, &gid),
+            &connection_kind(self.store.as_ref(), &rec),
+        ))
     }
 
     fn group_view_from_store(&self, id: &str, running: bool) -> ControlResult<GroupView> {
@@ -424,7 +433,11 @@ impl ControlService {
         } else {
             Presence::Idle
         };
-        Ok(group_view(&rec, presence))
+        Ok(group_view(
+            &rec,
+            presence,
+            &connection_kind(self.store.as_ref(), &rec),
+        ))
     }
 
     /// `DELETE /v1/groups/{id}`. 409 while the group runs; removes its metrics.
@@ -813,7 +826,22 @@ fn view_lifecycle(stored: GroupLifecycle, presence: Presence) -> GroupLifecycle 
     }
 }
 
-fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView {
+fn connection_kind(
+    store: &impl crate::store::StateStore,
+    rec: &crate::store::GroupRecord,
+) -> String {
+    match &rec.connection_id {
+        None => "synthetic".into(),
+        Some(id) => store
+            .get_connection(id)
+            .ok()
+            .flatten()
+            .map(|connection| connection.kind)
+            .unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+fn group_view(rec: &crate::store::GroupRecord, presence: Presence, kind: &str) -> GroupView {
     let run = rec.run_or_legacy();
     let mut view = GroupView {
         group_id: rec.group_id().as_str().to_string(),
@@ -835,8 +863,22 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView 
         run_outcome: None,
         run_id: None,
         reconcile: None,
+        capabilities: None,
     };
     super::dto::apply_run_to_view(&mut view, &run);
+    let caps = crate::core::contract_validate::capabilities_for(kind, rec.source_spec.as_ref());
+    view.capabilities = Some(CapabilityView {
+        best_effort: caps.best_effort,
+        monotonic: caps.monotonic,
+        sealed: caps.sealed,
+        reconciled: caps.reconciled,
+        source_mode: rec
+            .source_spec
+            .as_ref()
+            .and_then(|spec| spec.get("mode"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+    });
     view
 }
 
@@ -845,7 +887,9 @@ fn validate_connection_create(req: &ConnectionCreateRequest) -> ControlResult<()
     if req.kind.is_empty() || req.kind.len() > 64 {
         return Err(ControlError::BadRequest("invalid connection kind".into()));
     }
-    if req.secret.is_empty() || req.secret.len() > MAX_SECRET_BYTES {
+    if (req.secret.is_empty() && req.kind != "s3" && req.kind != "file")
+        || req.secret.len() > MAX_SECRET_BYTES
+    {
         return Err(ControlError::BadRequest("invalid secret length".into()));
     }
     let cfg_bytes = serde_json::to_vec(&req.config_json)

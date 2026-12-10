@@ -1,0 +1,70 @@
+# 0016. Object and file sources deliver a reference
+
+## Status
+
+Accepted for 0.16.0, which is in review and not tagged.
+
+## Context
+
+A consumer group should be able to hand work to many workers when the work is "process this object" or "process this file". Copying the bytes through the server would make the server a second store, and a cursor over `ListObjects` `StartAfter` would claim an arrival order the bucket does not have.
+
+## Decision
+
+One crate, `diavasi-adapter-object`, registers kinds `s3` and `file`. The payload is a `diavasi.object.v1` JSON envelope: source id, key, identity, an opaque version, and a retrieval descriptor (`bucket` plus an optional endpoint, or `root_id` plus a relative path). There is no credential and no signed URL. The worker fetches the bytes itself and acks only after its own durable work. A missing object or a failed version check is a NACK (`missing` or `version_mismatch`). The server does not substitute a newer object.
+
+The S3 client is Apache Arrow `object_store` 0.11.2 (Apache-2.0), feature `aws`, not the AWS SDK. The APIs this release calls are:
+
+- `AmazonS3Builder::{new, from_env, with_bucket_name, with_region, with_endpoint, with_access_key_id, with_secret_access_key, with_token, with_virtual_hosted_style_request, with_allow_http, with_client_options, build}`
+- `ClientOptions::with_root_certificate` and `Certificate::from_pem`
+- `ObjectStore::list_with_offset`, `get`, `get_opts`, `put`, `head`
+- `ObjectMeta::{e_tag, version, size}`
+- `GetOptions::{if_match, version}`
+
+`list_with_offset` returns keys strictly greater than the offset. The trait does not promise order. S3 listings are lexicographic and the adapter sorts each page by key before emitting it. Continuation tokens stay inside one scan. The cursor is the last key.
+
+An empty secret uses `from_env`. That reads access keys, a session token, the ECS container-credentials URI, web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`), and the instance metadata service. It does not read shared-config profiles or SSO. That is a narrower chain than the AWS CLI.
+
+`object_store::path::Path` does not round-trip every key. `a//b` and `a/../b` fail `Path::parse` or do not come back unchanged. A key written through `Path` is percent-encoded, so a listing of `café` comes back as `caf%C3%A9`. `Path::parse` of the original spelling still succeeds. A sealed or monotonic run fails on a key that does not round-trip. `best_effort` list mode counts that key as a list error and skips it.
+
+There is no version listing. A version id comes from a manifest entry or from `ObjectMeta::version` on a list result.
+
+Local files do not use the `object_store` local backend. The adapter opens the root directory and then uses `rustix` (already in the lockfile). On Linux it tries `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS` and falls back to a component walk on `ENOSYS`. On macOS it walks each component from the root file descriptor with `O_NOFOLLOW | O_DIRECTORY`. A string prefix is not the confinement check. The envelope carries `root_id` and the relative path, never the host path. Confinement covers the server's discovery only. The worker must open the same way (`read_confined`).
+
+### Mode matrix
+
+`source_spec.mode` picks discovery. `consumption_mode` picks the contract. Other pairs are rejected at create.
+
+| source | mode | best_effort | monotonic | sealed | reconciled |
+|---|---|---|---|---|---|
+| s3 | list | yes | only with `ordering: producer_monotonic`; operator-asserted; directory buckets rejected | no | no |
+| s3 | manifest | no | no | yes, pinned sha256 | no |
+| s3 | relist | no | no | no | yes, snapshot domain |
+| s3 | inventory | rejected | | | |
+| file | walk | yes | only with `ordering: producer_monotonic`; operator-asserted | no | no |
+| file | manifest | no | no | yes, pinned sha256 | no |
+| file | rewalk | no | no | no | yes, snapshot domain |
+
+Lexicographic order is not proof of monotonic arrival, so monotonic object and file groups report `OperatorAsserted`.
+
+`inventory` is deferred. Community MinIO does not produce AWS Inventory reports, and this release has no AWS credentials in CI. Directory buckets, Object Lock, and real Inventory reports are untested.
+
+### Identity and the manifest digest
+
+When the listing carries a version id, identity is `(key, version_id)`. Otherwise it is `(key, etag)`. A file identity is the manifest entry id, or a content digest when the spec asks for one. In list or walk mode the cursor is the key or the relative path, so an overwrite of a key already passed is not seen again. `relist` and `rewalk` put the version or digest in the identity, and each epoch lists the whole prefix or root through `ReconcileDomain::Snapshot`. `lookback_keys` is not a window over byte keys.
+
+`source_spec.manifest.sha256` is required for sealed mode and becomes `SourceBoundary::Snapshot`. With a version id or an ETag, the adapter streams the manifest once and checks the digest. Without a pin it hashes the object at open, fails closed on mismatch, then reads it again with `If-Match` on the ETag from the first read. A restart re-reads and skips to the saved entry index. A changed digest is a new run.
+
+`bucket`, `prefix`, `root_id`, `mode`, and the manifest live in `source_spec`, which is fingerprinted. `config_json` is only how to connect.
+
+## Consequences
+
+Workers need their own credentials or a shared file root. A list-then-GET race and an overwrite behind the cursor are omissions in list and walk mode; reconciled mode exists so those can be found later. The ledger holds every identity under the prefix for a snapshot domain, so a large prefix can fill the ledger quota.
+
+## Rejected
+
+- The AWS SDK, because `object_store` already speaks the S3 API this release needs and keeps the license tree on Apache-2.0 and MIT.
+- Copying object bytes into the group, because the product is the reference and the ack after the worker's own write.
+- `StartAfter` as a monotonic cursor, because key order is not arrival order.
+- The `object_store` local backend for files, because it does not offer `openat2` / `O_NOFOLLOW` confinement.
+- `lookback_window` on byte keys, because a one-key window is not a prefix scan.
+- Inventory as the only reconciled source, because it cannot be tested here and it is a report of a past bucket, not the bucket.

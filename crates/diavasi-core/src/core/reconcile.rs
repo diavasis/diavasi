@@ -114,6 +114,12 @@ pub enum ReconcileDomain {
     IntegerKey,
     /// A single `timestamptz`, stored as microseconds. Lookback is `lookback_ms`.
     TimestampMicros,
+    /// A full scan of a defined set (an object prefix or a file root).
+    ///
+    /// `lookback_keys` is not a window over byte keys. Each epoch lists the
+    /// whole set with `window_lo` and `window_hi` unset. New identities go
+    /// through the ledger.
+    Snapshot,
 }
 
 fn default_late_watch_epochs() -> u32 {
@@ -504,6 +510,11 @@ pub fn lookback_for(
     frontier: &OrderingValue,
     policy: &ReconcilePolicy,
 ) -> Option<(OrderingValue, OrderingValue)> {
+    // A byte-key window is one key. Snapshot scans the whole defined set
+    // instead of pretending lookback covers a prefix.
+    if policy.domain == Some(ReconcileDomain::Snapshot) {
+        return None;
+    }
     if policy.domain == Some(ReconcileDomain::TimestampMicros) {
         let micros = policy.lookback_ms?.saturating_mul(1_000);
         let atoms = frontier.atoms();

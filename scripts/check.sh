@@ -3,7 +3,7 @@
 #
 # Starts docker compose (Postgres 5433, MongoDB 27017, Redis 6379, Scylla 9042)
 # unless DIAVASI_SKIP_COMPOSE=1. Keeps DATABASE_URL / MONGODB_URL / REDIS_URL /
-# SCYLLA_URL when already set; otherwise uses the Compose defaults so adapter
+# SCYLLA_URL / MINIO_ENDPOINT when already set; otherwise uses the Compose defaults so adapter
 # tests run and show up in coverage.
 
 set -euo pipefail
@@ -44,6 +44,13 @@ fi
 
 if [[ -z "${SCYLLA_URL:-}" ]]; then
   export SCYLLA_URL="127.0.0.1:9042"
+fi
+
+if [[ -z "${MINIO_ENDPOINT:-}" ]]; then
+  export MINIO_ENDPOINT="http://127.0.0.1:9000"
+  export MINIO_ACCESS_KEY="${MINIO_ACCESS_KEY:-diavasi}"
+  export MINIO_SECRET_KEY="${MINIO_SECRET_KEY:-diavasi-secret}"
+  export MINIO_BUCKET="${MINIO_BUCKET:-diavasi}"
 fi
 
 # Database tests fail instead of skipping when a URL is missing or a backend is down.

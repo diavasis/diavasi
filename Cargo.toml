@@ -7,6 +7,7 @@ members = [
     "crates/diavasi-adapter-mongodb",
     "crates/diavasi-adapter-redis",
     "crates/diavasi-adapter-scylla",
+    "crates/diavasi-adapter-object",
     "crates/diavasi-bench",
 ]
 default-members = ["crates/diavasi-core", "crates/diavasi"]
@@ -63,3 +64,6 @@ diavasi-adapter-postgres = { version = "0.15.0", path = "crates/diavasi-adapter-
 diavasi-adapter-mongodb = { version = "0.15.0", path = "crates/diavasi-adapter-mongodb" }
 diavasi-adapter-redis = { version = "0.15.0", path = "crates/diavasi-adapter-redis" }
 diavasi-adapter-scylla = { version = "0.15.0", path = "crates/diavasi-adapter-scylla" }
+diavasi-adapter-object = { version = "0.15.0", path = "crates/diavasi-adapter-object" }
+object_store = { version = "0.11.2", default-features = false, features = ["aws"] }
+rustix = { version = "1", features = ["fs"] }

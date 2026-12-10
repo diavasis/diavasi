@@ -49,6 +49,21 @@ services:
       retries: 18
       start_period: 30s
 
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+    command: server /data
+    ports:
+      - "127.0.0.1:9000:9000"
+    environment:
+      MINIO_ROOT_USER: diavasi
+      MINIO_ROOT_PASSWORD: diavasi-secret
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/9000"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
 volumes:
   diavasi_mongo_data:
   diavasi_postgres_data:

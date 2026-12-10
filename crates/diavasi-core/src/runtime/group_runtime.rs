@@ -199,6 +199,9 @@ where
         let mut reconcile_in_flight = false;
         let mut pending_reconcile = false;
         let mut reconcile_turn = false;
+        // A redrive's exact fetch must land before an empty forward fetch
+        // drains a finite group. Draining drops rediscovery on the floor.
+        let mut exact_pending = false;
         // A command taken from the mailbox while collecting acks, handled next.
         let mut stashed: Option<RuntimeCommand> = None;
         let mut last_checkpoint = Instant::now();
@@ -217,7 +220,7 @@ where
             if let Some(requests) = &fetch_requests {
                 let keys = durable.external_scheduled()?;
                 if !keys.is_empty() {
-                    let _ = requests.try_send(FetchRequest::Exact { keys });
+                    exact_pending = requests.try_send(FetchRequest::Exact { keys }).is_ok();
                 }
             }
             durable.clear_redrive_pending()?;
@@ -412,9 +415,11 @@ where
                             Ok(applied) => {
                                 if let Some(ordering) = applied.fetch.clone() {
                                     if let Some(requests) = &fetch_requests {
-                                        let _ = requests.try_send(FetchRequest::Exact {
-                                            keys: vec![ordering],
-                                        });
+                                        exact_pending = requests
+                                            .try_send(FetchRequest::Exact {
+                                                keys: vec![ordering],
+                                            })
+                                            .is_ok();
                                     }
                                 }
                                 if !dry_run {
@@ -536,25 +541,28 @@ where
                             }
                         }
                     }
-                    RuntimeCommand::ExactFetched { keys: _, result } => match result {
-                        Ok(records) => {
-                            if let Err(err) = durable.engine_mut().ingest_rediscovery(records) {
+                    RuntimeCommand::ExactFetched { keys: _, result } => {
+                        exact_pending = false;
+                        match result {
+                            Ok(records) => {
+                                if let Err(err) = durable.engine_mut().ingest_rediscovery(records) {
+                                    tracing::warn!(
+                                        group_id = %group_label,
+                                        error = %err,
+                                        "redrive inject failed"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                observe.record_adapter_error(&group_label, &adapter);
                                 tracing::warn!(
                                     group_id = %group_label,
                                     error = %err,
-                                    "redrive inject failed"
+                                    "fetch_exact failed"
                                 );
                             }
                         }
-                        Err(err) => {
-                            observe.record_adapter_error(&group_label, &adapter);
-                            tracing::warn!(
-                                group_id = %group_label,
-                                error = %err,
-                                "fetch_exact failed"
-                            );
-                        }
-                    },
+                    }
                     RuntimeCommand::LiveSnapshot { reply } => {
                         let eng = durable.engine();
                         let _ = reply.send(Ok(LiveSnapshot {
@@ -593,8 +601,11 @@ where
                             }
                         }
                         reconcile_turn = false;
+                        if durable.run().boundary.is_finite() && !durable.engine().has_consumers() {
+                            continue;
+                        }
                         let slots = durable.engine().buffer_free_records();
-                        if slots == 0 {
+                        if slots == 0 || exact_pending {
                             continue;
                         }
                         match &fetch_requests {
@@ -622,7 +633,7 @@ where
                                     );
                                 }
                                 pacing.record(fetched == 0, Instant::now());
-                                if fetched == 0 {
+                                if fetched == 0 && !exact_pending {
                                     maybe_exhaust_finite(&mut durable)?;
                                 }
                             }
@@ -669,7 +680,7 @@ where
                             );
                         }
                         pacing.record(empty, Instant::now());
-                        if empty {
+                        if empty && !exact_pending {
                             maybe_exhaust_finite(&mut durable)?;
                         }
                     }

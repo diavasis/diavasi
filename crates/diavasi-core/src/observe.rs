@@ -105,7 +105,50 @@ struct Inner {
     run_completions: IntCounterVec,
     disconnects: IntCounterVec,
     adapter_errors: IntCounterVec,
+    object_errors: IntCounterVec,
+    object_list_calls: IntCounterVec,
+    object_listed_keys: IntCounterVec,
+    object_metadata_bytes: IntCounterVec,
+    object_scan_progress: IntGaugeVec,
     scrape: Mutex<()>,
+}
+
+/// Counters for object and file sources. Cloning shares the process registry.
+#[derive(Clone)]
+pub struct ObjectMetrics {
+    errors: IntCounterVec,
+    list_calls: IntCounterVec,
+    listed_keys: IntCounterVec,
+    metadata_bytes: IntCounterVec,
+    scan_progress: IntGaugeVec,
+}
+
+impl ObjectMetrics {
+    /// Count one source error. `class` is `list`, `get_meta`, `missing`,
+    /// `version_mismatch`, or `throttle`.
+    pub fn record_error(&self, group: &str, adapter: &str, class: &str) {
+        self.errors
+            .with_label_values(&[group, adapter, class])
+            .inc();
+    }
+
+    /// Count one list or walk call and the keys and metadata bytes it returned.
+    pub fn record_list(&self, group: &str, adapter: &str, keys: u64, metadata_bytes: u64) {
+        self.list_calls.with_label_values(&[group, adapter]).inc();
+        self.listed_keys
+            .with_label_values(&[group, adapter])
+            .inc_by(keys);
+        self.metadata_bytes
+            .with_label_values(&[group, adapter])
+            .inc_by(metadata_bytes);
+    }
+
+    /// Entries emitted by the scan currently in progress.
+    pub fn set_scan_progress(&self, group: &str, adapter: &str, n: u64) {
+        self.scan_progress
+            .with_label_values(&[group, adapter])
+            .set(i64::try_from(n).unwrap_or(i64::MAX));
+    }
 }
 
 impl Observe {
@@ -218,6 +261,31 @@ impl Observe {
             "Source reads that failed",
             &["group_id", "adapter"],
         );
+        let object_errors = counter_vec(
+            "diavasi_object_source_errors_total",
+            "Object and file source errors by class (list, get_meta, missing, version_mismatch, throttle)",
+            &["group_id", "adapter", "class"],
+        );
+        let object_list_calls = counter_vec(
+            "diavasi_object_list_calls_total",
+            "List or walk calls issued by an object or file source",
+            &["group_id", "adapter"],
+        );
+        let object_listed_keys = counter_vec(
+            "diavasi_object_listed_keys_total",
+            "Keys or paths returned by a list or walk",
+            &["group_id", "adapter"],
+        );
+        let object_metadata_bytes = counter_vec(
+            "diavasi_object_metadata_bytes_total",
+            "Metadata bytes accounted for listed objects; object bodies are not copied",
+            &["group_id", "adapter"],
+        );
+        let object_scan_progress = gauge_vec(
+            "diavasi_object_scan_progress",
+            "Entries emitted by the current object or file scan",
+            &["group_id", "adapter"],
+        );
         let rediscoveries = counter_vec(
             "diavasi_group_rediscoveries_total",
             "Identities rediscovered by reconcile lookback and scheduled for delivery",
@@ -308,6 +376,11 @@ impl Observe {
             run_completions.clone().boxed(),
             disconnects.clone().boxed(),
             adapter_errors.clone().boxed(),
+            object_errors.clone().boxed(),
+            object_list_calls.clone().boxed(),
+            object_listed_keys.clone().boxed(),
+            object_metadata_bytes.clone().boxed(),
+            object_scan_progress.clone().boxed(),
         ] {
             registry.register(metric).expect("metric names are unique");
         }
@@ -348,8 +421,26 @@ impl Observe {
                 run_completions,
                 disconnects,
                 adapter_errors,
+                object_errors,
+                object_list_calls,
+                object_listed_keys,
+                object_metadata_bytes,
+                object_scan_progress,
                 scrape: Mutex::new(()),
             }),
+        }
+    }
+
+    /// Handle the object and file adapters use. Label sets are fixed:
+    /// `group_id`, `adapter`, and for errors a `class` of `list`, `get_meta`,
+    /// `missing`, `version_mismatch`, or `throttle`. Object keys are not labels.
+    pub fn object_metrics(&self) -> ObjectMetrics {
+        ObjectMetrics {
+            errors: self.inner.object_errors.clone(),
+            list_calls: self.inner.object_list_calls.clone(),
+            listed_keys: self.inner.object_listed_keys.clone(),
+            metadata_bytes: self.inner.object_metadata_bytes.clone(),
+            scan_progress: self.inner.object_scan_progress.clone(),
         }
     }
 

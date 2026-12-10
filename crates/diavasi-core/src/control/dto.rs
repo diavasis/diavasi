@@ -154,6 +154,25 @@ pub struct GroupView {
     /// Reconcile policy when mode is reconciled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcilePolicy>,
+    /// What the connection kind can promise for this group's source spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<CapabilityView>,
+}
+
+/// Resolved source capabilities for one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityView {
+    /// `best_effort` is accepted.
+    pub best_effort: bool,
+    /// `monotonic` is accepted.
+    pub monotonic: bool,
+    /// `sealed` is accepted.
+    pub sealed: bool,
+    /// `reconciled` is accepted.
+    pub reconciled: bool,
+    /// `source_spec.mode` when the adapter has one (`list`, `manifest`, `walk`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<String>,
 }
 
 /// `GET /v1/groups/{id}/checkpoint`.

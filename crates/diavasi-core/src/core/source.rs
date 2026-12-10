@@ -86,7 +86,12 @@ impl SyntheticSource {
 
 /// Failure while reading an external source. The kind decides what the
 /// supervisor does next.
+///
+/// `Transient` and `Throttled` restart the group. `Contract`, `Missing`, and
+/// `VersionMismatch` stop it: the runtime does not substitute a newer object
+/// for one that disappeared or failed its validator.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SourceError {
     /// The source could not be reached or did not answer: a dropped
     /// connection, a timeout, a server that is down. The group restarts with
@@ -99,19 +104,45 @@ pub enum SourceError {
     /// so the group stops until an operator fixes the source or the spec.
     #[error("{0}")]
     Contract(String),
+    /// The named object or file is gone. The group stops rather than reading
+    /// a different version.
+    #[error("{0}")]
+    Missing(String),
+    /// A conditional validator (ETag, version id, or digest) failed. The
+    /// group stops rather than accepting newer bytes.
+    #[error("{0}")]
+    VersionMismatch(String),
+    /// The source asked the reader to slow down. Retried like [`Self::Transient`].
+    #[error("{0}")]
+    Throttled(String),
 }
 
 impl SourceError {
     /// The error text without its kind.
     pub fn message(&self) -> &str {
         match self {
-            Self::Transient(message) | Self::Contract(message) => message,
+            Self::Transient(message)
+            | Self::Contract(message)
+            | Self::Missing(message)
+            | Self::VersionMismatch(message)
+            | Self::Throttled(message) => message,
         }
     }
 
-    /// True for [`SourceError::Transient`].
+    /// True when the supervisor should restart the group.
+    ///
+    /// [`SourceError::Transient`] and [`SourceError::Throttled`] are retryable.
+    /// A missing object or a failed validator is not.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient(_))
+        matches!(self, Self::Transient(_) | Self::Throttled(_))
+    }
+
+    /// True when restarting would repeat the same failure.
+    pub fn stops_the_group(&self) -> bool {
+        matches!(
+            self,
+            Self::Contract(_) | Self::Missing(_) | Self::VersionMismatch(_)
+        )
     }
 }
 
@@ -508,10 +539,20 @@ mod tests {
     fn source_error_helpers_and_record_source_impl() {
         let transient = SourceError::Transient("down".into());
         assert!(transient.is_transient());
+        assert!(!transient.stops_the_group());
         assert_eq!(transient.message(), "down");
         let contract = SourceError::Contract("bad".into());
         assert!(!contract.is_transient());
+        assert!(contract.stops_the_group());
         assert_eq!(contract.message(), "bad");
+        let missing = SourceError::Missing("gone".into());
+        assert!(missing.stops_the_group());
+        assert!(!missing.is_transient());
+        let mismatch = SourceError::VersionMismatch("etag".into());
+        assert!(mismatch.stops_the_group());
+        let throttled = SourceError::Throttled("slowdown".into());
+        assert!(throttled.is_transient());
+        assert!(!throttled.stops_the_group());
 
         let mut src = SyntheticSource::new(2, 1);
         let page = block_on(RecordSource::fetch_after(&mut src, &None, 10)).unwrap();

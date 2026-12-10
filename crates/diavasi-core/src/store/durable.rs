@@ -4,8 +4,8 @@ use std::time::Instant;
 use crate::core::{
     AckOutcome, Batch, BatchId, ConsumerId, CoreError, CoreResult, GroupConfig, GroupEngine,
     GroupId, GroupSnapshot, IdentityLedgerEntry, IdentityLedgerState, LogicalCursor, NackOutcome,
-    OnQuota, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch, ReconcilePrepare,
-    ReconcileScanPage, RedriveAuditEntry, RedrivePending, RenewOutcome, RunMeta,
+    OnQuota, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileDomain, ReconcileEpoch,
+    ReconcilePrepare, ReconcileScanPage, RedriveAuditEntry, RedrivePending, RenewOutcome, RunMeta,
     is_safe_nack_reason, lookback_for, parse_identity_key,
 };
 
@@ -675,6 +675,9 @@ impl<S: StateStore> DurableGroup<S> {
         if self.run.mode != crate::core::ConsumptionMode::Reconciled {
             return Ok(None);
         }
+        if policy.domain == Some(ReconcileDomain::Snapshot) {
+            return self.prepare_snapshot_scan();
+        }
         let frontier = self.engine.fetched_cursor().clone();
         let Some(frontier_hi) = frontier else {
             return Ok(None);
@@ -740,6 +743,33 @@ impl<S: StateStore> DurableGroup<S> {
         }))
     }
 
+    /// One epoch lists the whole prefix or root. Window bounds stay unset so
+    /// the scan is not a single-key byte lookback.
+    fn prepare_snapshot_scan(&mut self) -> StoreResult<Option<ReconcilePrepare>> {
+        let gid = self.group_id().clone();
+        let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
+        let continuation = if !epoch.completed && epoch.epoch_id > 0 {
+            epoch.continuation.clone()
+        } else {
+            epoch.epoch_id = epoch.epoch_id.saturating_add(1);
+            epoch.window_lo = None;
+            epoch.window_hi = None;
+            epoch.continuation = None;
+            epoch.completed = false;
+            epoch.rediscovered = 0;
+            epoch.bands.clear();
+            self.store.put_reconcile_epoch(&gid, &epoch)?;
+            None
+        };
+        Ok(Some(ReconcilePrepare {
+            window_lo: None,
+            window_hi: None,
+            continuation,
+            lookback_keys: 0,
+            bands: Vec::new(),
+        }))
+    }
+
     /// Apply one reconcile page. Ledger `Scheduled` rows are durable before
     /// the records enter the buffer, so a crash replays them on open.
     ///
@@ -769,6 +799,8 @@ impl<S: StateStore> DurableGroup<S> {
         let scan_start = epoch.continuation.clone();
         let window_lo = epoch.window_lo.clone();
         let window_hi = epoch.window_hi.clone();
+        let snapshot =
+            policy.as_ref().and_then(|item| item.domain) == Some(ReconcileDomain::Snapshot);
         let mut entries = Vec::new();
         let mut records = Vec::new();
         let mut inserted = 0u64;
@@ -817,19 +849,36 @@ impl<S: StateStore> DurableGroup<S> {
         check_crash(&self.crash, CrashPoint::AfterLedgerSchedule)?;
         let accepted = self.engine.ingest_rediscovery(records)?;
         epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
-        let scan_hi = if page.window_complete {
+        let scan_hi = if page.window_complete && !snapshot {
             window_hi
         } else {
             returned.last().cloned()
         };
-        if let Some(scan_hi) = scan_hi {
+        let scan_this_page = if snapshot {
+            page.window_complete || scan_hi.is_some()
+        } else {
+            scan_hi.is_some()
+        };
+        if scan_this_page {
             let ledger = self.store.list_identity_ledger(&gid)?;
             let mut missing_rows = Vec::new();
             for entry in ledger {
                 let id = &entry.identity;
-                let in_span = match &scan_start {
-                    Some(start) => id > start && id <= &scan_hi,
-                    None => window_lo.as_ref().is_some_and(|lo| id >= lo) && id <= &scan_hi,
+                let in_span = if snapshot {
+                    match (&scan_start, &scan_hi) {
+                        (Some(start), Some(hi)) if !page.window_complete => id > start && id <= hi,
+                        (Some(start), _) if page.window_complete => id > start,
+                        (None, Some(hi)) if !page.window_complete => id <= hi,
+                        (None, _) if page.window_complete => true,
+                        _ => false,
+                    }
+                } else if let Some(hi) = &scan_hi {
+                    match &scan_start {
+                        Some(start) => id > start && id <= hi,
+                        None => window_lo.as_ref().is_some_and(|lo| id >= lo) && id <= hi,
+                    }
+                } else {
+                    false
                 };
                 if !in_span || returned.iter().any(|seen| seen == id) {
                     continue;

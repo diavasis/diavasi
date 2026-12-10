@@ -103,7 +103,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/groups -d
 | `batch_timeout_ms` | At least 100. A batch not acked in time is delivered again. |
 | `ordering_contract` | Optional label, at most 1024 bytes. Stored and shown, not interpreted. Defaults to `synthetic-u64`, or to the connection's `kind`. |
 | `connection_id`, `source_spec` | Both or neither. The spec keys depend on the adapter; an unknown key or a wrong type is `400`, with the key named. |
-| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`, `reconciled`. `reconciled` requires adapter capability (Postgres unique order prefix, or synthetic) and an optional `reconcile` policy. |
+| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`, `reconciled`. `reconciled` requires adapter capability. Object and file sources only accept the pairs in [docs/adapters/object.md](adapters/object.md). |
 | `reconcile` | Optional policy when mode is `reconciled`: `lookback_keys`, `scan_interval_ms`, `ledger_quota`, `max_delivery_attempts`, retry backoff fields. Defaults apply for omitted fields. |
 | `source_boundary` | Optional finite boundary. Synthetic groups with `total_records` get a synthetic boundary. Sealed adapter groups need `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field. |
 
@@ -115,6 +115,7 @@ A group as returned:
  "batch_timeout_ms": 30000, "ordering_contract": "postgres-keyset",
  "connection_id": "pg-main", "lifecycle": "Running", "next_batch_id": 1532, "running": true,
  "consumption_mode": "best_effort", "guarantee_provenance": "operator_asserted",
+ "capabilities": {"best_effort": true, "monotonic": true, "sealed": true, "reconciled": true, "source_mode": null},
  "source_boundary": {"kind": "none"}, "run_fingerprint": "…", "run_outcome": "active", "run_id": "…"}
 ```
 

@@ -245,6 +245,8 @@ mod tests {
             },
             source_spec: serde_json::json!({}),
             secret: b"pw".to_vec(),
+            group_id: String::new(),
+            metrics: None,
         };
         let endpoint = ScyllaEndpoint::from_request(&request).unwrap();
         assert_eq!(endpoint.secret(), "pw");

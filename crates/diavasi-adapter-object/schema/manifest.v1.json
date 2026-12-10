@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://diavasi.dev/schema/object-manifest.v1.json",
+  "title": "Diavasi object manifest",
+  "description": "Either one JSON document with an entries array, or JSONL: a header line followed by one entry per line. The sealed digest is the SHA-256 of the raw bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "namespace", "manifest_id", "sealed", "entries"],
+  "properties": {
+    "schema": { "const": "diavasi.manifest.v1" },
+    "namespace": { "type": "string" },
+    "manifest_id": { "type": "string" },
+    "sealed": { "const": true },
+    "count": { "type": "integer", "minimum": 0 },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["identity", "key"],
+        "properties": {
+          "identity": { "type": "string", "minLength": 1 },
+          "key": { "type": "string", "minLength": 1 },
+          "version": { "type": ["string", "null"] },
+          "etag": { "type": ["string", "null"] },
+          "size": { "type": ["integer", "null"], "minimum": 0 },
+          "content_type": { "type": ["string", "null"] },
+          "checksum": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}
