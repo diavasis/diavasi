@@ -2181,8 +2181,27 @@ fn git_output(workspace: &std::path::Path, args: &[std::ffi::OsString]) -> std::
 fn ensure_tag_worktree(workspace: &std::path::Path, src: &std::path::Path, tag: &str) {
     static GIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _git = GIT.lock().unwrap_or_else(|err| err.into_inner());
-    if src.join("Cargo.toml").exists() {
+    if src.join("Cargo.toml").is_file() {
         return;
+    }
+    // A leftover directory from an interrupted checkout has no Cargo.toml.
+    // `git worktree add` refuses a non-empty path.
+    if src.exists() {
+        let _ = git_output(
+            workspace,
+            &[
+                "worktree".into(),
+                "remove".into(),
+                "--force".into(),
+                src.as_os_str().to_os_string(),
+            ],
+        );
+        if src.exists() {
+            std::fs::remove_dir_all(src).unwrap_or_else(|err| {
+                panic!("removing {}: {err}", src.display());
+            });
+        }
+        let _ = git_output(workspace, &["worktree".into(), "prune".into()]);
     }
     let have = git_output(
         workspace,
@@ -2239,7 +2258,7 @@ fn v014_probe() -> std::path::PathBuf {
             .unwrap()
             .parent()
             .unwrap();
-        let src = workspace.join("target/v0.14.0-src");
+        let src = std::env::temp_dir().join("diavasi-v0.14.0-src");
         ensure_tag_worktree(workspace, &src, "v0.14.0");
         let example = src.join("crates/diavasi-core/examples/v014_probe.rs");
         std::fs::create_dir_all(example.parent().unwrap()).unwrap();
@@ -2363,7 +2382,7 @@ fn v015_probe() -> std::path::PathBuf {
             .unwrap()
             .parent()
             .unwrap();
-        let src = workspace.join("target/v0.15.0-src");
+        let src = std::env::temp_dir().join("diavasi-v0.15.0-src");
         ensure_tag_worktree(workspace, &src, "v0.15.0");
         let example = src.join("crates/diavasi-core/examples/v015_probe.rs");
         std::fs::create_dir_all(example.parent().unwrap()).unwrap();
