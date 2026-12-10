@@ -64,6 +64,16 @@ services:
       retries: 12
       start_period: 5s
 
+  minio-init:
+    image: pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_local: http://diavasi:diavasi-secret@minio:9000
+    entrypoint: ["mc", "mb", "--ignore-existing", "local/diavasi"]
+    restart: "no"
+
 volumes:
   diavasi_mongo_data:
   diavasi_postgres_data:

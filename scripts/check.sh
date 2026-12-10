@@ -26,6 +26,9 @@ ensure_databases() {
   echo "==> docker compose up --wait"
   # Healthchecks in docker-compose.yml gate --wait (Scylla can take ~1 min).
   docker compose up -d --wait
+  # --wait does not wait for the one-shot bucket create to exit.
+  echo "==> minio bucket"
+  docker compose run --rm minio-init
 }
 
 ensure_databases

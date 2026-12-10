@@ -7,6 +7,10 @@
 //! that does not decode is a poison NACK with reason `decode`. The server
 //! never downloads the body.
 //!
+//! The data plane NACKs a batch. The stage 16 tutorial sets `batch_max_records`
+//! to 1, so that batch is the one record. `DIAVASI_MAX_OBJECT_BYTES` caps a
+//! streamed object (default 64 MiB). A cap miss is a requeue, not a poison.
+//!
 //! ```text
 //! DIAVASI_DATA_ADDR=127.0.0.1:18781
 //! DIAVASI_CA=/tmp/stage16/dataplane-ca.crt
@@ -27,7 +31,7 @@ use diavasi::dataplane::pb::envelope::Body;
 use diavasi::dataplane::{
     PROTOCOL_VERSION, ack, flow_control, hello, join_group, leave, nack, nack_poison,
 };
-use diavasi_adapter_object::{decode_envelope, get_object_bytes, read_confined, sha256_hex};
+use diavasi_adapter_object::{ObjectClient, decode_envelope, read_confined, sha256_hex};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -42,7 +46,9 @@ async fn main() {
         match run().await {
             Ok(()) => return,
             Err(err)
-                if err.to_string().contains("not running")
+                if err
+                    .downcast_ref::<ProtocolError>()
+                    .is_some_and(|err| err.code == diavasi::dataplane::NOT_RUNNING)
                     && started.elapsed() < std::time::Duration::from_secs(20) =>
             {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -87,6 +93,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     request.metadata_mut().insert("authorization", header);
     let mut inbound = client.consume(request).await?.into_inner();
 
+    let max_bytes = max_object_bytes();
+    let mut client: Option<(String, ObjectClient)> = None;
     let mut seen = 0usize;
     let started = tokio::time::Instant::now();
     let mut last_record = started;
@@ -125,7 +133,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let mut poison: Option<&'static str> = None;
                 let mut retry = false;
                 for record in &batch.records {
-                    match work(&record.payload, fetch).await {
+                    match work(&record.payload, fetch, max_bytes, &mut client).await {
                         Work::Ack(key) => println!("ack {key}"),
                         Work::Poison(reason) => {
                             println!("nack {reason}");
@@ -153,7 +161,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if expect > 0 && seen >= expect {
                     return Ok(());
                 }
-                return Err(format!("protocol error {}: {}", err.code, err.message).into());
+                return Err(Box::new(ProtocolError {
+                    code: err.code,
+                    message: err.message,
+                }));
             }
             Some(_) | None => {}
         }
@@ -164,13 +175,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct ProtocolError {
+    code: u32,
+    message: String,
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "protocol error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
 enum Work {
     Ack(String),
     Poison(&'static str),
     Retry(&'static str),
 }
 
-async fn work(payload: &[u8], fetch: bool) -> Work {
+async fn work(
+    payload: &[u8],
+    fetch: bool,
+    max_bytes: u64,
+    client: &mut Option<(String, ObjectClient)>,
+) -> Work {
     let envelope = match decode_envelope(payload) {
         Ok(envelope) => envelope,
         Err(_) => return Work::Poison("decode"),
@@ -192,18 +222,32 @@ async fn work(payload: &[u8], fetch: bool) -> Work {
                 .version
                 .as_deref()
                 .filter(|value| !value.is_empty());
-            match get_object_bytes(
-                &config,
-                secret.as_bytes(),
-                bucket,
-                &envelope.key,
-                token.filter(|_| version_is_id),
-                token.filter(|_| !version_is_id),
-                1024 * 1024,
-            )
-            .await
+            let reuse = client.as_ref().is_some_and(|(have, _)| have == bucket);
+            if !reuse {
+                match ObjectClient::open(&config, secret.as_bytes(), bucket) {
+                    Ok(opened) => *client = Some((bucket.clone(), opened)),
+                    Err(_) => return Work::Retry("config"),
+                }
+            }
+            let Some((_, store)) = client.as_ref() else {
+                return Work::Retry("config");
+            };
+            match store
+                .sha256_hex(
+                    &envelope.key,
+                    token.filter(|_| version_is_id),
+                    token.filter(|_| !version_is_id),
+                    max_bytes,
+                )
+                .await
             {
-                Ok(_) => {}
+                Ok(got) => {
+                    if let Some(checksum) = &envelope.checksum {
+                        if !got.eq_ignore_ascii_case(checksum) {
+                            return Work::Poison("version_mismatch");
+                        }
+                    }
+                }
                 Err(err) if err.starts_with("missing") => return Work::Poison("missing"),
                 Err(err) if err.starts_with("version_mismatch") => {
                     return Work::Poison("version_mismatch");
@@ -235,4 +279,11 @@ async fn work(payload: &[u8], fetch: bool) -> Work {
 
 fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn max_object_bytes() -> u64 {
+    std::env::var("DIAVASI_MAX_OBJECT_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64 * 1024 * 1024)
 }

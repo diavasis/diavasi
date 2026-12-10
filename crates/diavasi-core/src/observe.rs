@@ -113,6 +113,73 @@ struct Inner {
     scrape: Mutex<()>,
 }
 
+/// A closed set of object and file source error labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectErrorClass {
+    /// A list or walk call failed.
+    List,
+    /// A body read failed.
+    Get,
+    /// A metadata read failed.
+    Head,
+    /// The manifest or object metadata broke the contract.
+    GetMeta,
+    /// The object or path is gone.
+    Missing,
+    /// A pinned version or digest did not match.
+    VersionMismatch,
+    /// The store asked the caller to slow down.
+    Throttle,
+    /// A walk skipped a symlink.
+    SkippedSymlink,
+    /// A walk skipped a non-regular file.
+    SkippedSpecial,
+    /// A walk skipped a name that is not UTF-8.
+    SkippedName,
+}
+
+impl ObjectErrorClass {
+    /// Prometheus `class` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Get => "get",
+            Self::Head => "head",
+            Self::GetMeta => "get_meta",
+            Self::Missing => "missing",
+            Self::VersionMismatch => "version_mismatch",
+            Self::Throttle => "throttle",
+            Self::SkippedSymlink => "skipped_symlink",
+            Self::SkippedSpecial => "skipped_special",
+            Self::SkippedName => "skipped_name",
+        }
+    }
+
+    /// The operation a transient failure was performing.
+    pub fn from_operation(op: &str) -> Self {
+        match op {
+            "head" => Self::Head,
+            "get" => Self::Get,
+            _ => Self::List,
+        }
+    }
+
+    fn all() -> [Self; 10] {
+        [
+            Self::List,
+            Self::Get,
+            Self::Head,
+            Self::GetMeta,
+            Self::Missing,
+            Self::VersionMismatch,
+            Self::Throttle,
+            Self::SkippedSymlink,
+            Self::SkippedSpecial,
+            Self::SkippedName,
+        ]
+    }
+}
+
 /// Counters for object and file sources. Cloning shares the process registry.
 #[derive(Clone)]
 pub struct ObjectMetrics {
@@ -124,15 +191,18 @@ pub struct ObjectMetrics {
 }
 
 impl ObjectMetrics {
-    /// Count one source error. `class` is `list`, `get_meta`, `missing`,
-    /// `version_mismatch`, or `throttle`.
-    pub fn record_error(&self, group: &str, adapter: &str, class: &str) {
+    /// Count one source error.
+    pub fn record_error(&self, group: &str, adapter: &str, class: ObjectErrorClass) {
         self.errors
-            .with_label_values(&[group, adapter, class])
+            .with_label_values(&[group, adapter, class.as_str()])
             .inc();
     }
 
-    /// Count one list or walk call and the keys and metadata bytes it returned.
+    /// Count one list or walk call.
+    ///
+    /// `keys` is the number of entries in this page. `metadata_bytes` is the
+    /// byte length of those keys (object keys or relative paths), not object
+    /// bodies. The S3 and file adapters count the same thing.
     pub fn record_list(&self, group: &str, adapter: &str, keys: u64, metadata_bytes: u64) {
         self.list_calls.with_label_values(&[group, adapter]).inc();
         self.listed_keys
@@ -143,7 +213,9 @@ impl ObjectMetrics {
             .inc_by(metadata_bytes);
     }
 
-    /// Entries emitted by the scan currently in progress.
+    /// Entries emitted so far in the current scan, not the size of the last page.
+    ///
+    /// A new scan (no cursor) starts at zero. Later pages add to that total.
     pub fn set_scan_progress(&self, group: &str, adapter: &str, n: u64) {
         self.scan_progress
             .with_label_values(&[group, adapter])
@@ -263,7 +335,7 @@ impl Observe {
         );
         let object_errors = counter_vec(
             "diavasi_object_source_errors_total",
-            "Object and file source errors by class (list, get_meta, missing, version_mismatch, throttle)",
+            "Object and file source errors by class",
             &["group_id", "adapter", "class"],
         );
         let object_list_calls = counter_vec(
@@ -278,12 +350,12 @@ impl Observe {
         );
         let object_metadata_bytes = counter_vec(
             "diavasi_object_metadata_bytes_total",
-            "Metadata bytes accounted for listed objects; object bodies are not copied",
+            "Key or path bytes of listed entries; object bodies are not copied",
             &["group_id", "adapter"],
         );
         let object_scan_progress = gauge_vec(
             "diavasi_object_scan_progress",
-            "Entries emitted by the current object or file scan",
+            "Entries emitted so far in the current object or file scan",
             &["group_id", "adapter"],
         );
         let rediscoveries = counter_vec(
@@ -720,6 +792,21 @@ impl Observe {
         }
         let _ = inner.quarantine_entries.remove_label_values(&[group]);
         let _ = inner.quota_exhausted.remove_label_values(&[group]);
+        for class in ObjectErrorClass::all() {
+            let _ = inner
+                .object_errors
+                .remove_label_values(&[group, adapter, class.as_str()]);
+        }
+        for vec in [
+            &inner.object_list_calls,
+            &inner.object_listed_keys,
+            &inner.object_metadata_bytes,
+        ] {
+            let _ = vec.remove_label_values(&[group, adapter]);
+        }
+        let _ = inner
+            .object_scan_progress
+            .remove_label_values(&[group, adapter]);
     }
 
     /// Replace gauge series with `samples` and encode the registry as Prometheus text.
@@ -869,7 +956,17 @@ mod tests {
         observe.record_fetch("gone", "synthetic", 3, 30, Duration::from_millis(1));
         observe.record_restart("gone");
         assert!(observe.render(0, &[]).contains("gone"));
+        let metrics = observe.object_metrics();
+        metrics.record_error("gone", "s3", ObjectErrorClass::List);
+        metrics.record_list("gone", "s3", 3, 12);
+        metrics.set_scan_progress("gone", "s3", 3);
+        assert!(
+            observe
+                .render(0, &[])
+                .contains("diavasi_object_scan_progress")
+        );
         observe.forget_group("gone", "synthetic");
+        observe.forget_group("gone", "s3");
         let text = observe.render(0, &[]);
         assert!(!text.contains("gone"), "{text}");
     }

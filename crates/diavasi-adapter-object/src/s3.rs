@@ -1,7 +1,7 @@
 //! S3 and MinIO. The payload is a reference envelope. The server does not
 //! download object bodies.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use diavasi::core::{
     ExactMissKind, ExactPage, LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage,
     Record, RecordSource, SourceError,
 };
-use diavasi::observe::ObjectMetrics;
+use diavasi::observe::{ObjectErrorClass, ObjectMetrics};
 use diavasi::runtime::SourceOpen;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -19,10 +19,10 @@ use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore};
 use sha2::{Digest, Sha256};
 
 use crate::envelope::{
-    EnvelopeIdentity, ObjectEnvelope, Retrieval, decode_envelope, encode_envelope, ordering_bytes,
-    ordering_index, ordering_versioned,
+    EnvelopeIdentity, ObjectEnvelope, Retrieval, encode_envelope, ordering_bytes, ordering_index,
+    ordering_versioned,
 };
-use crate::manifest::{EntryPump, ManifestEntry};
+use crate::manifest::{EntryPump, ManifestCheck, ManifestEntry};
 use crate::spec::{DiscoveryMode, S3Config, S3Spec, parse_secret};
 
 /// Pass-2 reader. The stream stays open between pages.
@@ -59,6 +59,8 @@ pub struct ObjectSource {
     manifest: Option<ManifestDelivery>,
     manifest_pin: Option<ManifestPin>,
     weaker_logged: bool,
+    /// Entries emitted since the cursor was absent.
+    scan_emitted: u64,
 }
 
 impl ObjectSource {
@@ -135,18 +137,34 @@ impl ObjectSource {
             manifest: None,
             manifest_pin: None,
             weaker_logged: false,
+            scan_emitted: 0,
         }
     }
 
-    fn note_error(&self, class: &'static str) {
+    fn note_error(&self, class: ObjectErrorClass) {
         if let Some(metrics) = &self.metrics {
             metrics.record_error(&self.group_id, "s3", class);
         }
-        tracing::warn!(adapter = "s3", class, "object source error");
+        tracing::warn!(
+            adapter = "s3",
+            class = class.as_str(),
+            "object source error"
+        );
+    }
+
+    fn note_page(&mut self, fresh: bool, entries: u64, metadata_bytes: u64) {
+        if fresh {
+            self.scan_emitted = 0;
+        }
+        self.scan_emitted = self.scan_emitted.saturating_add(entries);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_list(&self.group_id, "s3", entries, metadata_bytes);
+            metrics.set_scan_progress(&self.group_id, "s3", self.scan_emitted);
+        }
     }
 
     async fn list_after(
-        &self,
+        &mut self,
         after_key: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<ObjectMeta>, bool), SourceError> {
@@ -196,10 +214,7 @@ impl ObjectSource {
             .iter()
             .map(|meta| meta.location.as_ref().len() as u64)
             .sum();
-        if let Some(metrics) = &self.metrics {
-            metrics.record_list(&self.group_id, "s3", metas.len() as u64, metadata_bytes);
-            metrics.set_scan_progress(&self.group_id, "s3", metas.len() as u64);
-        }
+        self.note_page(after_key.is_none(), metas.len() as u64, metadata_bytes);
         Ok((metas, complete))
     }
 
@@ -273,15 +288,13 @@ impl ObjectSource {
         let max_entry = self.spec.max_manifest_bytes;
         let mut pump = EntryPump::new(jsonl);
         let mut hasher = Sha256::new();
-        let mut seen = HashSet::new();
-        let mut weaker = false;
-        let mut count = 0u64;
+        let mut check = ManifestCheck::new(self.spec.max_manifest_entries);
         let mut stream = get.into_stream();
         loop {
             match stream.next().await {
                 None => {
                     let tail = pump.finish(max_entry).map_err(manifest_error)?;
-                    self.note_entries(&tail, &mut seen, &mut count, &mut weaker)?;
+                    self.note_entries(&tail, &mut check)?;
                     break;
                 }
                 Some(Err(err)) => {
@@ -292,7 +305,7 @@ impl ObjectSource {
                 Some(Ok(chunk)) => {
                     hasher.update(&chunk);
                     let entries = pump.push(&chunk, max_entry).map_err(manifest_error)?;
-                    self.note_entries(&entries, &mut seen, &mut count, &mut weaker)?;
+                    self.note_entries(&entries, &mut check)?;
                 }
             }
         }
@@ -312,7 +325,7 @@ impl ObjectSource {
                 self.spec.bucket
             )));
         }
-        if weaker && !self.weaker_logged {
+        if check.weaker() && !self.weaker_logged {
             tracing::warn!(
                 adapter = "s3",
                 "sealed manifest has entries without a version; the contract is weaker"
@@ -331,46 +344,17 @@ impl ObjectSource {
     fn note_entries(
         &self,
         entries: &[ManifestEntry],
-        seen: &mut HashSet<[u8; 16]>,
-        count: &mut u64,
-        weaker: &mut bool,
+        check: &mut ManifestCheck,
     ) -> Result<(), SourceError> {
         for entry in entries {
-            *count += 1;
-            if *count > self.spec.max_manifest_entries {
-                return Err(SourceError::Contract(format!(
-                    "manifest has more than {} entries",
-                    self.spec.max_manifest_entries
-                )));
-            }
-            if entry.identity.is_empty() || entry.key.is_empty() {
-                return Err(SourceError::Contract(
-                    "manifest entry needs identity and key".into(),
-                ));
-            }
             if !path_round_trips(&entry.key) {
                 return Err(SourceError::Contract(
                     "a manifest key cannot be represented as an object path".into(),
                 ));
             }
-            let hash = identity_fingerprint(&entry.identity);
-            if !seen.insert(hash) {
-                return Err(SourceError::Contract(format!(
-                    "manifest identity {} is duplicated",
-                    entry.identity
-                )));
-            }
-            if !key_under_prefix(&entry.key, &self.spec.prefix) {
-                return Err(SourceError::Contract(format!(
-                    "manifest key {} is outside the prefix",
-                    entry.key
-                )));
-            }
-            if entry.version.as_deref().unwrap_or("").is_empty()
-                && entry.etag.as_deref().unwrap_or("").is_empty()
-            {
-                *weaker = true;
-            }
+            check
+                .push(entry, &self.spec.prefix)
+                .map_err(SourceError::Contract)?;
         }
         Ok(())
     }
@@ -387,7 +371,7 @@ impl ObjectSource {
         etag: Option<&str>,
     ) -> Result<GetResult, SourceError> {
         if !path_round_trips(key) {
-            self.note_error("get_meta");
+            self.note_error(ObjectErrorClass::GetMeta);
             return Err(SourceError::Contract(
                 "manifest key cannot be represented as an object path".into(),
             ));
@@ -465,7 +449,7 @@ impl ObjectSource {
         &mut self,
         cursor: Option<u64>,
         limit: usize,
-    ) -> Result<Vec<Record>, SourceError> {
+    ) -> Result<(Vec<Record>, u64), SourceError> {
         let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0);
         let delivered = self
             .manifest
@@ -484,12 +468,14 @@ impl ObjectSource {
         {
             let skipped = self.pull_entries(1).await?;
             if skipped.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             }
         }
         let entries = self.pull_entries(limit).await?;
         let mut out = Vec::new();
+        let mut metadata_bytes = 0u64;
         for (offset, entry) in entries.into_iter().enumerate() {
+            metadata_bytes = metadata_bytes.saturating_add(entry.key.len() as u64);
             let version = entry.version.clone().or(entry.etag.clone());
             let weaker = version.is_none();
             let envelope = ObjectEnvelope {
@@ -512,7 +498,7 @@ impl ObjectSource {
                 payload: encode_envelope(&envelope).map_err(SourceError::Contract)?,
             });
         }
-        Ok(out)
+        Ok((out, metadata_bytes))
     }
 }
 
@@ -527,7 +513,9 @@ impl RecordSource for ObjectSource {
                 DiscoveryMode::Manifest => {
                     self.ensure_manifest().await?;
                     let index = cursor_u64(cursor)?;
-                    self.manifest_records(index, limit).await
+                    let (records, metadata_bytes) = self.manifest_records(index, limit).await?;
+                    self.note_page(index.is_none(), records.len() as u64, metadata_bytes);
+                    Ok(records)
                 }
                 DiscoveryMode::List | DiscoveryMode::Relist => {
                     let after = cursor_key(cursor, self.spec.mode)?;
@@ -567,7 +555,7 @@ impl RecordSource for ObjectSource {
                         let Some(index) = u64_atom(key) else {
                             continue;
                         };
-                        let page = self.manifest_records(index.checked_sub(1), 1).await?;
+                        let (page, _) = self.manifest_records(index.checked_sub(1), 1).await?;
                         if let Some(record) = page.into_iter().next() {
                             if &record.ordering == key {
                                 out.push(record);
@@ -690,21 +678,6 @@ fn manifest_error(err: String) -> SourceError {
     } else {
         SourceError::Contract(err)
     }
-}
-
-fn identity_fingerprint(identity: &str) -> [u8; 16] {
-    let digest = Sha256::digest(identity.as_bytes());
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
-}
-
-fn key_under_prefix(key: &str, prefix: &str) -> bool {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        return !key.is_empty() && !key.starts_with('/') && !key.contains('\0');
-    }
-    key == prefix || key.starts_with(&format!("{prefix}/"))
 }
 
 fn namespace_matches(namespace: &str, bucket: &str, prefix: &str) -> bool {
@@ -995,74 +968,77 @@ fn status_in(text: &str) -> Option<u16> {
     }
 }
 
-fn class_of(err: &SourceError, op: &'static str) -> &'static str {
+fn class_of(err: &SourceError, op: &str) -> ObjectErrorClass {
     match err {
-        SourceError::Missing(_) => "missing",
-        SourceError::VersionMismatch(_) => "version_mismatch",
-        SourceError::Throttled(_) => "throttle",
-        SourceError::Contract(_) => "get_meta",
-        SourceError::Transient(_) => op,
-        _ => op,
+        SourceError::Missing(_) => ObjectErrorClass::Missing,
+        SourceError::VersionMismatch(_) => ObjectErrorClass::VersionMismatch,
+        SourceError::Throttled(_) => ObjectErrorClass::Throttle,
+        SourceError::Contract(_) => ObjectErrorClass::GetMeta,
+        _ => ObjectErrorClass::from_operation(op),
     }
 }
 
-async fn read_capped(get: object_store::GetResult, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
-    let mut stream = get.into_stream();
-    let mut out = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| classify(&err))?;
-        if out.len() as u64 + chunk.len() as u64 > max_bytes {
-            return Err(SourceError::Contract(format!(
-                "manifest exceeds {max_bytes} bytes"
-            )));
+/// One S3 client for one bucket. A worker opens it once and reuses it.
+pub struct ObjectClient {
+    store: Arc<dyn ObjectStore>,
+}
+
+impl ObjectClient {
+    /// Open `bucket` from connection config and a secret.
+    pub fn open(
+        config_json: &serde_json::Value,
+        secret: &[u8],
+        bucket: &str,
+    ) -> Result<Self, String> {
+        let config = S3Config::parse(config_json)?;
+        Ok(Self {
+            store: build_store(&config, secret, bucket)?,
+        })
+    }
+
+    /// Stream the object and return the SHA-256 hex of its bytes.
+    ///
+    /// Chunks are hashed and dropped. The body is not kept. A cap miss says
+    /// `object exceeds {max_bytes} bytes`. A missing object starts with
+    /// `missing`. A failed validator starts with `version_mismatch`.
+    pub async fn sha256_hex(
+        &self,
+        key: &str,
+        version: Option<&str>,
+        etag: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<String, String> {
+        let path = parse_key(key).map_err(|err| err.message().to_string())?;
+        let mut options = GetOptions::default();
+        if let Some(version) = version {
+            options.version = Some(version.to_string());
         }
-        out.extend_from_slice(&chunk);
+        if let Some(etag) = etag {
+            options.if_match = Some(etag.to_string());
+        }
+        let get =
+            self.store
+                .get_opts(&path, options)
+                .await
+                .map_err(|err| match classify(&err) {
+                    SourceError::Missing(_) => format!("missing: {err}"),
+                    SourceError::VersionMismatch(_) => format!("version_mismatch: {err}"),
+                    other => other.message().to_string(),
+                })?;
+        let mut stream = get.into_stream();
+        let mut hasher = Sha256::new();
+        let mut seen = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| classify(&err).message().to_string())?;
+            let next = seen.saturating_add(chunk.len() as u64);
+            if next > max_bytes {
+                return Err(format!("object exceeds {max_bytes} bytes"));
+            }
+            hasher.update(&chunk);
+            seen = next;
+        }
+        Ok(hex::encode(hasher.finalize()))
     }
-    Ok(out)
-}
-
-/// Decode helper re-export used by tests that round-trip a payload.
-#[allow(dead_code)]
-/// Fetch object bytes with an optional version id or `If-Match` ETag.
-///
-/// This is for a worker. The server does not call it. A missing object or a
-/// failed validator returns an error the worker can NACK; the bytes of a
-/// newer version are not returned in their place.
-pub async fn get_object_bytes(
-    config_json: &serde_json::Value,
-    secret: &[u8],
-    bucket: &str,
-    key: &str,
-    version: Option<&str>,
-    etag: Option<&str>,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    let config = S3Config::parse(config_json)?;
-    let store = build_store(&config, secret, bucket)?;
-    let path = parse_key(key).map_err(|err| err.message().to_string())?;
-    let mut options = GetOptions::default();
-    if let Some(version) = version {
-        options.version = Some(version.to_string());
-    }
-    if let Some(etag) = etag {
-        options.if_match = Some(etag.to_string());
-    }
-    let get = store
-        .get_opts(&path, options)
-        .await
-        .map_err(|err| match classify(&err) {
-            SourceError::Missing(_) => format!("missing: {err}"),
-            SourceError::VersionMismatch(_) => format!("version_mismatch: {err}"),
-            other => other.message().to_string(),
-        })?;
-    let bytes = read_capped(get, max_bytes)
-        .await
-        .map_err(|err| err.message().to_string())?;
-    Ok(bytes)
-}
-
-fn _decode(bytes: &[u8]) -> Result<ObjectEnvelope, String> {
-    decode_envelope(bytes)
 }
 
 #[cfg(test)]
@@ -1424,7 +1400,8 @@ mod tests {
         let secret_key =
             std::env::var("MINIO_SECRET_KEY").unwrap_or_else(|_| "diavasi-secret".into());
         let bucket = std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "diavasi".into());
-        create_bucket_http(&endpoint, &access, &secret_key, &bucket);
+        // check.sh, CI, and the tutorial create this bucket with mc. A missing
+        // bucket fails the first put.
         let prefix = format!("it{}/", std::process::id());
         let secret = serde_json::to_vec(&serde_json::json!({
             "access_key_id": access,
@@ -1451,7 +1428,14 @@ mod tests {
         };
         put(&format!("{prefix}a"), b"a").await;
         put(&format!("{prefix}b"), b"b").await;
-        put(&format!("{prefix}caf\u{e9}"), b"cafe").await;
+        let cafe_key = format!("{prefix}café");
+        store
+            .put(
+                &Path::parse(&cafe_key).unwrap(),
+                bytes::Bytes::from_static(b"cafe").into(),
+            )
+            .await
+            .unwrap();
         put(&format!("it{}-side", std::process::id()), b"side").await;
         let spec = S3Spec::parse(&serde_json::json!({
             "bucket": bucket,
@@ -1497,8 +1481,26 @@ mod tests {
             keys.push(decode_envelope(&page[0].payload).unwrap().key);
             cursor = Some(page[0].ordering.clone());
         }
-        let cafe = format!("{prefix}caf%C3%A9");
-        assert_eq!(keys, vec![format!("{prefix}a"), format!("{prefix}b"), cafe]);
+        assert_eq!(
+            keys,
+            vec![format!("{prefix}a"), format!("{prefix}b"), cafe_key.clone()]
+        );
+        let client = ObjectClient::open(
+            &serde_json::json!({
+                "endpoint": endpoint,
+                "region": "us-east-1",
+                "path_style": true,
+                "allow_http": endpoint.starts_with("http://")
+            }),
+            &secret,
+            &bucket,
+        )
+        .unwrap();
+        let digest = client
+            .sha256_hex(&cafe_key, None, None, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(digest, crate::manifest::sha256_hex(b"cafe"));
         let behind = format!("{prefix}a-late");
         put(&behind, b"late").await;
         let after = source.fetch_after(&cursor, 10).await.unwrap();
@@ -1540,103 +1542,14 @@ mod tests {
             .map(|record| decode_envelope(&record.payload).unwrap().key)
             .collect();
         assert!(!left.iter().any(|key| key.ends_with("/b")));
-    }
-
-    fn create_bucket_http(endpoint: &str, access: &str, secret: &str, bucket: &str) {
-        let url = endpoint.trim_end_matches('/');
-        let rest = url
-            .strip_prefix("http://")
-            .expect("the MinIO integration test uses the HTTP compose service");
-        let (host, port) = rest.split_once(':').unwrap_or((rest, "80"));
-        let port: u16 = port.parse().unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let days = now / 86_400;
-        let secs = now % 86_400;
-        let (year, month, day) = civil_from_days(days);
-        let amz = format!(
-            "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        );
-        let daystamp = format!("{year:04}{month:02}{day:02}");
-        let payload = hex_sha256(b"");
-        let host_header = format!("{host}:{port}");
-        let canonical = format!(
-            "PUT\n/{bucket}\n\nhost:{host_header}\nx-amz-content-sha256:{payload}\nx-amz-date:{amz}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload}"
-        );
-        let scope = format!("{daystamp}/us-east-1/s3/aws4_request");
-        let string = format!(
-            "AWS4-HMAC-SHA256\n{amz}\n{scope}\n{}",
-            hex_sha256(canonical.as_bytes())
-        );
-        let mut key = hmac_sha256(format!("AWS4{secret}").as_bytes(), daystamp.as_bytes());
-        key = hmac_sha256(&key, b"us-east-1");
-        key = hmac_sha256(&key, b"s3");
-        key = hmac_sha256(&key, b"aws4_request");
-        let signature = hex::encode(hmac_sha256(&key, string.as_bytes()));
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}"
-        );
-        use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect((host, port)).expect("minio");
-        let request = format!(
-            "PUT /{bucket} HTTP/1.1\r\nHost: {host_header}\r\nx-amz-date: {amz}\r\nx-amz-content-sha256: {payload}\r\nAuthorization: {auth}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let status = response.lines().next().unwrap_or("");
-        assert!(
-            status.contains("200") || status.contains("409"),
-            "create bucket: {response}"
-        );
-    }
-
-    fn hex_sha256(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes))
-    }
-
-    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut block = [0u8; 64];
-        if key.len() > 64 {
-            let hashed = Sha256::digest(key);
-            block[..hashed.len()].copy_from_slice(&hashed);
-        } else {
-            block[..key.len()].copy_from_slice(key);
+        let scope = Path::parse(prefix.trim_end_matches('/')).unwrap();
+        let mut listed = store.list(Some(&scope));
+        while let Some(item) = listed.next().await {
+            store.delete(&item.unwrap().location).await.unwrap();
         }
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5cu8; 64];
-        for i in 0..64 {
-            ipad[i] ^= block[i];
-            opad[i] ^= block[i];
-        }
-        let mut inner = Sha256::new();
-        inner.update(ipad);
-        inner.update(data);
-        let inner = inner.finalize();
-        let mut outer = Sha256::new();
-        outer.update(opad);
-        outer.update(inner);
-        outer.finalize().into()
-    }
-
-    fn civil_from_days(days: u64) -> (i32, u32, u32) {
-        let z = days as i64 + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        (y as i32, m as u32, d as u32)
+        store
+            .delete(&Path::parse(format!("it{}-side", std::process::id())).unwrap())
+            .await
+            .unwrap();
     }
 }

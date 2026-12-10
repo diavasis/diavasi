@@ -68,37 +68,21 @@ if [[ "$ready" -ne 1 ]]; then
   docker logs "$MINIO_NAME" >&2 || true
   exit 1
 fi
-python3 - "$MINIO_PORT" "$ACCESS" "$SECRET" "$BUCKET" "$ROOT/ca.crt" <<'PY'
-import datetime, hashlib, hmac, subprocess, sys
-port, access, secret, bucket, ca = sys.argv[1:]
-now = datetime.datetime.now(datetime.timezone.utc)
-amz = now.strftime("%Y%m%dT%H%M%SZ")
-day = now.strftime("%Y%m%d")
-payload = hashlib.sha256(b"").hexdigest()
-canonical = "\n".join([
-    "PUT", f"/{bucket}", "",
-    f"host:127.0.0.1:{port}",
-    f"x-amz-content-sha256:{payload}",
-    f"x-amz-date:{amz}",
-    "",
-    "host;x-amz-content-sha256;x-amz-date",
-    payload,
-])
-scope = f"{day}/us-east-1/s3/aws4_request"
-string = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canonical.encode()).hexdigest()])
-def sign(key, msg):
-    return hmac.new(key, msg.encode(), hashlib.sha256).digest()
-key = sign(sign(sign(sign(("AWS4"+secret).encode(), day), "us-east-1"), "s3"), "aws4_request")
-sig = hmac.new(key, string.encode(), hashlib.sha256).hexdigest()
-auth = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
-subprocess.check_call([
-    "curl", "-sf", "--cacert", ca, "-X", "PUT",
-    "-H", f"x-amz-date: {amz}",
-    "-H", f"x-amz-content-sha256: {payload}",
-    "-H", f"Authorization: {auth}",
-    f"https://127.0.0.1:{port}/{bucket}",
-])
-PY
+# mc reaches the published MinIO port. Docker Desktop on macOS does not share
+# the host network, so that path uses host.docker.internal.
+MC_IMAGE="pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  MC_NET=(--add-host host.docker.internal:host-gateway)
+  MC_ENDPOINT="host.docker.internal:${MINIO_PORT}"
+else
+  MC_NET=(--network host)
+  MC_ENDPOINT="127.0.0.1:${MINIO_PORT}"
+fi
+docker run --rm "${MC_NET[@]}" \
+  -e "MC_HOST_local=https://${ACCESS}:${SECRET}@${MC_ENDPOINT}" \
+  --entrypoint mc \
+  "$MC_IMAGE" \
+  --insecure mb --ignore-existing "local/${BUCKET}"
 
 echo "==> build"
 cargo build -p diavasi --bin diavasi --example object_fetch --quiet
@@ -187,7 +171,7 @@ echo "==> worker joins, then the sealed group starts"
 launch_worker 2 objects worker-1 "$ROOT/worker-1.log"
 worker_pid="$LAUNCHED"
 cli group start objects >/dev/null
-wait "$worker_pid" || true
+wait "$worker_pid"
 grep -q "nack version_mismatch" "$ROOT/worker-1.log"
 quarantine=""
 for _ in $(seq 1 40); do
@@ -206,6 +190,8 @@ print("quarantine", len(rows))
 PY
 
 echo "==> restore the object and redrive"
+# Identical bytes restore MinIO's content-MD5 ETag. batch_max_records is 1,
+# so the earlier NACK was that one record.
 MINIO_PUT_KEY="docs/a.txt" MINIO_PUT_BODY="alpha" "$SEED" >/dev/null
 IDENTITY="$(QUARANTINE="$quarantine" python3 - <<'PY'
 import json, os
@@ -218,8 +204,21 @@ launch_worker 1 objects worker-redrive "$ROOT/redrive.log"
 redrive_pid="$LAUNCHED"
 cli group redrive objects --identity "$IDENTITY" >/dev/null
 cli group start objects >/dev/null || true
-wait "$redrive_pid" || true
-grep -q "ack " "$ROOT/redrive.log"
+wait "$redrive_pid"
+grep -qE '^ack ' "$ROOT/redrive.log"
+gone=0
+for _ in $(seq 1 40); do
+  left="$(cli group quarantine objects)"
+  if QUARANTINE="$left" IDENTITY="$IDENTITY" python3 -c 'import json,os,sys; body=json.loads(os.environ["QUARANTINE"]); want=json.loads(os.environ["IDENTITY"]); sys.exit(0 if all(row.get("identity")!=want for row in (body.get("entries") or [])) else 1)'; then
+    gone=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$gone" -ne 1 ]]; then
+  echo "error: redriven object identity is still quarantined" >&2
+  exit 1
+fi
 
 echo "==> file root"
 printf 'alpha' >"$ROOT/files/docs/a.txt"
@@ -245,7 +244,7 @@ FILE_ROOT="$ROOT/files"
 launch_worker 2 files file-worker "$ROOT/file-worker.log"
 file_pid="$LAUNCHED"
 cli group start files >/dev/null
-wait "$file_pid" || true
+wait "$file_pid"
 grep -q "nack version_mismatch" "$ROOT/file-worker.log"
 printf 'alpha' >"$ROOT/files/docs/a.txt"
 file_q=""
@@ -268,6 +267,19 @@ launch_worker 1 files file-redrive "$ROOT/file-redrive.log"
 file_redrive="$LAUNCHED"
 cli group redrive files --identity "$FILE_ID" >/dev/null
 cli group start files >/dev/null || true
-wait "$file_redrive" || true
-grep -q "ack " "$ROOT/file-redrive.log"
+wait "$file_redrive"
+grep -qE '^ack ' "$ROOT/file-redrive.log"
+gone=0
+for _ in $(seq 1 40); do
+  left="$(cli group quarantine files)"
+  if QUARANTINE="$left" IDENTITY="$FILE_ID" python3 -c 'import json,os,sys; body=json.loads(os.environ["QUARANTINE"]); want=json.loads(os.environ["IDENTITY"]); sys.exit(0 if all(row.get("identity")!=want for row in (body.get("entries") or [])) else 1)'; then
+    gone=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$gone" -ne 1 ]]; then
+  echo "error: redriven file identity is still quarantined" >&2
+  exit 1
+fi
 echo "stage16 ok"

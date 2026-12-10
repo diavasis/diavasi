@@ -12,7 +12,7 @@ use diavasi::core::{
     ExactPage, LogicalCursor, OrderingAtom, OrderingValue, ReconcileScanPage, Record, RecordSource,
     SourceError,
 };
-use diavasi::observe::ObjectMetrics;
+use diavasi::observe::{ObjectErrorClass, ObjectMetrics};
 use diavasi::runtime::SourceOpen;
 use futures::future::BoxFuture;
 use rustix::fs::{CWD, Mode, OFlags};
@@ -21,7 +21,7 @@ use crate::envelope::{
     EnvelopeIdentity, ObjectEnvelope, Retrieval, encode_envelope, ordering_bytes, ordering_index,
     ordering_versioned,
 };
-use crate::manifest::{ManifestRead, sha256_hex};
+use crate::manifest::{ManifestCheck, ManifestRead, sha256_hex};
 use crate::order::{DirEntryName, walk_names};
 use crate::spec::{DiscoveryMode, FileConfig, FileSpec};
 
@@ -46,6 +46,8 @@ struct FileBody {
     weaker_logged: bool,
     skipped_symlink: u64,
     skipped_special: u64,
+    /// Entries emitted since the cursor was absent.
+    scan_emitted: u64,
 }
 
 impl FileSource {
@@ -120,6 +122,7 @@ impl FileSource {
                 weaker_logged: false,
                 skipped_symlink: 0,
                 skipped_special: 0,
+                scan_emitted: 0,
             })),
         })
     }
@@ -131,14 +134,28 @@ impl FileBody {
             || self.spec.ordering.as_deref() == Some("producer_monotonic")
     }
 
-    fn note_skip(&mut self, class: &'static str) {
-        if class == "skipped_symlink" {
-            self.skipped_symlink = self.skipped_symlink.saturating_add(1);
-        } else {
-            self.skipped_special = self.skipped_special.saturating_add(1);
+    fn note_skip(&mut self, class: ObjectErrorClass) {
+        match class {
+            ObjectErrorClass::SkippedSymlink => {
+                self.skipped_symlink = self.skipped_symlink.saturating_add(1);
+            }
+            _ => {
+                self.skipped_special = self.skipped_special.saturating_add(1);
+            }
         }
         if let Some(metrics) = &self.metrics {
             metrics.record_error(&self.group_id, "file", class);
+        }
+    }
+
+    fn note_page(&mut self, fresh: bool, entries: u64, metadata_bytes: u64) {
+        if fresh {
+            self.scan_emitted = 0;
+        }
+        self.scan_emitted = self.scan_emitted.saturating_add(entries);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_list(&self.group_id, "file", entries, metadata_bytes);
+            metrics.set_scan_progress(&self.group_id, "file", self.scan_emitted);
         }
     }
 
@@ -164,7 +181,7 @@ impl FileBody {
                 if self.strict() {
                     return Err("a directory entry is not utf-8".into());
                 }
-                self.note_skip("skipped_name");
+                self.note_skip(ObjectErrorClass::SkippedName);
                 continue;
             };
             if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -188,12 +205,12 @@ impl FileBody {
                 if self.strict() {
                     return Err("symlink is not followed".into());
                 }
-                self.note_skip("skipped_symlink");
+                self.note_skip(ObjectErrorClass::SkippedSymlink);
                 continue;
             }
             let is_dir = kind == rustix::fs::FileType::Directory;
             if !is_dir && kind != rustix::fs::FileType::RegularFile {
-                self.note_skip("skipped_name");
+                self.note_skip(ObjectErrorClass::SkippedSpecial);
                 continue;
             }
             names.push(DirEntryName {
@@ -336,45 +353,16 @@ impl FileBody {
     }
 
     fn drain_checks(&mut self, pass: &mut ManifestRead<std::fs::File>) -> Result<(), SourceError> {
-        let mut seen = std::collections::HashSet::new();
-        let mut weaker = false;
-        let mut count = 0u64;
+        let mut check = ManifestCheck::new(self.spec.max_manifest_entries);
         loop {
             let batch = pass.pull(64).map_err(manifest_error)?;
             if batch.is_empty() {
                 break;
             }
             for entry in batch {
-                count += 1;
-                if count > self.spec.max_manifest_entries {
-                    return Err(SourceError::Contract(format!(
-                        "manifest has more than {} entries",
-                        self.spec.max_manifest_entries
-                    )));
-                }
-                if entry.identity.is_empty() || entry.key.is_empty() {
-                    return Err(SourceError::Contract(
-                        "manifest entry needs identity and key".into(),
-                    ));
-                }
-                let hash = identity_fingerprint(&entry.identity);
-                if !seen.insert(hash) {
-                    return Err(SourceError::Contract(format!(
-                        "manifest identity {} is duplicated",
-                        entry.identity
-                    )));
-                }
-                if !key_under_prefix(&entry.key, &self.spec.prefix) {
-                    return Err(SourceError::Contract(format!(
-                        "manifest key {} is outside the prefix",
-                        entry.key
-                    )));
-                }
-                if entry.version.as_deref().unwrap_or("").is_empty()
-                    && entry.etag.as_deref().unwrap_or("").is_empty()
-                {
-                    weaker = true;
-                }
+                check
+                    .push(&entry, &self.spec.prefix)
+                    .map_err(SourceError::Contract)?;
             }
         }
         let namespace = pass
@@ -390,7 +378,7 @@ impl FileBody {
                 self.spec.root_id
             )));
         }
-        if weaker && !self.weaker_logged {
+        if check.weaker() && !self.weaker_logged {
             tracing::warn!(
                 adapter = "file",
                 "sealed manifest has entries without a version; the contract is weaker"
@@ -404,7 +392,7 @@ impl FileBody {
         &mut self,
         cursor: Option<u64>,
         limit: usize,
-    ) -> Result<Vec<Record>, SourceError> {
+    ) -> Result<(Vec<Record>, u64), SourceError> {
         let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0);
         let pass = self
             .manifest
@@ -416,7 +404,7 @@ impl FileBody {
         while pass.delivered() < start {
             let skipped = pass.pull(1).map_err(manifest_error)?;
             if skipped.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             }
         }
         let entries = pass.pull(limit).map_err(manifest_error)?;
@@ -426,7 +414,9 @@ impl FileBody {
             .map(|(offset, entry)| (start as usize + offset, entry))
             .collect();
         let mut out = Vec::new();
+        let mut metadata_bytes = 0u64;
         for (index, entry) in entries {
+            metadata_bytes = metadata_bytes.saturating_add(entry.key.len() as u64);
             let version = entry.version.clone().or(entry.etag.clone());
             let envelope = ObjectEnvelope {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
@@ -448,7 +438,7 @@ impl FileBody {
                 payload: encode_envelope(&envelope).map_err(SourceError::Contract)?,
             });
         }
-        Ok(out)
+        Ok((out, metadata_bytes))
     }
 
     fn fetch_after_sync(
@@ -470,7 +460,9 @@ impl FileBody {
                         }
                     },
                 };
-                self.manifest_records(index, limit)
+                let (records, metadata_bytes) = self.manifest_records(index, limit)?;
+                self.note_page(index.is_none(), records.len() as u64, metadata_bytes);
+                Ok(records)
             }
             DiscoveryMode::Walk | DiscoveryMode::Rewalk => {
                 let cursor_bytes = self.cursor_under_prefix(cursor)?;
@@ -482,11 +474,12 @@ impl FileBody {
                     depth,
                 )
                 .map_err(SourceError::Contract)?;
+                let metadata_bytes: u64 = paths
+                    .iter()
+                    .map(|path| self.qualify(path).len() as u64)
+                    .sum();
                 let records = self.records_for(&paths)?;
-                if let Some(metrics) = &self.metrics {
-                    metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
-                    metrics.set_scan_progress(&self.group_id, "file", records.len() as u64);
-                }
+                self.note_page(cursor.is_none(), records.len() as u64, metadata_bytes);
                 Ok(records)
             }
             DiscoveryMode::List | DiscoveryMode::Relist => Err(SourceError::Contract(
@@ -506,7 +499,7 @@ impl FileBody {
                 }) else {
                     continue;
                 };
-                let page = self.manifest_records(index.checked_sub(1), 1)?;
+                let (page, _) = self.manifest_records(index.checked_sub(1), 1)?;
                 if let Some(record) = page.into_iter().next() {
                     if &record.ordering == key {
                         out.push(record);
@@ -534,7 +527,8 @@ impl FileBody {
                 "snapshot reconcile does not use a key window".into(),
             ));
         }
-        if continuation.is_none() {
+        let fresh = continuation.is_none();
+        if fresh {
             self.digest_cache.clear();
         }
         let cursor_bytes = self.cursor_under_prefix(continuation)?;
@@ -547,15 +541,17 @@ impl FileBody {
         )
         .map_err(SourceError::Contract)?;
         let complete = paths.len() < limit;
+        let metadata_bytes: u64 = paths
+            .iter()
+            .map(|path| self.qualify(path).len() as u64)
+            .sum();
         let records = self.records_for(&paths)?;
         let continuation = if complete {
             None
         } else {
             records.last().map(|record| record.ordering.clone())
         };
-        if let Some(metrics) = &self.metrics {
-            metrics.record_list(&self.group_id, "file", records.len() as u64, 0);
-        }
+        self.note_page(fresh, records.len() as u64, metadata_bytes);
         Ok(ReconcileScanPage {
             records,
             continuation,
@@ -746,31 +742,6 @@ fn io_err(err: rustix::io::Errno, detail: impl std::fmt::Display) -> String {
     format!("errno:{}: {detail}", err.raw_os_error())
 }
 
-fn identity_fingerprint(identity: &str) -> [u8; 16] {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(identity.as_bytes());
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
-}
-
-fn key_under_prefix(key: &str, prefix: &str) -> bool {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        return path_key_ok(key);
-    }
-    key == prefix || key.starts_with(&format!("{prefix}/"))
-}
-
-fn path_key_ok(key: &str) -> bool {
-    !key.is_empty()
-        && !key.starts_with('/')
-        && !key.contains('\0')
-        && key
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
 fn manifest_error(err: String) -> SourceError {
     if err.contains("sha256") {
         SourceError::VersionMismatch(err)
@@ -815,15 +786,6 @@ fn hex_sha(hasher: &sha2::Sha256) -> String {
     use sha2::Digest;
     let digest = hasher.clone().finalize();
     sha256_hex(&digest)
-}
-
-/// Ordering helper kept for the confined-read tests.
-#[allow(dead_code)]
-/// True when a raw directory name is not UTF-8. Sealed and monotonic walks
-/// fail on it; best-effort walks skip it. Some filesystems reject the name
-/// before a walk can see it.
-pub(crate) fn non_utf8_is_rejected(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_err()
 }
 
 #[cfg(test)]
@@ -874,14 +836,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn symlink_and_non_utf8_and_escape() {
+    async fn symlink_stops_a_strict_walk() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ok"), b"ok").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("out")).unwrap();
+        let mut best = source(dir.path(), "walk", None);
+        let page = best.fetch_after(&None, 10).await.unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|record| decode_key(&record.payload))
+                .collect::<Vec<_>>(),
+            vec!["ok".to_string()]
+        );
+        let mut strict = source(dir.path(), "walk", Some("producer_monotonic"));
+        let err = strict.fetch_after(&None, 10).await.unwrap_err();
+        assert!(err.stops_the_group(), "{err}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let escaped = read_confined(dir.path(), "../secret");
+        assert!(escaped.unwrap_err().contains("escapes"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_name_fails_a_strict_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok"), b"ok").unwrap();
         let odd = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
-        let odd_created = std::fs::write(dir.path().join(&odd), b"x").is_ok();
-        if !odd_created {
-            assert!(crate::file::non_utf8_is_rejected(&[0xff, 0xfe]));
+        if std::fs::write(dir.path().join(&odd), b"x").is_err() {
+            eprintln!("skipping non-utf8 name: the filesystem refused it");
+            return;
         }
         let mut best = source(dir.path(), "walk", None);
         let page = best.fetch_after(&None, 10).await.unwrap();
@@ -894,8 +876,7 @@ mod tests {
         let mut strict = source(dir.path(), "walk", Some("producer_monotonic"));
         let err = strict.fetch_after(&None, 10).await.unwrap_err();
         assert!(err.stops_the_group(), "{err}");
-        let escaped = read_confined(dir.path(), "../secret");
-        assert!(escaped.unwrap_err().contains("escapes"));
+        assert!(err.to_string().contains("utf-8"), "{err}");
     }
 
     #[tokio::test]
@@ -945,7 +926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walk_skips_a_partial_and_fails_a_sealed_directory() {
+    async fn rewalk_skips_a_partial_and_fails_a_locked_directory() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep"), b"keep").unwrap();
         std::fs::write(dir.path().join("keep.partial"), b"nope").unwrap();
@@ -965,6 +946,15 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(decode_key(&page[0].payload), "keep");
 
+        let euid = std::process::Command::new("id").arg("-u").output().unwrap();
+        let euid = String::from_utf8_lossy(&euid.stdout)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(1);
+        if euid == 0 {
+            eprintln!("skipping locked directory: running as root");
+            return;
+        }
         let nested = dir.path().join("locked");
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join("secret"), b"x").unwrap();
@@ -987,7 +977,9 @@ mod tests {
         let mut perms = std::fs::metadata(&nested).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&nested, perms).unwrap();
-        assert!(failed.is_err());
+        let err = failed.expect_err("a locked directory is an error");
+        assert!(err.stops_the_group(), "{err}");
+        assert!(err.to_string().contains("errno:13"), "{err}");
     }
 
     #[tokio::test]

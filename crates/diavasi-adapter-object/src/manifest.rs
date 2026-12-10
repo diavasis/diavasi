@@ -1,4 +1,10 @@
 //! Sealed manifests. The digest is SHA-256 of the raw bytes.
+//!
+//! The file source reads a descriptor. The S3 source reads an HTTP stream.
+//! Both run entries through [`ManifestCheck`]. The delivery reader stays with
+//! the source: one can seek, the other cannot be buffered into a `Vec`.
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,6 +77,88 @@ struct Header {
 /// SHA-256 hex of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Shared entry rules for the file and S3 check passes.
+pub(crate) struct ManifestCheck {
+    seen: HashSet<[u8; 16]>,
+    count: u64,
+    weaker: bool,
+    max_entries: u64,
+}
+
+impl ManifestCheck {
+    pub(crate) fn new(max_entries: u64) -> Self {
+        Self {
+            seen: HashSet::new(),
+            count: 0,
+            weaker: false,
+            max_entries,
+        }
+    }
+
+    /// Accept one entry. An empty identity, a duplicate, or a key outside
+    /// `prefix` is an error. [`Self::weaker`] is set when the entry has
+    /// neither version nor etag.
+    pub(crate) fn push(&mut self, entry: &ManifestEntry, prefix: &str) -> Result<(), String> {
+        self.count += 1;
+        if self.count > self.max_entries {
+            return Err(format!(
+                "manifest has more than {} entries",
+                self.max_entries
+            ));
+        }
+        if entry.identity.is_empty() || entry.key.is_empty() {
+            return Err("manifest entry needs identity and key".into());
+        }
+        let hash = identity_fingerprint(&entry.identity);
+        if !self.seen.insert(hash) {
+            return Err(format!(
+                "manifest identity {} is duplicated",
+                entry.identity
+            ));
+        }
+        if !key_under_prefix(&entry.key, prefix) {
+            return Err(format!("manifest key {} is outside the prefix", entry.key));
+        }
+        if entry.version.as_deref().unwrap_or("").is_empty()
+            && entry.etag.as_deref().unwrap_or("").is_empty()
+        {
+            self.weaker = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn weaker(&self) -> bool {
+        self.weaker
+    }
+}
+
+fn identity_fingerprint(identity: &str) -> [u8; 16] {
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn key_under_prefix(key: &str, prefix: &str) -> bool {
+    if !path_key_ok(key) {
+        return false;
+    }
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    key == prefix || key.starts_with(&format!("{prefix}/"))
+}
+
+fn path_key_ok(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('/')
+        && !key.contains('\0')
+        && key
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Parse a JSON document or JSONL manifest and enforce the caps.

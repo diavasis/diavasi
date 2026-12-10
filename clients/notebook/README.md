@@ -6,7 +6,7 @@ Elixir is not in this image. The Livebook is [notebooks/demo.livemd](https://git
 
 C is not in this image. `jupyter-c-kernel` compiles a snippet and exits, so it cannot hold a TLS gRPC stream. The C demo is the Compose profile `c`.
 
-CI does not build this image.
+CI does not build this image. The notebooks in `work/` are not executed in CI. `object_envelope.py` is checked by the adapter crate test.
 
 ```bash
 docker compose -f clients/docker-compose.yml --profile notebook up

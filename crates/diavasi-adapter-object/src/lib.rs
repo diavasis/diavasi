@@ -18,7 +18,7 @@ pub use envelope::{
 };
 pub use file::{FileSource, read_confined};
 pub use manifest::{MANIFEST_JSON_SCHEMA, MANIFEST_SCHEMA, sha256_hex};
-pub use s3::{ObjectSource, get_object_bytes, path_round_trips};
+pub use s3::{ObjectClient, ObjectSource, path_round_trips};
 
 use diavasi::core::RecordSource;
 use diavasi::runtime::{SourceFactory, SourceOpen};

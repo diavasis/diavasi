@@ -128,6 +128,13 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
+      - name: create minio bucket
+        run: |
+          docker run --rm --network host \
+            -e MC_HOST_local=http://diavasi:diavasi-secret@127.0.0.1:9000 \
+            --entrypoint mc \
+            pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9 \
+            mb --ignore-existing local/diavasi
       - name: test
         run: cargo test --all --all-features
       - name: stage 7 smoke
@@ -224,6 +231,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      - name: create minio bucket
+        run: |
+          docker run --rm --network host \
+            -e MC_HOST_local=http://diavasi:diavasi-secret@127.0.0.1:9000 \
+            --entrypoint mc \
+            pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9 \
+            mb --ignore-existing local/diavasi
       - name: Generate lcov
         # Match local check.sh: instrument the workspace, drop the e2e/transport
         # harnesses from the report, and exercise adapters against Compose DBs.

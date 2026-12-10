@@ -105,7 +105,7 @@ pub(crate) fn encode_envelope(envelope: &ObjectEnvelope) -> Result<bytes::Bytes,
 /// Byte form of an identity. A NUL separates the key from the version.
 /// Ordering values use atoms; this blob stays so a key and a version are not
 /// joined inside a JSON string.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn identity_bytes(key: &str, version: Option<&str>) -> Vec<u8> {
     let mut out = key.as_bytes().to_vec();
     if let Some(version) = version {
@@ -255,19 +255,70 @@ mod tests {
             }
             return;
         };
-        let output = std::process::Command::new(python)
-            .arg(&script)
-            .output()
-            .expect("run envelope script");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "get if_match"
-        );
+        use std::io::Write;
+        let cases = [
+            (object_envelope(true), "get if_match"),
+            (object_envelope(false), "get weaker"),
+            (file_envelope(true), "open confined"),
+            (file_envelope(false), "open confined weaker"),
+        ];
+        for (payload, expect) in cases {
+            let mut child = std::process::Command::new(&python)
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("run envelope script");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(&payload)
+                .expect("write envelope");
+            let output = child.wait_with_output().expect("wait envelope script");
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                expect,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expect,
+                "{payload:?}"
+            );
+        }
+    }
+
+    fn object_envelope(versioned: bool) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "schema": "diavasi.object.v1",
+            "source_id": "docs",
+            "key": "docs/a.txt",
+            "identity": {"key": "docs/a.txt"},
+            "retrieval": {"kind": "object", "bucket": "diavasi"}
+        });
+        if versioned {
+            body["version"] = serde_json::json!("etag");
+            body["identity"]["version"] = serde_json::json!("etag");
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    fn file_envelope(versioned: bool) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "schema": "diavasi.object.v1",
+            "source_id": "docs",
+            "key": "docs/a.txt",
+            "identity": {"key": "docs/a.txt"},
+            "retrieval": {"kind": "file", "path": "docs/a.txt"}
+        });
+        if versioned {
+            body["version"] = serde_json::json!("etag");
+            body["identity"]["version"] = serde_json::json!("etag");
+        }
+        serde_json::to_vec(&body).unwrap()
     }
 
     fn which(name: &str) -> Option<std::path::PathBuf> {
