@@ -1934,6 +1934,65 @@ fn v2_file_facts(path: &std::path::Path) -> (u32, bool) {
     (version, ledger)
 }
 
+fn git_output(workspace: &std::path::Path, args: &[std::ffi::OsString]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .output()
+        .unwrap_or_else(|err| panic!("git {args:?}: {err}"))
+}
+
+/// A GitHub Actions checkout is shallow and has no tags. Fetch `v0.14.0` when
+/// this clone does not already have it.
+fn ensure_v014_worktree(workspace: &std::path::Path, src: &std::path::Path) {
+    if src.join("Cargo.toml").exists() {
+        return;
+    }
+    let have = git_output(
+        workspace,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            "v0.14.0^{commit}".into(),
+        ],
+    );
+    if !have.status.success() {
+        let fetch = git_output(
+            workspace,
+            &[
+                "fetch".into(),
+                "--depth".into(),
+                "1".into(),
+                "origin".into(),
+                "refs/tags/v0.14.0:refs/tags/v0.14.0".into(),
+            ],
+        );
+        assert!(
+            fetch.status.success(),
+            "git fetch origin tag v0.14.0 failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&fetch.stdout),
+            String::from_utf8_lossy(&fetch.stderr)
+        );
+    }
+    let add = git_output(
+        workspace,
+        &[
+            "worktree".into(),
+            "add".into(),
+            "--detach".into(),
+            src.as_os_str().to_os_string(),
+            "v0.14.0".into(),
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "git worktree add v0.14.0 failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr)
+    );
+}
+
 fn v014_probe() -> std::path::PathBuf {
     use std::process::Command;
     use std::sync::OnceLock;
@@ -1945,16 +2004,7 @@ fn v014_probe() -> std::path::PathBuf {
             .parent()
             .unwrap();
         let src = workspace.join("target/v0.14.0-src");
-        if !src.join("Cargo.toml").exists() {
-            let status = Command::new("git")
-                .args(["worktree", "add", "--detach"])
-                .arg(&src)
-                .arg("v0.14.0")
-                .current_dir(workspace)
-                .status()
-                .expect("git worktree");
-            assert!(status.success(), "git worktree add v0.14.0 failed");
-        }
+        ensure_v014_worktree(workspace, &src);
         let example = src.join("crates/diavasi-core/examples/v014_probe.rs");
         std::fs::create_dir_all(example.parent().unwrap()).unwrap();
         std::fs::write(&example, include_str!("../../tests/fixtures/v014_probe.rs")).unwrap();
