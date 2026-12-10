@@ -82,57 +82,6 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
     }
 }
 
-/// Mode matrix for `s3` and `file`. Lexicographic listing is not monotonic
-/// arrival: monotonic is offered only when the operator sets `ordering` to
-/// `producer_monotonic`, and never for a directory bucket.
-///
-/// Factories call this. [`capabilities_for`] does not, so a kind string in
-/// the core crate cannot pretend to be an object source.
-pub fn object_capabilities(source_spec: Option<&serde_json::Value>) -> SourceCapabilities {
-    let mode = source_spec
-        .and_then(|spec| spec.get("mode"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let ordering = source_spec
-        .and_then(|spec| spec.get("ordering"))
-        .and_then(|value| value.as_str());
-    let directory = source_spec
-        .and_then(|spec| spec.get("bucket_type"))
-        .and_then(|value| value.as_str())
-        == Some("directory");
-    let digest = source_spec
-        .and_then(|spec| spec.pointer("/manifest/sha256"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|sha| !sha.is_empty());
-    let monotonic = ordering == Some("producer_monotonic") && !directory;
-    match mode {
-        "list" | "walk" => SourceCapabilities {
-            best_effort: true,
-            monotonic,
-            sealed: false,
-            reconciled: false,
-        },
-        "manifest" => SourceCapabilities {
-            best_effort: false,
-            monotonic: false,
-            sealed: digest,
-            reconciled: false,
-        },
-        "relist" | "rewalk" => SourceCapabilities {
-            best_effort: false,
-            monotonic: false,
-            sealed: false,
-            reconciled: true,
-        },
-        _ => SourceCapabilities {
-            best_effort: false,
-            monotonic: false,
-            sealed: false,
-            reconciled: false,
-        },
-    }
-}
-
 /// Why a mode is believed for this kind. Object and file monotonic groups are
 /// [`GuaranteeProvenance::OperatorAsserted`]: listing order is not proof of
 /// arrival order.
@@ -146,7 +95,10 @@ pub fn provenance_for(
             GuaranteeProvenance::OperatorAsserted
         }
         ConsumptionMode::BestEffort => GuaranteeProvenance::AdapterSupported,
-        ConsumptionMode::Monotonic if matches!(kind, "s3" | "file") => {
+        ConsumptionMode::Monotonic | ConsumptionMode::Sealed if matches!(kind, "s3" | "file") => {
+            // Create only checks that the manifest or bucket answers. A sealed
+            // manifest can still contain entries with no version, and that is
+            // not known until the first fetch, so the seal is the operator's claim.
             GuaranteeProvenance::OperatorAsserted
         }
         ConsumptionMode::Monotonic | ConsumptionMode::Sealed | ConsumptionMode::Reconciled => {
@@ -286,7 +238,7 @@ fn column_name(value: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// Validate mode + boundary for create.
+/// Validate mode + boundary for create, using [`capabilities_for`].
 pub fn validate_contract(
     kind: &str,
     connection_id: Option<&str>,
@@ -295,6 +247,33 @@ pub fn validate_contract(
     boundary: SourceBoundary,
     group_id: &str,
     reconcile: Option<&ReconcilePolicy>,
+) -> Result<ValidatedContract, ContractValidationError> {
+    validate_contract_with(
+        kind,
+        connection_id,
+        source_spec,
+        mode,
+        boundary,
+        group_id,
+        reconcile,
+        capabilities_for(kind, source_spec),
+    )
+}
+
+/// Validate mode + boundary against capabilities the caller already resolved.
+///
+/// Group create passes [`crate::runtime::SourceFactory::capabilities`]. Kinds
+/// with no factory keep [`capabilities_for`].
+#[allow(clippy::too_many_arguments)]
+pub fn validate_contract_with(
+    kind: &str,
+    connection_id: Option<&str>,
+    source_spec: Option<&serde_json::Value>,
+    mode: ConsumptionMode,
+    boundary: SourceBoundary,
+    group_id: &str,
+    reconcile: Option<&ReconcilePolicy>,
+    caps: SourceCapabilities,
 ) -> Result<ValidatedContract, ContractValidationError> {
     if matches!(kind, "s3" | "file")
         && source_spec
@@ -306,11 +285,6 @@ pub fn validate_contract(
             "inventory mode is deferred; AWS Inventory reports are untested".into(),
         ));
     }
-    let caps = if matches!(kind, "s3" | "file") {
-        object_capabilities(source_spec)
-    } else {
-        capabilities_for(kind, source_spec)
-    };
     if !caps.supports(mode) {
         if matches!(kind, "s3" | "file") && mode == ConsumptionMode::Monotonic {
             let directory = source_spec
@@ -686,18 +660,11 @@ mod tests {
 
     #[test]
     fn object_modes_match_the_matrix_and_pin_the_digest() {
-        let list = serde_json::json!({"mode": "list"});
-        let caps = object_capabilities(Some(&list));
-        assert!(caps.best_effort);
-        assert!(!caps.monotonic);
-        let ordered = serde_json::json!({"mode": "list", "ordering": "producer_monotonic"});
-        assert!(object_capabilities(Some(&ordered)).monotonic);
         let directory = serde_json::json!({
             "mode": "list",
             "ordering": "producer_monotonic",
             "bucket_type": "directory"
         });
-        assert!(!object_capabilities(Some(&directory)).monotonic);
         let err = validate_contract(
             "s3",
             Some("s3"),
@@ -709,24 +676,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.0.contains("directory"));
+        let sha = "ab".repeat(32);
         let manifest = serde_json::json!({
             "mode": "manifest",
-            "manifest": {"sha256": "abc"}
+            "manifest": {"sha256": sha}
         });
-        assert!(object_capabilities(Some(&manifest)).sealed);
         let boundary =
             resolve_boundary("s3", 0, ConsumptionMode::Sealed, None, Some(&manifest)).unwrap();
         assert_eq!(
             boundary,
             SourceBoundary::Snapshot {
-                snapshot_id: "abc".into()
+                snapshot_id: sha.clone()
             }
         );
+        let other_sha = "cd".repeat(32);
         let other = serde_json::json!({
             "mode": "manifest",
-            "manifest": {"sha256": "def"}
+            "manifest": {"sha256": other_sha}
         });
-        let a = validate_contract(
+        let sealed = SourceCapabilities {
+            best_effort: false,
+            monotonic: false,
+            sealed: true,
+            reconciled: false,
+        };
+        let a = validate_contract_with(
             "s3",
             Some("s3"),
             Some(&manifest),
@@ -734,23 +708,25 @@ mod tests {
             boundary,
             "g",
             None,
+            sealed,
         )
         .unwrap();
-        let b = validate_contract(
+        let b = validate_contract_with(
             "s3",
             Some("s3"),
             Some(&other),
             ConsumptionMode::Sealed,
             SourceBoundary::Snapshot {
-                snapshot_id: "def".into(),
+                snapshot_id: other_sha,
             },
             "g",
             None,
+            sealed,
         )
         .unwrap();
         assert_ne!(a.run.fingerprint, b.run.fingerprint);
-        assert_eq!(a.run.provenance, GuaranteeProvenance::RuntimeValidated);
-        let monotonic = validate_contract(
+        assert_eq!(a.run.provenance, GuaranteeProvenance::OperatorAsserted);
+        let monotonic = validate_contract_with(
             "file",
             Some("files"),
             Some(&serde_json::json!({"mode": "walk", "ordering": "producer_monotonic"})),
@@ -758,13 +734,19 @@ mod tests {
             SourceBoundary::None,
             "g",
             None,
+            SourceCapabilities {
+                best_effort: true,
+                monotonic: true,
+                sealed: false,
+                reconciled: false,
+            },
         )
         .unwrap();
         assert_eq!(
             monotonic.run.provenance,
             GuaranteeProvenance::OperatorAsserted
         );
-        let relist = validate_contract(
+        let relist = validate_contract_with(
             "s3",
             Some("s3"),
             Some(&serde_json::json!({"mode": "relist", "bucket": "b"})),
@@ -772,6 +754,12 @@ mod tests {
             SourceBoundary::None,
             "g",
             None,
+            SourceCapabilities {
+                best_effort: false,
+                monotonic: false,
+                sealed: false,
+                reconciled: true,
+            },
         )
         .unwrap();
         assert_eq!(

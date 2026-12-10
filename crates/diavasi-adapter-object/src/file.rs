@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use rustix::fs::{CWD, Mode, OFlags};
 
 use crate::envelope::{
-    ObjectEnvelope, Retrieval, encode_envelope, identity_bytes, ordering_bytes, ordering_index,
+    EnvelopeIdentity, ObjectEnvelope, Retrieval, encode_envelope, ordering_bytes, ordering_index,
     ordering_versioned,
 };
 use crate::manifest::{ManifestRead, sha256_hex};
@@ -274,8 +274,7 @@ impl FileBody {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
                 source_id: self.source_id.clone(),
                 key: rel.clone(),
-                identity: String::from_utf8(identity_bytes(&rel, digest.as_deref()))
-                    .unwrap_or_else(|_| rel.clone()),
+                identity: EnvelopeIdentity::new(&rel, digest.clone()),
                 version: digest.clone(),
                 size: None,
                 content_type: None,
@@ -433,7 +432,7 @@ impl FileBody {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
                 source_id: self.source_id.clone(),
                 key: entry.key.clone(),
-                identity: entry.identity.clone(),
+                identity: EnvelopeIdentity::new(&entry.key, version.clone()),
                 version: version.clone(),
                 size: entry.size,
                 content_type: entry.content_type.clone(),

@@ -14,6 +14,8 @@ Kinds `s3` and `file` deliver a reference envelope (`diavasi.object.v1`). The se
 | file | `manifest` | no | no | yes, `manifest.sha256` required | no |
 | file | `rewalk` | no | no | no | yes |
 
+Group create checks that the bucket or manifest answers. It does not read the manifest body. A digest mismatch is reported on the first fetch. Sealed object and file groups are operator-asserted, because that fetch is also the first time an entry without a version is visible.
+
 List and walk cursors are the key or the relative path. An overwrite of a key already passed is not delivered again. `relist` and `rewalk` scan the whole prefix or root each epoch and treat a new version or digest as a new identity. A list followed by a GET can still race: the bytes can change, or disappear, after the list. The worker sees that as `missing` or `version_mismatch`. Those NACK reasons are worker-side. `diavasi_object_source_errors_total` counts server-side discovery failures only.
 
 ## S3 connection
@@ -70,7 +72,7 @@ The cursor is full-path byte order, not a depth-first walk. Directory names sort
   "schema": "diavasi.object.v1",
   "source_id": "docs",
   "key": "docs/a.txt",
-  "identity": "docs/a.txt\u0000etag-value",
+  "identity": {"key": "docs/a.txt", "version": "etag-value"},
   "version": "etag-value",
   "size": 5,
   "checksum": "optional-sha256",

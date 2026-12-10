@@ -66,6 +66,39 @@ pub struct ManifestRef {
     pub format: String,
 }
 
+/// Capabilities for a parsed object or file spec. A manifest mode has already
+/// required a 64-hex digest, so sealed is offered only then. Listing order is
+/// not arrival order: monotonic needs `ordering: producer_monotonic`, and a
+/// directory bucket never offers it.
+pub(crate) fn mode_capabilities(
+    mode: DiscoveryMode,
+    ordering: Option<&str>,
+    bucket_type: Option<&str>,
+) -> diavasi::core::SourceCapabilities {
+    let directory = bucket_type == Some("directory");
+    let monotonic = ordering == Some("producer_monotonic") && !directory;
+    match mode {
+        DiscoveryMode::List | DiscoveryMode::Walk => diavasi::core::SourceCapabilities {
+            best_effort: true,
+            monotonic,
+            sealed: false,
+            reconciled: false,
+        },
+        DiscoveryMode::Manifest => diavasi::core::SourceCapabilities {
+            best_effort: false,
+            monotonic: false,
+            sealed: true,
+            reconciled: false,
+        },
+        DiscoveryMode::Relist | DiscoveryMode::Rewalk => diavasi::core::SourceCapabilities {
+            best_effort: false,
+            monotonic: false,
+            sealed: false,
+            reconciled: true,
+        },
+    }
+}
+
 /// S3 source spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Spec {

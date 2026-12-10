@@ -13,7 +13,8 @@ mod s3;
 mod spec;
 
 pub use envelope::{
-    ENVELOPE_JSON_SCHEMA, ENVELOPE_SCHEMA, ObjectEnvelope, Retrieval, decode_envelope,
+    ENVELOPE_JSON_SCHEMA, ENVELOPE_SCHEMA, EnvelopeIdentity, ObjectEnvelope, Retrieval,
+    decode_envelope,
 };
 pub use file::{FileSource, read_confined};
 pub use manifest::{MANIFEST_JSON_SCHEMA, MANIFEST_SCHEMA, sha256_hex};
@@ -36,9 +37,10 @@ impl SourceFactory for S3Factory {
 
     fn capabilities(
         &self,
+        kind: &str,
         source_spec: Option<&serde_json::Value>,
     ) -> diavasi::core::SourceCapabilities {
-        diavasi::core::object_capabilities(source_spec)
+        parsed_capabilities(kind, self.kind(), source_spec, true)
     }
 
     fn open(
@@ -63,9 +65,10 @@ impl SourceFactory for FileFactory {
 
     fn capabilities(
         &self,
+        kind: &str,
         source_spec: Option<&serde_json::Value>,
     ) -> diavasi::core::SourceCapabilities {
-        diavasi::core::object_capabilities(source_spec)
+        parsed_capabilities(kind, self.kind(), source_spec, false)
     }
 
     fn open(
@@ -80,5 +83,83 @@ impl SourceFactory for FileFactory {
 
     fn validate(&self, request: SourceOpen) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async move { FileSource::validate(request).await })
+    }
+}
+
+fn parsed_capabilities(
+    kind: &str,
+    factory_kind: &str,
+    source_spec: Option<&serde_json::Value>,
+    object: bool,
+) -> diavasi::core::SourceCapabilities {
+    if kind != factory_kind {
+        return diavasi::core::contract_validate::capabilities_for(kind, source_spec);
+    }
+    let Some(value) = source_spec else {
+        return diavasi::core::SourceCapabilities::default();
+    };
+    let parsed = if object {
+        spec::S3Spec::parse(value).map(|spec| {
+            spec::mode_capabilities(
+                spec.mode,
+                spec.ordering.as_deref(),
+                spec.bucket_type.as_deref(),
+            )
+        })
+    } else {
+        spec::FileSpec::parse(value)
+            .map(|spec| spec::mode_capabilities(spec.mode, spec.ordering.as_deref(), None))
+    };
+    parsed.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_follow_the_parsed_spec() {
+        let sha = "ab".repeat(32);
+        let list = serde_json::json!({"bucket": "b", "mode": "list"});
+        let caps = S3Factory.capabilities("s3", Some(&list));
+        assert!(caps.best_effort);
+        assert!(!caps.monotonic);
+        assert!(!caps.sealed);
+        let ordered = serde_json::json!({
+            "bucket": "b",
+            "mode": "list",
+            "ordering": "producer_monotonic"
+        });
+        assert!(S3Factory.capabilities("s3", Some(&ordered)).monotonic);
+        let directory = serde_json::json!({
+            "bucket": "b",
+            "mode": "list",
+            "ordering": "producer_monotonic",
+            "bucket_type": "directory"
+        });
+        assert!(!S3Factory.capabilities("s3", Some(&directory)).monotonic);
+        let short = serde_json::json!({
+            "bucket": "b",
+            "mode": "manifest",
+            "manifest": {"key": "m", "sha256": "abc"}
+        });
+        assert!(!S3Factory.capabilities("s3", Some(&short)).sealed);
+        let manifest = serde_json::json!({
+            "bucket": "b",
+            "mode": "manifest",
+            "manifest": {"key": "m", "sha256": sha}
+        });
+        let sealed = S3Factory.capabilities("s3", Some(&manifest));
+        assert!(sealed.sealed);
+        assert!(!sealed.best_effort);
+        let relist = serde_json::json!({"bucket": "b", "mode": "relist"});
+        assert!(S3Factory.capabilities("s3", Some(&relist)).reconciled);
+        let walk = serde_json::json!({
+            "root_id": "docs",
+            "mode": "walk",
+            "ordering": "producer_monotonic"
+        });
+        assert!(FileFactory.capabilities("file", Some(&walk)).monotonic);
+        assert!(!FileFactory.capabilities("file", Some(&walk)).sealed);
     }
 }

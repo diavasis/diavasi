@@ -1,6 +1,7 @@
 //! S3 and MinIO. The payload is a reference envelope. The server does not
 //! download object bodies.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,15 +13,39 @@ use diavasi::observe::ObjectMetrics;
 use diavasi::runtime::SourceOpen;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use object_store::path::Path;
-use object_store::{GetOptions, ObjectMeta, ObjectStore};
+use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore};
+use sha2::{Digest, Sha256};
 
 use crate::envelope::{
-    ObjectEnvelope, Retrieval, decode_envelope, encode_envelope, identity_bytes, ordering_bytes,
+    EnvelopeIdentity, ObjectEnvelope, Retrieval, decode_envelope, encode_envelope, ordering_bytes,
     ordering_index, ordering_versioned,
 };
-use crate::manifest::{parse_manifest, require_digest};
+use crate::manifest::{EntryPump, ManifestEntry};
 use crate::spec::{DiscoveryMode, S3Config, S3Spec, parse_secret};
+
+/// Pass-2 reader. The stream stays open between pages.
+struct ManifestDelivery {
+    stream: tokio::sync::Mutex<BoxStream<'static, object_store::Result<bytes::Bytes>>>,
+    pump: EntryPump,
+    pending: VecDeque<ManifestEntry>,
+    hasher: Sha256,
+    expected: String,
+    delivered: u64,
+    eof: bool,
+    max_entry: u64,
+}
+
+/// ETag or version recorded by the check pass, so delivery cannot mix two objects.
+#[derive(Clone)]
+struct ManifestPin {
+    key: String,
+    version_id: Option<String>,
+    etag: Option<String>,
+    jsonl: bool,
+    expected: String,
+}
 
 /// An S3 listing, manifest, or prefix re-list.
 pub struct ObjectSource {
@@ -30,7 +55,9 @@ pub struct ObjectSource {
     endpoint: Option<String>,
     group_id: String,
     metrics: Option<ObjectMetrics>,
-    manifest: Option<crate::manifest::Manifest>,
+    /// Positioned pass-2 reader. Absent until the check pass has accepted the digest.
+    manifest: Option<ManifestDelivery>,
+    manifest_pin: Option<ManifestPin>,
     weaker_logged: bool,
 }
 
@@ -106,6 +133,7 @@ impl ObjectSource {
             group_id,
             metrics,
             manifest: None,
+            manifest_pin: None,
             weaker_logged: false,
         }
     }
@@ -182,8 +210,7 @@ impl ObjectSource {
     ) -> Result<Record, SourceError> {
         let key = meta.location.to_string();
         let version = meta.version.clone().or_else(|| meta.e_tag.clone());
-        let identity = String::from_utf8(identity_bytes(&key, version.as_deref()))
-            .map_err(|_| SourceError::Contract("object identity is not utf-8".into()))?;
+        let identity = EnvelopeIdentity::new(&key, version.clone());
         let envelope = ObjectEnvelope {
             schema: crate::envelope::ENVELOPE_SCHEMA.into(),
             source_id: self.source_id.clone(),
@@ -205,10 +232,20 @@ impl ObjectSource {
         })
     }
 
+    /// Check pass, then open a positioned delivery reader. Nothing is delivered
+    /// until the digest, duplicates, namespace, and prefix have been accepted.
     async fn ensure_manifest(&mut self) -> Result<(), SourceError> {
         if self.manifest.is_some() {
             return Ok(());
         }
+        let pin = self.check_manifest().await?;
+        let get = self.open_manifest(&pin).await?;
+        self.manifest = Some(delivery_from(get, &pin, self.spec.max_manifest_bytes));
+        self.manifest_pin = Some(pin);
+        Ok(())
+    }
+
+    async fn check_manifest(&mut self) -> Result<ManifestPin, SourceError> {
         let manifest_ref = self
             .spec
             .manifest
@@ -218,113 +255,248 @@ impl ObjectSource {
             .key
             .clone()
             .ok_or_else(|| SourceError::Contract("manifest.key is required".into()))?;
-        if !path_round_trips(&key) {
-            self.note_error("get_meta");
+        let jsonl = manifest_ref.format == "jsonl";
+        let get = self
+            .open_manifest_at(
+                &key,
+                manifest_ref.version_id.as_deref(),
+                manifest_ref.etag.as_deref(),
+            )
+            .await?;
+        let etag = get.meta.e_tag.clone().or(manifest_ref.etag.clone());
+        let version_id = manifest_ref.version_id.clone().or(get.meta.version.clone());
+        if manifest_ref.version_id.is_none() && manifest_ref.etag.is_none() && etag.is_none() {
             return Err(SourceError::Contract(
-                "manifest key cannot be represented as an object path".into(),
+                "manifest object has no etag to pin the delivery read".into(),
             ));
         }
-        let pinned = manifest_ref.version_id.is_some() || manifest_ref.etag.is_some();
-        let bytes = if pinned {
-            self.read_manifest(&key, &manifest_ref, false).await?
-        } else {
-            let (first, etag) = self.read_manifest_unpinned(&key).await?;
-            require_digest(&first, &manifest_ref.sha256, self.spec.max_manifest_bytes)
-                .map_err(SourceError::Contract)?;
-            let mut pinned_ref = manifest_ref.clone();
-            pinned_ref.etag = etag;
-            let second = self.read_manifest(&key, &pinned_ref, true).await?;
-            if second != first {
-                self.note_error("version_mismatch");
-                return Err(SourceError::VersionMismatch(
-                    "manifest changed between the hash pass and the read".into(),
-                ));
+        let max_entry = self.spec.max_manifest_bytes;
+        let mut pump = EntryPump::new(jsonl);
+        let mut hasher = Sha256::new();
+        let mut seen = HashSet::new();
+        let mut weaker = false;
+        let mut count = 0u64;
+        let mut stream = get.into_stream();
+        loop {
+            match stream.next().await {
+                None => {
+                    let tail = pump.finish(max_entry).map_err(manifest_error)?;
+                    self.note_entries(&tail, &mut seen, &mut count, &mut weaker)?;
+                    break;
+                }
+                Some(Err(err)) => {
+                    let mapped = classify(&err);
+                    self.note_error(class_of(&mapped, "get"));
+                    return Err(mapped);
+                }
+                Some(Ok(chunk)) => {
+                    hasher.update(&chunk);
+                    let entries = pump.push(&chunk, max_entry).map_err(manifest_error)?;
+                    self.note_entries(&entries, &mut seen, &mut count, &mut weaker)?;
+                }
             }
-            second
-        };
-        if pinned {
-            require_digest(&bytes, &manifest_ref.sha256, self.spec.max_manifest_bytes)
-                .map_err(SourceError::Contract)?;
         }
-        let manifest = parse_manifest(
-            &bytes,
-            self.spec.max_manifest_bytes,
-            self.spec.max_manifest_entries,
-        )
-        .map_err(SourceError::Contract)?;
-        if manifest.weaker && !self.weaker_logged {
+        let digest = hex::encode(hasher.finalize());
+        if !digest.eq_ignore_ascii_case(&manifest_ref.sha256) {
+            return Err(SourceError::VersionMismatch(
+                "manifest sha256 does not match the object bytes".into(),
+            ));
+        }
+        let namespace = pump
+            .namespace
+            .clone()
+            .ok_or_else(|| SourceError::Contract("manifest has no namespace".into()))?;
+        if !namespace_matches(&namespace, &self.spec.bucket, &self.spec.prefix) {
+            return Err(SourceError::Contract(format!(
+                "manifest namespace {namespace} does not match bucket {}",
+                self.spec.bucket
+            )));
+        }
+        if weaker && !self.weaker_logged {
             tracing::warn!(
                 adapter = "s3",
                 "sealed manifest has entries without a version; the contract is weaker"
             );
             self.weaker_logged = true;
         }
-        self.manifest = Some(manifest);
-        Ok(())
+        Ok(ManifestPin {
+            key,
+            version_id,
+            etag,
+            jsonl,
+            expected: manifest_ref.sha256,
+        })
     }
 
-    async fn read_manifest_unpinned(
+    fn note_entries(
         &self,
-        key: &str,
-    ) -> Result<(Vec<u8>, Option<String>), SourceError> {
-        let path = parse_key(key)?;
-        let get = with_retry(|| self.store.get_opts(&path, GetOptions::default()))
-            .await
-            .inspect_err(|err| self.note_error(class_of(err, "get")))?;
-        let etag = get.meta.e_tag.clone();
-        let bytes = read_capped(get, self.spec.max_manifest_bytes).await?;
-        Ok((bytes, etag))
-    }
-
-    async fn read_manifest(
-        &self,
-        key: &str,
-        manifest: &crate::spec::ManifestRef,
-        if_match: bool,
-    ) -> Result<Vec<u8>, SourceError> {
-        let path = parse_key(key)?;
-        let mut options = GetOptions::default();
-        if let Some(version) = &manifest.version_id {
-            options.version = Some(version.clone());
-        }
-        if if_match || manifest.version_id.is_none() {
-            if let Some(etag) = &manifest.etag {
-                options.if_match = Some(etag.clone());
+        entries: &[ManifestEntry],
+        seen: &mut HashSet<[u8; 16]>,
+        count: &mut u64,
+        weaker: &mut bool,
+    ) -> Result<(), SourceError> {
+        for entry in entries {
+            *count += 1;
+            if *count > self.spec.max_manifest_entries {
+                return Err(SourceError::Contract(format!(
+                    "manifest has more than {} entries",
+                    self.spec.max_manifest_entries
+                )));
             }
-        }
-        let get = with_retry(|| self.store.get_opts(&path, options.clone()))
-            .await
-            .inspect_err(|err| self.note_error(class_of(err, "get")))?;
-        read_capped(get, self.spec.max_manifest_bytes).await
-    }
-
-    fn manifest_records(
-        &self,
-        cursor: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<Record>, SourceError> {
-        let manifest = self
-            .manifest
-            .as_ref()
-            .ok_or_else(|| SourceError::Contract("manifest is not loaded".into()))?;
-        let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0) as usize;
-        let mut out = Vec::new();
-        for (offset, entry) in manifest.entries.iter().enumerate().skip(start) {
-            if out.len() >= limit {
-                break;
+            if entry.identity.is_empty() || entry.key.is_empty() {
+                return Err(SourceError::Contract(
+                    "manifest entry needs identity and key".into(),
+                ));
             }
             if !path_round_trips(&entry.key) {
                 return Err(SourceError::Contract(
                     "a manifest key cannot be represented as an object path".into(),
                 ));
             }
+            let hash = identity_fingerprint(&entry.identity);
+            if !seen.insert(hash) {
+                return Err(SourceError::Contract(format!(
+                    "manifest identity {} is duplicated",
+                    entry.identity
+                )));
+            }
+            if !key_under_prefix(&entry.key, &self.spec.prefix) {
+                return Err(SourceError::Contract(format!(
+                    "manifest key {} is outside the prefix",
+                    entry.key
+                )));
+            }
+            if entry.version.as_deref().unwrap_or("").is_empty()
+                && entry.etag.as_deref().unwrap_or("").is_empty()
+            {
+                *weaker = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn open_manifest(&self, pin: &ManifestPin) -> Result<GetResult, SourceError> {
+        self.open_manifest_at(&pin.key, pin.version_id.as_deref(), pin.etag.as_deref())
+            .await
+    }
+
+    async fn open_manifest_at(
+        &self,
+        key: &str,
+        version: Option<&str>,
+        etag: Option<&str>,
+    ) -> Result<GetResult, SourceError> {
+        if !path_round_trips(key) {
+            self.note_error("get_meta");
+            return Err(SourceError::Contract(
+                "manifest key cannot be represented as an object path".into(),
+            ));
+        }
+        let path = parse_key(key)?;
+        let mut options = GetOptions::default();
+        if let Some(version) = version {
+            options.version = Some(version.to_string());
+        }
+        if let Some(etag) = etag {
+            options.if_match = Some(etag.to_string());
+        }
+        with_retry(|| self.store.get_opts(&path, options.clone()))
+            .await
+            .inspect_err(|err| self.note_error(class_of(err, "get")))
+    }
+
+    async fn reopen_delivery(&mut self) -> Result<(), SourceError> {
+        let pin = self
+            .manifest_pin
+            .clone()
+            .ok_or_else(|| SourceError::Contract("manifest is not loaded".into()))?;
+        let get = self.open_manifest(&pin).await?;
+        self.manifest = Some(delivery_from(get, &pin, self.spec.max_manifest_bytes));
+        Ok(())
+    }
+
+    async fn pull_entries(&mut self, n: usize) -> Result<Vec<ManifestEntry>, SourceError> {
+        loop {
+            let step = {
+                let pass = self
+                    .manifest
+                    .as_mut()
+                    .ok_or_else(|| SourceError::Contract("manifest is not loaded".into()))?;
+                if pass.pending.len() >= n || pass.eof {
+                    break;
+                }
+                let mut stream = pass.stream.lock().await;
+                stream.next().await
+            };
+            match step {
+                None => {
+                    let pass = self.manifest.as_mut().unwrap();
+                    pass.eof = true;
+                    let tail = pass.pump.finish(pass.max_entry).map_err(manifest_error)?;
+                    pass.pending.extend(tail);
+                    let digest = hex::encode(pass.hasher.clone().finalize());
+                    if !digest.eq_ignore_ascii_case(&pass.expected) {
+                        return Err(SourceError::VersionMismatch(
+                            "manifest changed between the hash pass and the read".into(),
+                        ));
+                    }
+                }
+                Some(Err(err)) => {
+                    let mapped = classify(&err);
+                    self.note_error(class_of(&mapped, "get"));
+                    return Err(mapped);
+                }
+                Some(Ok(chunk)) => {
+                    let pass = self.manifest.as_mut().unwrap();
+                    let max_entry = pass.max_entry;
+                    pass.hasher.update(&chunk);
+                    let parsed = pass.pump.push(&chunk, max_entry).map_err(manifest_error)?;
+                    pass.pending.extend(parsed);
+                }
+            }
+        }
+        let pass = self.manifest.as_mut().unwrap();
+        let take = n.min(pass.pending.len());
+        pass.delivered += take as u64;
+        Ok(pass.pending.drain(..take).collect())
+    }
+
+    async fn manifest_records(
+        &mut self,
+        cursor: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Record>, SourceError> {
+        let start = cursor.map(|index| index.saturating_add(1)).unwrap_or(0);
+        let delivered = self
+            .manifest
+            .as_ref()
+            .map(|pass| pass.delivered)
+            .unwrap_or(0);
+        if delivered > start {
+            self.reopen_delivery().await?;
+        }
+        while self
+            .manifest
+            .as_ref()
+            .map(|pass| pass.delivered)
+            .unwrap_or(0)
+            < start
+        {
+            let skipped = self.pull_entries(1).await?;
+            if skipped.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let entries = self.pull_entries(limit).await?;
+        let mut out = Vec::new();
+        for (offset, entry) in entries.into_iter().enumerate() {
             let version = entry.version.clone().or(entry.etag.clone());
             let weaker = version.is_none();
             let envelope = ObjectEnvelope {
                 schema: crate::envelope::ENVELOPE_SCHEMA.into(),
                 source_id: self.source_id.clone(),
                 key: entry.key.clone(),
-                identity: entry.identity.clone(),
+                identity: EnvelopeIdentity::new(&entry.key, version.clone()),
                 version,
                 size: entry.size,
                 content_type: entry.content_type.clone(),
@@ -336,7 +508,7 @@ impl ObjectSource {
                 weaker,
             };
             out.push(Record {
-                ordering: ordering_index(offset as u64),
+                ordering: ordering_index(start + offset as u64),
                 payload: encode_envelope(&envelope).map_err(SourceError::Contract)?,
             });
         }
@@ -355,7 +527,7 @@ impl RecordSource for ObjectSource {
                 DiscoveryMode::Manifest => {
                     self.ensure_manifest().await?;
                     let index = cursor_u64(cursor)?;
-                    self.manifest_records(index, limit)
+                    self.manifest_records(index, limit).await
                 }
                 DiscoveryMode::List | DiscoveryMode::Relist => {
                     let after = cursor_key(cursor, self.spec.mode)?;
@@ -395,7 +567,7 @@ impl RecordSource for ObjectSource {
                         let Some(index) = u64_atom(key) else {
                             continue;
                         };
-                        let page = self.manifest_records(index.checked_sub(1), 1)?;
+                        let page = self.manifest_records(index.checked_sub(1), 1).await?;
                         if let Some(record) = page.into_iter().next() {
                             if &record.ordering == key {
                                 out.push(record);
@@ -497,6 +669,53 @@ impl RecordSource for ObjectSource {
             })
         })
     }
+}
+
+fn delivery_from(get: GetResult, pin: &ManifestPin, max_entry: u64) -> ManifestDelivery {
+    ManifestDelivery {
+        stream: tokio::sync::Mutex::new(get.into_stream()),
+        pump: EntryPump::new(pin.jsonl),
+        pending: VecDeque::new(),
+        hasher: Sha256::new(),
+        expected: pin.expected.clone(),
+        delivered: 0,
+        eof: false,
+        max_entry,
+    }
+}
+
+fn manifest_error(err: String) -> SourceError {
+    if err.contains("sha256") {
+        SourceError::VersionMismatch(err)
+    } else {
+        SourceError::Contract(err)
+    }
+}
+
+fn identity_fingerprint(identity: &str) -> [u8; 16] {
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn key_under_prefix(key: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return !key.is_empty() && !key.starts_with('/') && !key.contains('\0');
+    }
+    key == prefix || key.starts_with(&format!("{prefix}/"))
+}
+
+fn namespace_matches(namespace: &str, bucket: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    if namespace == bucket {
+        return true;
+    }
+    if prefix.is_empty() {
+        return namespace.starts_with(&format!("{bucket}/"));
+    }
+    namespace == format!("{bucket}/{prefix}") || namespace == prefix
 }
 
 /// True when `object_store`'s path type can hold `key` unchanged.
@@ -929,6 +1148,83 @@ mod tests {
         assert!(crate::manifest::parse_manifest(&huge, 8, 10).is_err());
         assert!(!path_round_trips("a//b"));
         assert!(!path_round_trips("a/../b"));
+    }
+
+    #[tokio::test]
+    async fn manifest_pages_resume_and_reject_a_foreign_key() {
+        let body = br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true,"entries":[{"identity":"a","key":"p/a","version":"1"},{"identity":"b","key":"p/b","version":"2"}]}"#;
+        let sha = crate::manifest::sha256_hex(body);
+        let store = InMemory::new();
+        store
+            .put(
+                &Path::from("manifest.json"),
+                bytes::Bytes::from_static(body).into(),
+            )
+            .await
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": "docs",
+            "prefix": "p/",
+            "mode": "manifest",
+            "manifest": {"key": "manifest.json", "sha256": sha}
+        }))
+        .unwrap();
+        let mut source =
+            ObjectSource::from_store(Arc::new(store), spec, "s3".into(), None, "g".into(), None);
+        let first = source.fetch_after(&None, 1).await.unwrap();
+        assert_eq!(decode_envelope(&first[0].payload).unwrap().key, "p/a");
+        let second = source
+            .fetch_after(&Some(first[0].ordering.clone()), 10)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(decode_envelope(&second[0].payload).unwrap().key, "p/b");
+
+        let store = InMemory::new();
+        store
+            .put(
+                &Path::from("manifest.json"),
+                bytes::Bytes::from_static(body).into(),
+            )
+            .await
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": "docs",
+            "prefix": "p/",
+            "mode": "manifest",
+            "manifest": {"key": "manifest.json", "sha256": sha}
+        }))
+        .unwrap();
+        let mut restarted =
+            ObjectSource::from_store(Arc::new(store), spec, "s3".into(), None, "g".into(), None);
+        let skipped = restarted
+            .fetch_after(&Some(first[0].ordering.clone()), 10)
+            .await
+            .unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(decode_envelope(&skipped[0].payload).unwrap().key, "p/b");
+
+        let foreign = br#"{"schema":"diavasi.manifest.v1","namespace":"docs","manifest_id":"m","sealed":true,"entries":[{"identity":"a","key":"other","version":"1"}]}"#;
+        let foreign_sha = crate::manifest::sha256_hex(foreign);
+        let store = InMemory::new();
+        store
+            .put(
+                &Path::from("manifest.json"),
+                bytes::Bytes::from_static(foreign).into(),
+            )
+            .await
+            .unwrap();
+        let spec = S3Spec::parse(&serde_json::json!({
+            "bucket": "docs",
+            "prefix": "p/",
+            "mode": "manifest",
+            "manifest": {"key": "manifest.json", "sha256": foreign_sha}
+        }))
+        .unwrap();
+        let mut source =
+            ObjectSource::from_store(Arc::new(store), spec, "s3".into(), None, "g".into(), None);
+        let err = source.fetch_after(&None, 10).await.unwrap_err();
+        assert!(err.to_string().contains("outside the prefix"), "{err}");
     }
 
     #[tokio::test(start_paused = true)]

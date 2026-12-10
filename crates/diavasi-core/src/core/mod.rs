@@ -38,7 +38,6 @@ pub use contract::{
     ConsumptionMode, DiscoveryFrontier, FingerprintInput, GuaranteeProvenance, RunMeta, RunOutcome,
     SourceBoundary, SourceCapabilities, run_fingerprint,
 };
-pub use contract_validate::object_capabilities;
 pub use error::{CoreError, CoreResult};
 pub use group::{
     AckOutcome, GroupConfig, GroupEngine, GroupSnapshot, MAX_BATCH_BYTES, NackOutcome,

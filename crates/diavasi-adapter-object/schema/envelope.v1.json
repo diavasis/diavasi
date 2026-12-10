@@ -9,7 +9,15 @@
     "schema": { "const": "diavasi.object.v1" },
     "source_id": { "type": "string", "minLength": 1 },
     "key": { "type": "string" },
-    "identity": { "type": "string", "minLength": 1 },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
     "version": { "type": ["string", "null"] },
     "size": { "type": ["integer", "null"], "minimum": 0 },
     "content_type": { "type": ["string", "null"] },

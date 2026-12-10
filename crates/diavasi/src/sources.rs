@@ -33,6 +33,17 @@ impl SourceFactory for RoutingFactory {
         self.factories.iter().any(|factory| factory.supports(kind))
     }
 
+    fn capabilities(
+        &self,
+        kind: &str,
+        source_spec: Option<&serde_json::Value>,
+    ) -> diavasi::core::SourceCapabilities {
+        match self.factories.iter().find(|factory| factory.supports(kind)) {
+            Some(factory) => factory.capabilities(kind, source_spec),
+            None => diavasi::core::contract_validate::capabilities_for(kind, source_spec),
+        }
+    }
+
     fn open(
         &self,
         request: SourceOpen,

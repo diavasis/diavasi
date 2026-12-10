@@ -38,7 +38,7 @@ SAMPLE = json.dumps(
         "schema": "diavasi.object.v1",
         "source_id": "docs",
         "key": "docs/a.txt",
-        "identity": "docs/a.txt\u0000etag",
+        "identity": {"key": "docs/a.txt", "version": "etag"},
         "version": "etag",
         "retrieval": {"kind": "object", "bucket": "diavasi"},
     }

@@ -9,7 +9,7 @@ pub const MANIFEST_SCHEMA: &str = "diavasi.manifest.v1";
 /// JSON Schema for a manifest document.
 pub const MANIFEST_JSON_SCHEMA: &str = include_str!("../schema/manifest.v1.json");
 
-/// Default cap on manifest bytes. A larger object fails the run.
+/// Default cap on one manifest entry. The document is streamed, so this is not a cap on the whole file.
 pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Default cap on manifest entries.
 pub const DEFAULT_MAX_ENTRIES: u64 = 1_000_000;
@@ -39,7 +39,8 @@ pub struct ManifestEntry {
     pub checksum: Option<String>,
 }
 
-/// A checked manifest.
+/// A checked manifest. The streaming readers do not build this; tests use it.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// Namespace the entries belong to (bucket and prefix, or root id).
@@ -59,7 +60,9 @@ struct Header {
     namespace: String,
     manifest_id: String,
     sealed: bool,
+    /// Accepted so a header may carry it. The stream does not enforce it.
     #[serde(default)]
+    #[allow(dead_code)]
     count: Option<u64>,
     #[serde(default)]
     entries: Option<Vec<ManifestEntry>>,
@@ -71,6 +74,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Parse a JSON document or JSONL manifest and enforce the caps.
+#[cfg(test)]
 pub fn parse_manifest(bytes: &[u8], max_bytes: u64, max_entries: u64) -> Result<Manifest, String> {
     if bytes.len() as u64 > max_bytes {
         return Err(format!(
@@ -136,6 +140,7 @@ pub fn parse_manifest(bytes: &[u8], max_bytes: u64, max_entries: u64) -> Result<
     })
 }
 
+#[cfg(test)]
 struct Parsed {
     schema: String,
     namespace: String,
@@ -145,6 +150,7 @@ struct Parsed {
     entries: Vec<ManifestEntry>,
 }
 
+#[cfg(test)]
 fn looks_like_jsonl(text: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
@@ -153,11 +159,13 @@ fn looks_like_jsonl(text: &str) -> bool {
     lines.len() > 1 && lines.iter().all(|line| line.trim_start().starts_with('{'))
 }
 
+#[cfg(test)]
 fn parse_document(text: &str) -> Result<Parsed, String> {
     let header: Header = serde_json::from_str(text).map_err(|err| format!("manifest: {err}"))?;
     Ok(parsed_from(header))
 }
 
+#[cfg(test)]
 fn parse_jsonl(text: &str) -> Result<Parsed, String> {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let first = lines.next().ok_or("manifest is empty")?;
@@ -176,6 +184,7 @@ fn parse_jsonl(text: &str) -> Result<Parsed, String> {
     Ok(parsed_from(header))
 }
 
+#[cfg(test)]
 fn parsed_from(header: Header) -> Parsed {
     Parsed {
         schema: header.schema,
@@ -185,17 +194,6 @@ fn parsed_from(header: Header) -> Parsed {
         count: header.count,
         entries: header.entries.unwrap_or_default(),
     }
-}
-
-/// Stream a reader, hashing without retaining more than `max_bytes`.
-pub fn hash_capped(bytes: &[u8], max_bytes: u64) -> Result<String, String> {
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "manifest is {} bytes; cap is {max_bytes}",
-            bytes.len()
-        ));
-    }
-    Ok(sha256_hex(bytes))
 }
 
 /// Pulls one manifest entry at a time. The buffer holds the current entry, not the file.
@@ -519,13 +517,4 @@ impl<R: std::io::Read + std::io::Seek> ManifestRead<R> {
         self.delivered = 0;
         Ok(())
     }
-}
-
-/// Compare an operator digest to the bytes just read.
-pub fn require_digest(bytes: &[u8], expected: &str, max_bytes: u64) -> Result<(), String> {
-    let got = hash_capped(bytes, max_bytes)?;
-    if !got.eq_ignore_ascii_case(expected) {
-        return Err("manifest sha256 does not match the object bytes".into());
-    }
-    Ok(())
 }

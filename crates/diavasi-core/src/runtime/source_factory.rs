@@ -154,13 +154,16 @@ pub trait SourceFactory: Send + Sync {
         self.kind() == kind
     }
 
-    /// Capabilities for `source_spec`. The default matches
-    /// [`crate::core::contract_validate::capabilities_for`], which is what
-    /// group create uses, so existing kinds keep their current answers.
+    /// Capabilities for `kind` and `source_spec`. Group create and group view
+    /// call this. The default matches
+    /// [`crate::core::contract_validate::capabilities_for`] for this factory's
+    /// own kind. A router dispatches `kind` to the leaf factory.
     fn capabilities(
         &self,
+        kind: &str,
         source_spec: Option<&serde_json::Value>,
     ) -> crate::core::SourceCapabilities {
+        let _ = kind;
         crate::core::contract_validate::capabilities_for(self.kind(), source_spec)
     }
 

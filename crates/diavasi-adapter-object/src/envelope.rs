@@ -29,6 +29,26 @@ pub enum Retrieval {
     },
 }
 
+/// Identity without an embedded NUL. `version` is absent when the object has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeIdentity {
+    /// Object key or relative path.
+    pub key: String,
+    /// Version or ETag. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl EnvelopeIdentity {
+    pub(crate) fn new(key: impl Into<String>, version: Option<String>) -> Self {
+        Self {
+            key: key.into(),
+            version: version.filter(|value| !value.is_empty()),
+        }
+    }
+}
+
 /// One object or file, as a reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,8 +59,8 @@ pub struct ObjectEnvelope {
     pub source_id: String,
     /// Object key or relative path.
     pub key: String,
-    /// Identity under overwrite: key plus version, or the manifest entry id.
-    pub identity: String,
+    /// Key and optional version. Ordering bytes still separate those with NUL.
+    pub identity: EnvelopeIdentity,
     /// Opaque version. An ETag is a validator, not a checksum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -71,7 +91,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<ObjectEnvelope, String> {
     if envelope.schema != ENVELOPE_SCHEMA {
         return Err(format!("unknown envelope schema {}", envelope.schema));
     }
-    if envelope.source_id.is_empty() || envelope.identity.is_empty() {
+    if envelope.source_id.is_empty() || envelope.identity.key.is_empty() {
         return Err("object envelope is missing source_id or identity".into());
     }
     Ok(envelope)
@@ -82,8 +102,10 @@ pub(crate) fn encode_envelope(envelope: &ObjectEnvelope) -> Result<bytes::Bytes,
     Ok(bytes::Bytes::from(bytes))
 }
 
-/// Identity bytes for the ledger. A NUL separates the key from the version so
-/// versions of one key sort before the next key.
+/// Byte form of an identity. A NUL separates the key from the version.
+/// Ordering values use atoms; this blob stays so a key and a version are not
+/// joined inside a JSON string.
+#[allow(dead_code)]
 pub(crate) fn identity_bytes(key: &str, version: Option<&str>) -> Vec<u8> {
     let mut out = key.as_bytes().to_vec();
     if let Some(version) = version {
@@ -122,6 +144,106 @@ pub(crate) fn ordering_index(index: u64) -> diavasi::core::OrderingValue {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_envelope_matches_the_schema_and_keeps_nul_out_of_json() {
+        let envelope = ObjectEnvelope {
+            schema: ENVELOPE_SCHEMA.into(),
+            source_id: "docs".into(),
+            key: "docs/a.txt".into(),
+            identity: EnvelopeIdentity::new("docs/a.txt", Some("\"9b2c\"".into())),
+            version: Some("\"9b2c\"".into()),
+            size: Some(5),
+            content_type: None,
+            checksum: None,
+            retrieval: Retrieval::Object {
+                bucket: "diavasi".into(),
+                endpoint: None,
+            },
+            weaker: false,
+        };
+        let schema: serde_json::Value = serde_json::from_str(ENVELOPE_JSON_SCHEMA).unwrap();
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert!(schema_ok(&value, &schema), "{value}");
+        let identity = value.get("identity").unwrap();
+        assert_eq!(identity.get("key").unwrap(), "docs/a.txt");
+        assert_eq!(identity.get("version").unwrap(), "\"9b2c\"");
+        assert!(!value.to_string().contains("\\u0000"));
+        let bytes = identity_bytes("docs/a.txt", Some("\"9b2c\""));
+        assert!(bytes.contains(&0));
+
+        let mut bare = envelope;
+        bare.identity = EnvelopeIdentity::new("docs/a.txt", None);
+        bare.version = None;
+        let bare_value = serde_json::to_value(&bare).unwrap();
+        assert!(bare_value["identity"].get("version").is_none());
+        assert!(schema_ok(&bare_value, &schema), "{bare_value}");
+    }
+
+    fn schema_ok(value: &serde_json::Value, schema: &serde_json::Value) -> bool {
+        if let Some(expected) = schema.get("const") {
+            return value == expected;
+        }
+        if let Some(branches) = schema.get("oneOf").and_then(|item| item.as_array()) {
+            return branches.iter().any(|branch| schema_ok(value, branch));
+        }
+        let types: Vec<&str> = match schema.get("type") {
+            Some(serde_json::Value::String(ty)) => vec![ty.as_str()],
+            Some(serde_json::Value::Array(items)) => {
+                items.iter().filter_map(|item| item.as_str()).collect()
+            }
+            _ => Vec::new(),
+        };
+        if !types.is_empty() && !types.iter().any(|ty| type_ok(value, ty)) {
+            return false;
+        }
+        if let Some(min) = schema.get("minLength").and_then(|item| item.as_u64()) {
+            if value.as_str().map(|text| text.len() as u64).unwrap_or(0) < min {
+                return false;
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|item| item.as_object()) {
+            let Some(object) = value.as_object() else {
+                return false;
+            };
+            if schema
+                .get("additionalProperties")
+                .and_then(|item| item.as_bool())
+                == Some(false)
+                && object.keys().any(|key| !props.contains_key(key))
+            {
+                return false;
+            }
+            if props
+                .iter()
+                .any(|(key, sub)| object.get(key).is_some_and(|child| !schema_ok(child, sub)))
+            {
+                return false;
+            }
+            if let Some(required) = schema.get("required").and_then(|item| item.as_array()) {
+                if required
+                    .iter()
+                    .any(|key| key.as_str().is_none_or(|name| !object.contains_key(name)))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn type_ok(value: &serde_json::Value, ty: &str) -> bool {
+        match ty {
+            "object" => value.is_object(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "null" => value.is_null(),
+            _ => false,
+        }
+    }
+
     #[test]
     fn python_envelope_script_chooses_a_conditional_get() {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

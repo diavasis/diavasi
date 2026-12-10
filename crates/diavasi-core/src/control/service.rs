@@ -293,6 +293,7 @@ impl ControlService {
         if self.store.get_group(&config.group_id)?.is_some() {
             return Err(StoreError::GroupExists(req.group_id).into());
         }
+        let mut adapter_caps = None;
         if let Some(cid) = &req.connection_id {
             let connection = self
                 .store
@@ -318,6 +319,7 @@ impl ControlService {
                     connection.kind
                 )));
             }
+            adapter_caps = Some(factory.capabilities(&connection.kind, req.source_spec.as_ref()));
             let secret = open_secret(&self.key, &connection.sealed_secret)?;
             factory
                 .validate(SourceOpen {
@@ -363,7 +365,10 @@ impl ControlService {
             req.source_spec.as_ref(),
         )
         .map_err(|e| ControlError::BadRequest(e.0))?;
-        let validated = crate::core::contract_validate::validate_contract(
+        let caps = adapter_caps.unwrap_or_else(|| {
+            crate::core::contract_validate::capabilities_for(&kind, req.source_spec.as_ref())
+        });
+        let validated = crate::core::contract_validate::validate_contract_with(
             &kind,
             req.connection_id.as_deref(),
             req.source_spec.as_ref(),
@@ -371,6 +376,7 @@ impl ControlService {
             boundary,
             &req.group_id,
             req.reconcile.as_ref(),
+            caps,
         )
         .map_err(|e| {
             // Best-effort metric; lock contention should not hide the 400.
@@ -401,7 +407,12 @@ impl ControlService {
             .iter()
             .map(|rec| {
                 let kind = connection_kind(self.store.as_ref(), rec);
-                group_view(rec, presence(&sup, rec.group_id()), &kind)
+                let caps = caps_for(
+                    sup.source_factory().as_ref(),
+                    &kind,
+                    rec.source_spec.as_ref(),
+                );
+                group_view(rec, presence(&sup, rec.group_id()), caps)
             })
             .collect())
     }
@@ -415,10 +426,15 @@ impl ControlService {
             .ok_or_else(|| ControlError::NotFound(format!("group not found: {id}")))?;
         let mut sup = self.supervisor.lock().await;
         sup.collect_finished();
+        let kind = connection_kind(self.store.as_ref(), &rec);
         Ok(group_view(
             &rec,
             presence(&sup, &gid),
-            &connection_kind(self.store.as_ref(), &rec),
+            caps_for(
+                sup.source_factory().as_ref(),
+                &kind,
+                rec.source_spec.as_ref(),
+            ),
         ))
     }
 
@@ -433,11 +449,22 @@ impl ControlService {
         } else {
             Presence::Idle
         };
-        Ok(group_view(
-            &rec,
-            presence,
-            &connection_kind(self.store.as_ref(), &rec),
-        ))
+        let kind = connection_kind(self.store.as_ref(), &rec);
+        let caps = self
+            .supervisor
+            .try_lock()
+            .ok()
+            .map(|sup| {
+                caps_for(
+                    sup.source_factory().as_ref(),
+                    &kind,
+                    rec.source_spec.as_ref(),
+                )
+            })
+            .unwrap_or_else(|| {
+                crate::core::contract_validate::capabilities_for(&kind, rec.source_spec.as_ref())
+            });
+        Ok(group_view(&rec, presence, caps))
     }
 
     /// `DELETE /v1/groups/{id}`. 409 while the group runs; removes its metrics.
@@ -846,7 +873,22 @@ fn connection_kind(
     }
 }
 
-fn group_view(rec: &crate::store::GroupRecord, presence: Presence, kind: &str) -> GroupView {
+fn caps_for(
+    factory: Option<&Arc<dyn SourceFactory>>,
+    kind: &str,
+    source_spec: Option<&serde_json::Value>,
+) -> crate::core::SourceCapabilities {
+    match factory {
+        Some(factory) if factory.supports(kind) => factory.capabilities(kind, source_spec),
+        _ => crate::core::contract_validate::capabilities_for(kind, source_spec),
+    }
+}
+
+fn group_view(
+    rec: &crate::store::GroupRecord,
+    presence: Presence,
+    caps: crate::core::SourceCapabilities,
+) -> GroupView {
     let run = rec.run_or_legacy();
     let mut view = GroupView {
         group_id: rec.group_id().as_str().to_string(),
@@ -872,11 +914,6 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence, kind: &str) -
         waiting_for_consumer: false,
     };
     super::dto::apply_run_to_view(&mut view, &run);
-    let caps = if matches!(kind, "s3" | "file") {
-        crate::core::object_capabilities(rec.source_spec.as_ref())
-    } else {
-        crate::core::contract_validate::capabilities_for(kind, rec.source_spec.as_ref())
-    };
     view.capabilities = Some(CapabilityView {
         best_effort: caps.best_effort,
         monotonic: caps.monotonic,
