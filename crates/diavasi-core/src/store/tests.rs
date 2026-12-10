@@ -2175,7 +2175,12 @@ fn git_output(workspace: &std::path::Path, args: &[std::ffi::OsString]) -> std::
 
 /// A GitHub Actions checkout is shallow and has no tags. Fetch `tag` when
 /// this clone does not already have it.
+///
+/// The v0.14 and v0.15 probes run in parallel. A shallow fetch takes
+/// `.git/shallow.lock`, so the two fetches have to take turns.
 fn ensure_tag_worktree(workspace: &std::path::Path, src: &std::path::Path, tag: &str) {
+    static GIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _git = GIT.lock().unwrap_or_else(|err| err.into_inner());
     if src.join("Cargo.toml").exists() {
         return;
     }

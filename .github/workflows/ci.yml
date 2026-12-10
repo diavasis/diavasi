@@ -101,12 +101,16 @@ jobs:
           --health-retries 12
       minio:
         image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+        # The image entrypoint is `minio` with no default command. Without
+        # `server` it prints help and exits. uid 65532 cannot write a root-owned /data.
+        command: server /data
         env:
           MINIO_ROOT_USER: diavasi
           MINIO_ROOT_PASSWORD: diavasi-secret
         ports:
           - 9000:9000
         options: >-
+          --tmpfs /data:uid=65532,gid=65532
           --health-cmd "bash -c 'echo >/dev/tcp/127.0.0.1/9000'"
           --health-interval 10s
           --health-timeout 5s
@@ -199,12 +203,14 @@ jobs:
           --health-retries 12
       minio:
         image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+        command: server /data
         env:
           MINIO_ROOT_USER: diavasi
           MINIO_ROOT_PASSWORD: diavasi-secret
         ports:
           - 9000:9000
         options: >-
+          --tmpfs /data:uid=65532,gid=65532
           --health-cmd "bash -c 'echo >/dev/tcp/127.0.0.1/9000'"
           --health-interval 10s
           --health-timeout 5s
