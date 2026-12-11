@@ -563,7 +563,13 @@ Stage tutorials and reviews live under [docs/](docs/).
 | v0.15.0 | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
 | v0.15.1 | Not released. The schema 4 migration from tag v0.15.0 is the v0.16.0 upgrade | Not tagged |
 | v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Prepared |
-| v0.17.0 | Tauri 2 app on the same HTTP API | Planned |
+| v0.17.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases | Planned |
+| v0.18.0 | Partitioned consumption: parallel readers over key ranges and manifest ranges, with per-partition progress | Planned |
+| v0.19.0 | Analytical snapshots: Iceberg file references, sealed DuckDB, and warehouse snapshot reads through ODBC | Planned |
+| v0.20.0 | Production operations: backup and restore, active/passive failover, scoped control-plane tokens, store retention | Planned |
+| v0.21.0 | 1.0 release candidate: frozen public surface, SDK parity, benchmark suite, reference deployments | Planned |
+| v1.0.0 | v0.21.0 after a soak period and sign-off, with no new features | Planned |
+| After 1.0 | Tauri 2 app on the same HTTP API | Planned |
 
 ## License
 
