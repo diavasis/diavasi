@@ -8,7 +8,7 @@
 
 Durable consumer groups for existing databases.
 
-<img width="800" alt="diavasi_high_level_architecture" src="https://github.com/user-attachments/assets/672ea054-abf9-4415-81a7-ead11bb6d7c1" />
+
 
 
 
@@ -24,7 +24,7 @@ connection + query + ordering contract + consumer group
 The control plane is HTTP. The `diavasi` executable hosts it (`diavasi serve`) and talks to it (`diavasi group`, `diavasi status`, `diavasi tui`). The data plane is a TLS gRPC stream, `DataPlane.Consume`. The server owns the cursor. A client acks by `batch_id` and stores nothing.
 
 
-<img width="2720" height="1600" alt="diavasi_high_level_architecture" src="https://github.com/user-attachments/assets/2db23f9c-f62e-43fa-ac8c-dce340d02acc" />
+<img width="800" alt="diavasi_high_level_architecture" src="https://github.com/user-attachments/assets/672ea054-abf9-4415-81a7-ead11bb6d7c1" />
 
 
 ## Why
