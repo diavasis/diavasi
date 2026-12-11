@@ -8,6 +8,10 @@
 
 Durable consumer groups for existing databases.
 
+
+
+
+
 ## What
 
 Diavasi adds a durable, resumable, parallel consumer group on top of data you already store. Producers keep writing Postgres, MongoDB, Redis, Scylla, S3, or files. Diavasi reads that data in the order you declare, hands batches to your workers, and remembers a logical cursor in its own store. Delivery is at-least-once: when a batch is in doubt, Diavasi replays it.
@@ -18,6 +22,10 @@ connection + query + ordering contract + consumer group
 ```
 
 The control plane is HTTP. The `diavasi` executable hosts it (`diavasi serve`) and talks to it (`diavasi group`, `diavasi status`, `diavasi tui`). The data plane is a TLS gRPC stream, `DataPlane.Consume`. The server owns the cursor. A client acks by `batch_id` and stores nothing.
+
+
+<img width="800" alt="diavasi_high_level_architecture" src="https://github.com/user-attachments/assets/672ea054-abf9-4415-81a7-ead11bb6d7c1" />
+
 
 ## Why
 
