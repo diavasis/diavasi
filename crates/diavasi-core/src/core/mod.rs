@@ -24,7 +24,7 @@ mod ids;
 mod inflight;
 mod lifecycle;
 mod ordering;
-pub mod reconcile;
+mod reconcile;
 mod record;
 mod source;
 
@@ -41,14 +41,21 @@ pub use contract::{
 pub use error::{CoreError, CoreResult};
 pub use group::{
     AckOutcome, GroupConfig, GroupEngine, GroupSnapshot, MAX_BATCH_BYTES, NackOutcome,
+    RenewOutcome, TickOutcome,
 };
 pub use ids::{BatchId, ConsumerId, GroupId};
 pub use inflight::{Assignment, InFlightTracker};
 pub use lifecycle::GroupLifecycle;
 pub use ordering::{LogicalCursor, OrderingAtom, OrderingValue};
 pub use reconcile::{
-    IdentityLedgerEntry, IdentityLedgerState, QuarantineEntry, QuarantineReason, ReconcileEpoch,
-    ReconcilePolicy, identity_key, lookback_window, parse_identity_key, retry_delay_ms,
+    AttemptNote, AttemptOutcome, IdentityLedgerEntry, IdentityLedgerState, LateBand, OnQuota,
+    QuarantineEntry, QuarantineReason, ReconcileDomain, ReconcileEpoch, ReconcilePolicy,
+    ReconcilePrepare, RedriveAuditEntry, RedrivePending, identity_key, identity_row_key,
+    is_safe_nack_reason, lookback_for, lookback_window, ordering_distance, parse_identity_key,
+    parse_identity_row_key, retry_delay_ms,
 };
 pub use record::{Batch, Record};
-pub use source::{ReconcileScanPage, RecordSource, SourceError, SyntheticSource};
+pub use source::{
+    BandCount, ExactMissKind, ExactPage, ReconcileScanPage, RecordSource, SourceError,
+    SyntheticSource,
+};

@@ -103,7 +103,20 @@ pub fn record_batch(batch: pb::RecordBatch) -> Envelope {
     }
 }
 
-/// Ack `batch_id` (legacy: `attempt_id` 0 means no fencing).
+/// Ack `batch_id`. `attempt_id` is 0, which means no fencing: a v0.13 client
+/// that omits the field still completes the current lease. Since server 0.15.0.
+///
+/// ```
+/// use diavasi::dataplane::ack;
+/// let frame = ack(7);
+/// match frame.body.unwrap() {
+///     diavasi::dataplane::pb::envelope::Body::Ack(ack) => {
+///         assert_eq!(ack.batch_id, 7);
+///         assert_eq!(ack.attempt_id, 0);
+///     }
+///     other => panic!("{other:?}"),
+/// }
+/// ```
 pub fn ack(batch_id: u64) -> Envelope {
     Envelope {
         version: PROTOCOL_VERSION,
@@ -114,7 +127,9 @@ pub fn ack(batch_id: u64) -> Envelope {
     }
 }
 
-/// Nack `batch_id` for requeue (legacy: `attempt_id` 0 means no fencing).
+/// Nack `batch_id` for requeue. `attempt_id` 0 means no fencing. `reason` is
+/// empty. A non-empty reason must be at most 64 bytes of `[a-z0-9_.-]`.
+/// Since server 0.15.0.
 pub fn nack(batch_id: u64) -> Envelope {
     Envelope {
         version: PROTOCOL_VERSION,
@@ -123,11 +138,53 @@ pub fn nack(batch_id: u64) -> Envelope {
             attempt_id: 0,
             poison: false,
             reason: String::new(),
+            class: pb::NackClass::Unspecified as i32,
+            retry_after_ms: 0,
         })),
     }
 }
 
-/// Poison nack toward quarantine.
+/// Ask the server to wait `retry_after_ms` before redelivering `batch_id`.
+pub fn nack_retry_after(batch_id: u64, attempt_id: u64, retry_after_ms: u64) -> Envelope {
+    Envelope {
+        version: PROTOCOL_VERSION,
+        body: Some(Body::Nack(pb::Nack {
+            batch_id,
+            attempt_id,
+            poison: false,
+            reason: String::new(),
+            class: pb::NackClass::RetryAfter as i32,
+            retry_after_ms,
+        })),
+    }
+}
+
+/// Extend the soft lease on `batch_id`. A mismatched `attempt_id` does not extend it.
+pub fn renew(batch_id: u64, attempt_id: u64) -> Envelope {
+    Envelope {
+        version: PROTOCOL_VERSION,
+        body: Some(Body::Renew(pb::Renew {
+            batch_id,
+            attempt_id,
+        })),
+    }
+}
+
+/// Poison nack toward quarantine. `reason` must be at most 64 bytes of
+/// `[a-z0-9_.-]`, or empty. Since server 0.15.0.
+///
+/// ```
+/// use diavasi::dataplane::nack_poison;
+/// let frame = nack_poison(4, 9, "poison");
+/// match frame.body.unwrap() {
+///     diavasi::dataplane::pb::envelope::Body::Nack(nack) => {
+///         assert!(nack.poison);
+///         assert_eq!(nack.attempt_id, 9);
+///         assert_eq!(nack.reason, "poison");
+///     }
+///     other => panic!("{other:?}"),
+/// }
+/// ```
 pub fn nack_poison(batch_id: u64, attempt_id: u64, reason: impl Into<String>) -> Envelope {
     Envelope {
         version: PROTOCOL_VERSION,
@@ -136,6 +193,8 @@ pub fn nack_poison(batch_id: u64, attempt_id: u64, reason: impl Into<String>) ->
             attempt_id,
             poison: true,
             reason: reason.into(),
+            class: pb::NackClass::Poison as i32,
+            retry_after_ms: 0,
         })),
     }
 }

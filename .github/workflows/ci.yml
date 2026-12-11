@@ -99,11 +99,31 @@ jobs:
           --health-timeout 20s
           --health-start-period 60s
           --health-retries 12
+      minio:
+        image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+        # The image entrypoint is `minio` with no default command. Without
+        # `server` it prints help and exits. uid 65532 cannot write a root-owned /data.
+        command: server /data
+        env:
+          MINIO_ROOT_USER: diavasi
+          MINIO_ROOT_PASSWORD: diavasi-secret
+        ports:
+          - 9000:9000
+        options: >-
+          --tmpfs /data:uid=65532,gid=65532
+          --health-cmd "bash -c 'echo >/dev/tcp/127.0.0.1/9000'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
     env:
       DATABASE_URL: postgres://diavasi:diavasi@localhost:5432/diavasi
       MONGODB_URL: mongodb://127.0.0.1:27017
       REDIS_URL: redis://127.0.0.1:6379
       SCYLLA_URL: 127.0.0.1:9042
+      MINIO_ENDPOINT: http://127.0.0.1:9000
+      MINIO_ACCESS_KEY: diavasi
+      MINIO_SECRET_KEY: diavasi-secret
+      MINIO_BUCKET: diavasi
       DIAVASI_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
@@ -112,12 +132,26 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
+      - name: create minio bucket
+        run: |
+          docker run --rm --network host \
+            -e MC_HOST_local=http://diavasi:diavasi-secret@127.0.0.1:9000 \
+            --entrypoint mc \
+            pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9 \
+            mb --ignore-existing local/diavasi
       - name: test
         run: cargo test --all --all-features
       - name: stage 7 smoke
         run: >
           cargo run -p diavasi-bench --bin diavasi-e2e-bench --
           --smoke --output /tmp/stage-07-smoke.jsonl
+      - name: stage 15 tutorial
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          ./scripts/stage-15-tutorial.sh
+      - name: stage 16 tutorial
+        run: ./scripts/stage-16-tutorial.sh
 
   coverage:
     runs-on: ubuntu-latest
@@ -167,11 +201,29 @@ jobs:
           --health-timeout 20s
           --health-start-period 60s
           --health-retries 12
+      minio:
+        image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+        command: server /data
+        env:
+          MINIO_ROOT_USER: diavasi
+          MINIO_ROOT_PASSWORD: diavasi-secret
+        ports:
+          - 9000:9000
+        options: >-
+          --tmpfs /data:uid=65532,gid=65532
+          --health-cmd "bash -c 'echo >/dev/tcp/127.0.0.1/9000'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
     env:
       DATABASE_URL: postgres://diavasi:diavasi@localhost:5432/diavasi
       MONGODB_URL: mongodb://127.0.0.1:27017
       REDIS_URL: redis://127.0.0.1:6379
       SCYLLA_URL: 127.0.0.1:9042
+      MINIO_ENDPOINT: http://127.0.0.1:9000
+      MINIO_ACCESS_KEY: diavasi
+      MINIO_SECRET_KEY: diavasi-secret
+      MINIO_BUCKET: diavasi
       DIAVASI_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
@@ -185,18 +237,27 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      - name: create minio bucket
+        run: |
+          docker run --rm --network host \
+            -e MC_HOST_local=http://diavasi:diavasi-secret@127.0.0.1:9000 \
+            --entrypoint mc \
+            pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9 \
+            mb --ignore-existing local/diavasi
       - name: Generate lcov
         # Match local check.sh: instrument the workspace, drop the e2e/transport
-        # harnesses from the report, and exercise adapters against Compose DBs.
+        # /object bench harnesses from the report, and exercise adapters against
+        # Compose DBs. object_bench is 0% when unused and pulls TOTAL down.
         run: >
           cargo llvm-cov --workspace --all-features
           --exclude-from-report diavasi-bench
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench'
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench'
           --lcov --output-path lcov.info
       - name: Coverage summary
         run: >
           cargo llvm-cov report --summary-only
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench'
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench'
+          --fail-under-lines 80
       - name: Upload lcov artifact
         uses: actions/upload-artifact@v4
         with:

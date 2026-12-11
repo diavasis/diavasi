@@ -22,7 +22,7 @@ Delivery stays at-least-once. Unacked rows are read again after a crash. The dat
 
 See [ADR 0014](../adr/0014-consumption-contracts.md) and [ADR 0015](../adr/0015-reconciliation-and-recovery.md). Default create is `best_effort` with `operator_asserted` provenance. `monotonic` requires catalog uniqueness and forbids `acknowledge_unsafe`. `sealed` needs an explicit finite boundary (`sealed_max_key` / `sealed_snapshot_id` or `source_boundary`).
 
-`reconciled` is offered when the catalog proves a unique `order_by` prefix. Lookback is a **key-domain** window behind the discovery frontier (`lookback_keys`), not a wall-clock SLA. Rows that become visible outside that window are counted as `late_beyond_window` and are not silently discovered. Updates/deletes are evidence-only (`source_missing`); v0.15 rediscovers immutable inserts.
+`reconciled` is offered when the catalog proves a unique `order_by` prefix of a single integer or `timestamptz` column. Integer keys use `lookback_keys`. A `timestamptz` key requires `lookback_ms` and the window is that many milliseconds, stored as microseconds. Composite keys, `text`, `bytea`, and `uuid` are rejected. A row that commits behind the window is not delivered. After the window moves, the band it left is counted and recounted for `late_watch_epochs`. A higher recount increments `late_beyond_window`. Deletes in that band can hide inserts. v0.15 rediscovers immutable inserts inside the window. A deleted row is not recorded as missing.
 
 ## Limitation
 

@@ -357,6 +357,8 @@ mod tests {
             },
             source_spec: serde_json::json!({}),
             secret: secret.as_bytes().to_vec(),
+            group_id: String::new(),
+            metrics: None,
         })
     }
 

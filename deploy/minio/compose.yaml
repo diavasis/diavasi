@@ -1,0 +1,54 @@
+# TLS MinIO sample. /data is a tmpfs: the bucket is empty after `compose down`.
+# Generate deploy/minio/certs/public.crt and private.key before `up`.
+# The stage-16 tutorial does not start this file. It runs the same image itself.
+#
+# uid 1000 can read the certificate mount and serve HTTPS on this image.
+services:
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+    user: "1000:1000"
+    command:
+      - server
+      - /data
+      - --certs-dir
+      - /minio-home/.minio/certs
+      - --console-address
+      - ":9001"
+    environment:
+      MINIO_ROOT_USER: diavasi
+      MINIO_ROOT_PASSWORD: diavasi-secret
+      HOME: /minio-home
+    ports:
+      - "127.0.0.1:9443:9000"
+    volumes:
+      - ./certs:/minio-home/.minio/certs:ro
+    tmpfs:
+      - /data:uid=1000,gid=1000
+      - /tmp:uid=1000,gid=1000
+
+  minio-init:
+    image: pgsty/mc@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9
+    depends_on:
+      - minio
+    environment:
+      MC_HOST_local: https://diavasi:diavasi-secret@minio:9000
+    volumes:
+      - ./docs-policy.json:/policy.json:ro
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        ok=0
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+          if mc --insecure ready local; then
+            ok=1
+            break
+          fi
+          sleep 1
+        done
+        test "$$ok" = 1
+        mc --insecure mb --ignore-existing local/diavasi
+        mc --insecure admin user add local docsreader docs-reader-secret || true
+        mc --insecure admin policy create local docs-read /policy.json
+        mc --insecure admin policy attach local docs-read --user docsreader
+    restart: "no"

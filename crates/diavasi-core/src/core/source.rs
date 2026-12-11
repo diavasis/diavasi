@@ -86,7 +86,31 @@ impl SyntheticSource {
 
 /// Failure while reading an external source. The kind decides what the
 /// supervisor does next.
+///
+/// `Transient` and `Throttled` restart the group. `Contract`, `Missing`, and
+/// `VersionMismatch` stop it: the runtime does not substitute a newer object
+/// for one that disappeared or failed its validator.
+///
+/// ```
+/// use diavasi::core::SourceError;
+/// let missing = SourceError::Missing("gone".into());
+/// assert!(missing.stops_the_group());
+/// assert!(!missing.is_transient());
+/// let mismatch = SourceError::VersionMismatch("etag".into());
+/// assert!(mismatch.stops_the_group());
+/// assert!(!mismatch.is_transient());
+/// let slow = SourceError::Throttled("slow".into());
+/// assert!(!slow.stops_the_group());
+/// assert!(slow.is_transient());
+/// let down = SourceError::Transient("down".into());
+/// assert!(!down.stops_the_group());
+/// assert!(down.is_transient());
+/// let bad = SourceError::Contract("bad".into());
+/// assert!(bad.stops_the_group());
+/// assert!(!bad.is_transient());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SourceError {
     /// The source could not be reached or did not answer: a dropped
     /// connection, a timeout, a server that is down. The group restarts with
@@ -99,23 +123,82 @@ pub enum SourceError {
     /// so the group stops until an operator fixes the source or the spec.
     #[error("{0}")]
     Contract(String),
+    /// The named object or file is gone. The group stops rather than reading
+    /// a different version.
+    #[error("{0}")]
+    Missing(String),
+    /// A conditional validator (ETag, version id, or digest) failed. The
+    /// group stops rather than accepting newer bytes.
+    #[error("{0}")]
+    VersionMismatch(String),
+    /// The source asked the reader to slow down. Retried like [`Self::Transient`].
+    #[error("{0}")]
+    Throttled(String),
 }
 
 impl SourceError {
     /// The error text without its kind.
     pub fn message(&self) -> &str {
         match self {
-            Self::Transient(message) | Self::Contract(message) => message,
+            Self::Transient(message)
+            | Self::Contract(message)
+            | Self::Missing(message)
+            | Self::VersionMismatch(message)
+            | Self::Throttled(message) => message,
         }
     }
 
-    /// True for [`SourceError::Transient`].
+    /// True when the supervisor should restart the group.
+    ///
+    /// [`SourceError::Transient`] and [`SourceError::Throttled`] are retryable.
+    /// A missing object or a failed validator is not.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient(_))
+        matches!(self, Self::Transient(_) | Self::Throttled(_))
+    }
+
+    /// True when restarting would repeat the same failure.
+    pub fn stops_the_group(&self) -> bool {
+        matches!(
+            self,
+            Self::Contract(_) | Self::Missing(_) | Self::VersionMismatch(_)
+        )
+    }
+}
+
+/// Why an exact fetch did not return a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactMissKind {
+    /// The source has no object for this identity.
+    SourceMissing,
+    /// The object is there, but not at the pinned version or ETag.
+    VersionMismatch,
+}
+
+/// Records an exact fetch found, plus identities it refused to inject.
+#[derive(Clone, Debug, Default)]
+pub struct ExactPage {
+    /// Identities the source could load.
+    pub records: Vec<Record>,
+    /// Identities the source refused, with the reason.
+    pub misses: Vec<(OrderingValue, ExactMissKind)>,
+}
+
+impl ExactPage {
+    /// A page of records and no misses.
+    pub fn records(records: Vec<Record>) -> Self {
+        Self {
+            records,
+            misses: Vec::new(),
+        }
     }
 }
 
 /// One page from a reconcile lookback scan.
+///
+/// A mid-window page has `window_complete: false` and `continuation: Some(last_key)`.
+/// The next call passes that continuation and resumes after it. The last page
+/// has `window_complete: true` and `continuation: None`. `below_window_hint`
+/// is not the late signal; late rows are a positive change in `band_counts`.
 #[derive(Debug, Clone, Default)]
 pub struct ReconcileScanPage {
     /// Records observed in the window (payload included when scheduling delivery).
@@ -124,18 +207,186 @@ pub struct ReconcileScanPage {
     pub continuation: LogicalCursor,
     /// True when this page finished the configured window.
     pub window_complete: bool,
-    /// Bounded hint of source rows strictly below `window_lo` (not discovered).
-    /// Set when `window_complete`; adapters may cap the probe (e.g. 1000).
+    /// Unused for late detection. Adapters set this to 0.
+    ///
+    /// A row that commits behind the window is counted by a later recount of
+    /// [`Self::band_counts`], not by this hint.
     pub below_window_hint: u64,
+    /// Recounts of fixed bands `[lo, hi)`.
+    pub band_counts: Vec<BandCount>,
+}
+
+/// One recount of a fixed key band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandCount {
+    /// Inclusive low key.
+    pub lo: OrderingValue,
+    /// Exclusive high key.
+    pub hi: OrderingValue,
+    /// Rows in `[lo, hi)`.
+    pub count: u64,
 }
 
 /// An ordered source a group reads. Adapters implement it; the runtime calls
 /// it from one task at a time.
 ///
 /// `fetch_after` returns up to `limit` records strictly after `cursor`, in
-/// increasing [`OrderingValue`] order. Return [`SourceError::Transient`] when
-/// the source could not be reached, and [`SourceError::Contract`] when the
-/// data is wrong.
+/// increasing [`OrderingValue`] order. `cursor == None` starts at the first
+/// record. An empty `Ok` vector means the source has nothing further, and
+/// the group can drain. Return [`SourceError::Transient`] when the source
+/// could not be reached; the runtime retries it with backoff. Return
+/// [`SourceError::Contract`] when the data is wrong; the runtime stops the
+/// group.
+///
+/// `reconcile_scan` reads the inclusive window `[window_lo, window_hi]`.
+/// `continuation == None` starts at `window_lo`. A later page passes the
+/// previous page's `continuation` and resumes after that key. `limit == 0`
+/// returns no records. The default method returns [`SourceError::Contract`].
+/// `fetch_exact` loads named keys, including ones outside the window. Its
+/// default is also [`SourceError::Contract`].
+///
+/// ```
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// use bytes::Bytes;
+/// use diavasi::core::{ExactPage, OrderingValue, Record, RecordSource, SourceError};
+/// use futures::future::BoxFuture;
+///
+/// struct VecSource { rows: Vec<Record> }
+///
+/// impl RecordSource for VecSource {
+///     fn fetch_after<'a>(
+///         &'a mut self,
+///         cursor: &'a Option<OrderingValue>,
+///         limit: usize,
+///     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+///         let start = match cursor {
+///             None => 0,
+///             Some(cursor) => self
+///                 .rows
+///                 .iter()
+///                 .position(|row| &row.ordering > cursor)
+///                 .unwrap_or(self.rows.len()),
+///         };
+///         let end = (start + limit).min(self.rows.len());
+///         let page = self.rows[start..end].to_vec();
+///         Box::pin(async move { Ok(page) })
+///     }
+///
+///     fn reconcile_scan<'a>(
+///         &'a mut self,
+///         window_lo: &'a Option<OrderingValue>,
+///         window_hi: &'a Option<OrderingValue>,
+///         continuation: &'a Option<OrderingValue>,
+///         limit: usize,
+///     ) -> BoxFuture<'a, Result<diavasi::core::ReconcileScanPage, SourceError>> {
+///         let rows: Vec<Record> = self
+///             .rows
+///             .iter()
+///             .filter(|row| {
+///                 window_lo.as_ref().is_none_or(|lo| &row.ordering >= lo)
+///                     && window_hi.as_ref().is_none_or(|hi| &row.ordering <= hi)
+///                     && continuation.as_ref().is_none_or(|after| &row.ordering > after)
+///             })
+///             .take(limit)
+///             .cloned()
+///             .collect();
+///         let more = rows.last().is_some_and(|last| {
+///             self.rows.iter().any(|row| {
+///                 &row.ordering > &last.ordering
+///                     && window_hi.as_ref().is_none_or(|hi| &row.ordering <= hi)
+///             })
+///         });
+///         let continuation = if more {
+///             rows.last().map(|row| row.ordering.clone())
+///         } else {
+///             None
+///         };
+///         let window_complete = !more;
+///         Box::pin(async move {
+///             Ok(diavasi::core::ReconcileScanPage {
+///                 records: rows,
+///                 continuation,
+///                 window_complete,
+///                 below_window_hint: 0,
+///                 band_counts: Vec::new(),
+///             })
+///         })
+///     }
+///
+///     fn fetch_exact<'a>(
+///         &'a mut self,
+///         keys: &'a [OrderingValue],
+///     ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
+///         let records = keys
+///             .iter()
+///             .filter_map(|key| self.rows.iter().find(|row| &row.ordering == key).cloned())
+///             .collect();
+///         Box::pin(async move { Ok(ExactPage::records(records)) })
+///     }
+/// }
+///
+/// let row = |id| Record {
+///     ordering: OrderingValue::single_u64(id),
+///     payload: Bytes::from_static(b"x"),
+/// };
+/// let mut source = VecSource { rows: vec![row(1), row(2), row(3)] };
+/// let first = source.fetch_after(&None, 10).await.unwrap();
+/// assert_eq!(first.len(), 3);
+/// let done = source
+///     .fetch_after(&Some(OrderingValue::single_u64(3)), 10)
+///     .await
+///     .unwrap();
+/// assert!(done.is_empty());
+///
+/// let page = source
+///     .reconcile_scan(
+///         &Some(OrderingValue::single_u64(1)),
+///         &Some(OrderingValue::single_u64(3)),
+///         &None,
+///         2,
+///     )
+///     .await
+///     .unwrap();
+/// assert_eq!(page.records.len(), 2);
+/// assert!(!page.window_complete);
+/// assert!(page.continuation.is_some());
+/// let last = source
+///     .reconcile_scan(
+///         &Some(OrderingValue::single_u64(1)),
+///         &Some(OrderingValue::single_u64(3)),
+///         &page.continuation,
+///         2,
+///     )
+///     .await
+///     .unwrap();
+/// assert!(last.window_complete);
+/// assert_eq!(last.records.len(), 1);
+///
+/// let exact = source
+///     .fetch_exact(&[OrderingValue::single_u64(2)])
+///     .await
+///     .unwrap();
+/// assert_eq!(exact.records.len(), 1);
+///
+/// struct ForwardOnly;
+/// impl RecordSource for ForwardOnly {
+///     fn fetch_after<'a>(
+///         &'a mut self,
+///         _cursor: &'a Option<OrderingValue>,
+///         _limit: usize,
+///     ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+///         Box::pin(async { Err(SourceError::Transient("down".into())) })
+///     }
+/// }
+/// let err = ForwardOnly.fetch_after(&None, 1).await.unwrap_err();
+/// assert!(matches!(err, SourceError::Transient(_)));
+/// let err = ForwardOnly
+///     .reconcile_scan(&None, &None, &None, 1)
+///     .await
+///     .unwrap_err();
+/// assert!(matches!(err, SourceError::Contract(_)));
+/// # });
+/// ```
 pub trait RecordSource: Send {
     /// Up to `limit` records strictly after `cursor`, in order.
     fn fetch_after<'a>(
@@ -159,6 +410,36 @@ pub trait RecordSource: Send {
             Err(SourceError::Contract(
                 "reconcile_scan is not supported by this source".into(),
             ))
+        })
+    }
+
+    /// Load records for these identities, including keys outside the lookback window.
+    /// Default: the source does not support exact fetch.
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
+        let _ = keys;
+        Box::pin(async {
+            Err(SourceError::Contract(
+                "fetch_exact is not supported by this source".into(),
+            ))
+        })
+    }
+
+    /// Count rows in each half-open band. Empty input returns an empty vec.
+    fn count_bands<'a>(
+        &'a mut self,
+        bands: &'a [(OrderingValue, OrderingValue)],
+    ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
+        Box::pin(async move {
+            if bands.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err(SourceError::Contract(
+                    "count_bands is not supported by this source".into(),
+                ))
+            }
         })
     }
 }
@@ -215,19 +496,57 @@ impl RecordSource for SyntheticSource {
         let next = if finished { None } else { last };
         let window_complete = finished || next.is_none();
         // Synthetic ids are 1..=total; count how many exist strictly below lo.
-        let below_window_hint = if window_complete {
-            lo.saturating_sub(1).min(1_000)
-        } else {
-            0
-        };
         Box::pin(async move {
             Ok(ReconcileScanPage {
                 records,
                 continuation: next,
                 window_complete,
-                below_window_hint,
+                below_window_hint: 0,
+                band_counts: Vec::new(),
             })
         })
+    }
+
+    fn count_bands<'a>(
+        &'a mut self,
+        bands: &'a [(OrderingValue, OrderingValue)],
+    ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
+        let mut counts = Vec::with_capacity(bands.len());
+        for (lo, hi) in bands {
+            let lo_id = match lo.atoms() {
+                [super::ordering::OrderingAtom::U64(id)] => *id,
+                _ => 0,
+            };
+            let hi_id = match hi.atoms() {
+                [super::ordering::OrderingAtom::U64(id)] => *id,
+                _ => 0,
+            };
+            let mut n = 0u64;
+            let mut id = lo_id;
+            while id < hi_id {
+                if (1..=self.total_records).contains(&id) {
+                    n += 1;
+                }
+                id += 1;
+            }
+            counts.push(n);
+        }
+        Box::pin(async move { Ok(counts) })
+    }
+
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<ExactPage, SourceError>> {
+        let mut records = Vec::new();
+        for key in keys {
+            if let [super::ordering::OrderingAtom::U64(id)] = key.atoms() {
+                if let Some(record) = self.record_at(*id) {
+                    records.push(record);
+                }
+            }
+        }
+        Box::pin(async move { Ok(ExactPage::records(records)) })
     }
 }
 
@@ -267,10 +586,20 @@ mod tests {
     fn source_error_helpers_and_record_source_impl() {
         let transient = SourceError::Transient("down".into());
         assert!(transient.is_transient());
+        assert!(!transient.stops_the_group());
         assert_eq!(transient.message(), "down");
         let contract = SourceError::Contract("bad".into());
         assert!(!contract.is_transient());
+        assert!(contract.stops_the_group());
         assert_eq!(contract.message(), "bad");
+        let missing = SourceError::Missing("gone".into());
+        assert!(missing.stops_the_group());
+        assert!(!missing.is_transient());
+        let mismatch = SourceError::VersionMismatch("etag".into());
+        assert!(mismatch.stops_the_group());
+        let throttled = SourceError::Throttled("slowdown".into());
+        assert!(throttled.is_transient());
+        assert!(!throttled.stops_the_group());
 
         let mut src = SyntheticSource::new(2, 1);
         let page = block_on(RecordSource::fetch_after(&mut src, &None, 10)).unwrap();

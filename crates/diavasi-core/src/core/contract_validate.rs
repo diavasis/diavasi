@@ -1,8 +1,8 @@
 //! Validate requested consumption modes against adapter capabilities.
 
 use crate::core::{
-    ConsumptionMode, FingerprintInput, GuaranteeProvenance, ReconcilePolicy, RunMeta,
-    SourceBoundary, SourceCapabilities, run_fingerprint,
+    ConsumptionMode, FingerprintInput, GuaranteeProvenance, ReconcileDomain, ReconcilePolicy,
+    RunMeta, SourceBoundary, SourceCapabilities, run_fingerprint,
 };
 
 /// Result of validating a create/open contract request.
@@ -31,7 +31,8 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
             best_effort: true,
             monotonic: true,
             sealed: true,
-            // Sealed synthetic can full-rescan within 1..=total.
+            // Synthetic uses the same integer lookback as Postgres. It is a test
+            // source: its rows are not late, so a rescan does not prove lateness.
             reconciled: true,
         },
         "postgres" => {
@@ -81,6 +82,31 @@ pub fn capabilities_for(kind: &str, source_spec: Option<&serde_json::Value>) -> 
     }
 }
 
+/// Why a mode is believed for this kind. Object and file monotonic groups are
+/// [`GuaranteeProvenance::OperatorAsserted`]: listing order is not proof of
+/// arrival order.
+pub fn provenance_for(
+    kind: &str,
+    mode: ConsumptionMode,
+    connection_id: Option<&str>,
+) -> GuaranteeProvenance {
+    match mode {
+        ConsumptionMode::BestEffort if kind != "synthetic" && connection_id.is_some() => {
+            GuaranteeProvenance::OperatorAsserted
+        }
+        ConsumptionMode::BestEffort => GuaranteeProvenance::AdapterSupported,
+        ConsumptionMode::Monotonic | ConsumptionMode::Sealed if matches!(kind, "s3" | "file") => {
+            // Create only checks that the manifest or bucket answers. A sealed
+            // manifest can still contain entries with no version, and that is
+            // not known until the first fetch, so the seal is the operator's claim.
+            GuaranteeProvenance::OperatorAsserted
+        }
+        ConsumptionMode::Monotonic | ConsumptionMode::Sealed | ConsumptionMode::Reconciled => {
+            GuaranteeProvenance::RuntimeValidated
+        }
+    }
+}
+
 /// Resolve boundary from request fields.
 ///
 /// Synthetic `total_records` becomes a finite boundary only when the operator
@@ -95,12 +121,36 @@ pub fn resolve_boundary(
     source_spec: Option<&serde_json::Value>,
 ) -> Result<SourceBoundary, ContractValidationError> {
     if let Some(b) = boundary {
+        if let SourceBoundary::Snapshot { snapshot_id } = b {
+            if let Some(sha) = source_spec
+                .and_then(|spec| spec.pointer("/manifest/sha256"))
+                .and_then(|value| value.as_str())
+            {
+                if !sha.is_empty() && snapshot_id != sha {
+                    return Err(ContractValidationError(
+                        "source_boundary snapshot_id must match manifest.sha256".into(),
+                    ));
+                }
+            }
+        }
         return Ok(b.clone());
     }
     if kind == "synthetic" && total_records > 0 && mode == ConsumptionMode::Sealed {
         return Ok(SourceBoundary::SyntheticTotal { total_records });
     }
     if let Some(spec) = source_spec {
+        if mode == ConsumptionMode::Sealed {
+            if let Some(sha) = spec
+                .pointer("/manifest/sha256")
+                .and_then(|value| value.as_str())
+            {
+                if !sha.is_empty() {
+                    return Ok(SourceBoundary::Snapshot {
+                        snapshot_id: sha.to_string(),
+                    });
+                }
+            }
+        }
         if let Some(id) = spec.get("sealed_snapshot_id").and_then(|v| v.as_str()) {
             if !id.is_empty() {
                 return Ok(SourceBoundary::Snapshot {
@@ -117,40 +167,78 @@ pub fn resolve_boundary(
     Ok(SourceBoundary::None)
 }
 
-/// Parse reconcile policy from create JSON (optional object `reconcile`).
+/// The request policy, or the default. `source_spec.reconcile` is not read.
 pub fn parse_reconcile_policy(
-    source_spec: Option<&serde_json::Value>,
+    _source_spec: Option<&serde_json::Value>,
     explicit: Option<&ReconcilePolicy>,
 ) -> ReconcilePolicy {
-    if let Some(p) = explicit {
-        return p.clone();
-    }
-    let mut policy = ReconcilePolicy::default();
-    let Some(spec) = source_spec.and_then(|s| s.get("reconcile")) else {
-        return policy;
-    };
-    if let Some(n) = spec.get("lookback_keys").and_then(|v| v.as_u64()) {
-        policy.lookback_keys = n.max(1);
-    }
-    if let Some(n) = spec.get("scan_interval_ms").and_then(|v| v.as_u64()) {
-        policy.scan_interval_ms = n.max(100);
-    }
-    if let Some(n) = spec.get("ledger_quota").and_then(|v| v.as_u64()) {
-        policy.ledger_quota = n.max(1);
-    }
-    if let Some(n) = spec.get("max_delivery_attempts").and_then(|v| v.as_u64()) {
-        policy.max_delivery_attempts = n.clamp(1, 10_000) as u32;
-    }
-    if let Some(n) = spec.get("retry_backoff_ms").and_then(|v| v.as_u64()) {
-        policy.retry_backoff_ms = n.max(1);
-    }
-    if let Some(n) = spec.get("retry_backoff_max_ms").and_then(|v| v.as_u64()) {
-        policy.retry_backoff_max_ms = n.max(policy.retry_backoff_ms);
-    }
-    policy
+    explicit.cloned().unwrap_or_default()
 }
 
-/// Validate mode + boundary for create.
+/// Classify `order_by` for reconciled mode.
+///
+/// One integer column or a synthetic source is [`ReconcileDomain::IntegerKey`].
+/// One `timestamptz` column is [`ReconcileDomain::TimestampMicros`]. Composite
+/// keys, `text`, `bytea`, and `uuid` are rejected with the column and type.
+pub fn classify_reconcile_domain(
+    kind: &str,
+    source_spec: Option<&serde_json::Value>,
+) -> Result<ReconcileDomain, ContractValidationError> {
+    if kind == "synthetic" {
+        return Ok(ReconcileDomain::IntegerKey);
+    }
+    if matches!(kind, "s3" | "file") {
+        let mode = source_spec
+            .and_then(|spec| spec.get("mode"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        return match mode {
+            "relist" | "rewalk" => Ok(ReconcileDomain::Snapshot),
+            "inventory" => Err(ContractValidationError(
+                "inventory mode is deferred; AWS Inventory reports are untested".into(),
+            )),
+            _ => Err(ContractValidationError(format!(
+                "reconciled mode for kind {kind} requires source_spec.mode of relist or rewalk"
+            ))),
+        };
+    }
+    let cols = source_spec
+        .and_then(|spec| spec.get("order_by"))
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| {
+            ContractValidationError("reconciled mode requires a single order_by column".into())
+        })?;
+    if cols.len() != 1 {
+        let names = cols.iter().map(column_name).collect::<Vec<_>>().join(", ");
+        return Err(ContractValidationError(format!(
+            "reconciled mode does not support composite key ({names})"
+        )));
+    }
+    let name = column_name(&cols[0]);
+    let ty = cols[0]
+        .get("type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    match ty {
+        "int2" | "int4" | "int8" => Ok(ReconcileDomain::IntegerKey),
+        "timestamptz" => Ok(ReconcileDomain::TimestampMicros),
+        _ => Err(ContractValidationError(format!(
+            "reconciled mode does not support column {name} of type {ty}"
+        ))),
+    }
+}
+
+fn column_name(value: &serde_json::Value) -> String {
+    value
+        .get("column")
+        .or_else(|| value.get("field"))
+        .or_else(|| value.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("order_by")
+        .to_string()
+}
+
+/// Validate mode + boundary for create, using [`capabilities_for`].
 pub fn validate_contract(
     kind: &str,
     connection_id: Option<&str>,
@@ -160,8 +248,58 @@ pub fn validate_contract(
     group_id: &str,
     reconcile: Option<&ReconcilePolicy>,
 ) -> Result<ValidatedContract, ContractValidationError> {
-    let caps = capabilities_for(kind, source_spec);
+    validate_contract_with(
+        kind,
+        connection_id,
+        source_spec,
+        mode,
+        boundary,
+        group_id,
+        reconcile,
+        capabilities_for(kind, source_spec),
+    )
+}
+
+/// Validate mode + boundary against capabilities the caller already resolved.
+///
+/// Group create passes [`crate::runtime::SourceFactory::capabilities`]. Kinds
+/// with no factory keep [`capabilities_for`].
+#[allow(clippy::too_many_arguments)]
+pub fn validate_contract_with(
+    kind: &str,
+    connection_id: Option<&str>,
+    source_spec: Option<&serde_json::Value>,
+    mode: ConsumptionMode,
+    boundary: SourceBoundary,
+    group_id: &str,
+    reconcile: Option<&ReconcilePolicy>,
+    caps: SourceCapabilities,
+) -> Result<ValidatedContract, ContractValidationError> {
+    if matches!(kind, "s3" | "file")
+        && source_spec
+            .and_then(|spec| spec.get("mode"))
+            .and_then(|value| value.as_str())
+            == Some("inventory")
+    {
+        return Err(ContractValidationError(
+            "inventory mode is deferred; AWS Inventory reports are untested".into(),
+        ));
+    }
     if !caps.supports(mode) {
+        if matches!(kind, "s3" | "file") && mode == ConsumptionMode::Monotonic {
+            let directory = source_spec
+                .and_then(|spec| spec.get("bucket_type"))
+                .and_then(|value| value.as_str())
+                == Some("directory");
+            if directory {
+                return Err(ContractValidationError(
+                    "directory buckets do not support monotonic mode".into(),
+                ));
+            }
+            return Err(ContractValidationError(
+                "monotonic object and file groups require source_spec.ordering of producer_monotonic; listing order is not arrival order".into(),
+            ));
+        }
         return Err(ContractValidationError(format!(
             "consumption mode '{}' is not supported for kind '{kind}'",
             mode.as_str()
@@ -169,7 +307,7 @@ pub fn validate_contract(
     }
     if mode == ConsumptionMode::Sealed && !boundary.is_finite() {
         return Err(ContractValidationError(
-            "sealed mode requires a finite source boundary (synthetic total, sealed_max_key, or sealed_snapshot_id)".into(),
+            "sealed mode requires a finite source boundary (synthetic total, sealed_max_key, sealed_snapshot_id, or manifest.sha256)".into(),
         ));
     }
     let unsafe_ack = source_spec
@@ -187,21 +325,40 @@ pub fn validate_contract(
         ));
     }
 
+    if source_spec.and_then(|spec| spec.get("reconcile")).is_some() {
+        return Err(ContractValidationError(
+            "reconcile belongs on the group request, not source_spec".into(),
+        ));
+    }
+    if reconcile.is_some() && mode != ConsumptionMode::Reconciled {
+        return Err(ContractValidationError(
+            "reconcile requires consumption_mode=reconciled".into(),
+        ));
+    }
     let policy = if mode == ConsumptionMode::Reconciled {
-        Some(parse_reconcile_policy(source_spec, reconcile))
+        let mut policy = parse_reconcile_policy(source_spec, reconcile);
+        let domain = classify_reconcile_domain(kind, source_spec)?;
+        policy.domain = Some(domain);
+        if domain == ReconcileDomain::TimestampMicros {
+            let column = source_spec
+                .and_then(|spec| spec.get("order_by"))
+                .and_then(|value| value.as_array())
+                .and_then(|cols| cols.first())
+                .map(column_name)
+                .unwrap_or_else(|| "order_by".into());
+            if policy.lookback_ms.unwrap_or(0) == 0 {
+                return Err(ContractValidationError(format!(
+                    "lookback_ms is required for column {column} of type timestamptz"
+                )));
+            }
+        }
+        policy.validate().map_err(ContractValidationError)?;
+        Some(policy)
     } else {
         None
     };
 
-    let provenance = match mode {
-        ConsumptionMode::BestEffort if kind != "synthetic" && connection_id.is_some() => {
-            GuaranteeProvenance::OperatorAsserted
-        }
-        ConsumptionMode::BestEffort => GuaranteeProvenance::AdapterSupported,
-        ConsumptionMode::Monotonic | ConsumptionMode::Sealed | ConsumptionMode::Reconciled => {
-            GuaranteeProvenance::RuntimeValidated
-        }
-    };
+    let provenance = provenance_for(kind, mode, connection_id);
 
     let fingerprint = run_fingerprint(&FingerprintInput {
         kind,
@@ -247,8 +404,13 @@ pub fn assert_fingerprint_matches(
     }
     if let SourceBoundary::Snapshot { snapshot_id } = &run.boundary {
         let live = source_spec
-            .and_then(|s| s.get("sealed_snapshot_id"))
-            .and_then(|v| v.as_str());
+            .and_then(|spec| spec.get("sealed_snapshot_id"))
+            .and_then(|value| value.as_str())
+            .or_else(|| {
+                source_spec
+                    .and_then(|spec| spec.pointer("/manifest/sha256"))
+                    .and_then(|value| value.as_str())
+            });
         if live != Some(snapshot_id.as_str()) {
             return Err(ContractValidationError(format!(
                 "snapshot boundary '{snapshot_id}' no longer matches source_spec; refuse reopen under a different snapshot"
@@ -267,7 +429,9 @@ mod tests {
         let run = validate_contract(
             "postgres",
             Some("pg"),
-            Some(&serde_json::json!({"table": "t"})),
+            Some(
+                &serde_json::json!({"table": "t", "order_by": [{"column": "id", "type": "int8"}]}),
+            ),
             ConsumptionMode::Reconciled,
             SourceBoundary::None,
             "g",
@@ -310,6 +474,151 @@ mod tests {
     }
 
     #[test]
+    fn rejects_composite_text_and_timestamp_without_duration() {
+        let composite = serde_json::json!({
+            "order_by": [
+                {"column": "created_at", "type": "timestamptz"},
+                {"column": "id", "type": "int8"}
+            ]
+        });
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&composite),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("composite"), "{err}");
+        assert!(err.0.contains("created_at"), "{err}");
+
+        let text = serde_json::json!({"order_by": [{"column": "name", "type": "text"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&text),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("name"), "{err}");
+        assert!(err.0.contains("text"), "{err}");
+
+        let bytea = serde_json::json!({"order_by": [{"column": "key", "type": "bytea"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&bytea),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("bytea"), "{err}");
+
+        let ts = serde_json::json!({"order_by": [{"column": "created_at", "type": "timestamptz"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&ts),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("lookback_ms"), "{err}");
+        assert!(err.0.contains("created_at"), "{err}");
+
+        let ok = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&ts),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                lookback_ms: Some(5_000),
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.run.reconcile.unwrap().domain,
+            Some(ReconcileDomain::TimestampMicros)
+        );
+    }
+
+    #[test]
+    fn rejects_reconcile_on_the_wrong_mode_and_in_source_spec() {
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&serde_json::json!({"order_by": [{"column": "id", "type": "int8"}]})),
+            ConsumptionMode::BestEffort,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy::default()),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("consumption_mode=reconciled"), "{err}");
+
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&serde_json::json!({
+                "order_by": [{"column": "id", "type": "int8"}],
+                "reconcile": {"lookback_keys": 10}
+            })),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("source_spec"), "{err}");
+    }
+
+    #[test]
+    fn rejects_zero_quota_and_zero_lookback() {
+        let spec = serde_json::json!({"order_by": [{"column": "id", "type": "int8"}]});
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&spec),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                ledger_quota: 0,
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("ledger_quota"), "{err}");
+
+        let err = validate_contract(
+            "postgres",
+            Some("pg"),
+            Some(&spec),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            Some(&ReconcilePolicy {
+                lookback_keys: 0,
+                ..ReconcilePolicy::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("lookback_keys"), "{err}");
+    }
+
+    #[test]
     fn sealed_needs_boundary() {
         let err = validate_contract(
             "postgres",
@@ -322,5 +631,151 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.0.contains("finite"));
+    }
+
+    #[test]
+    fn existing_kinds_keep_their_capabilities() {
+        let full = SourceCapabilities {
+            best_effort: true,
+            monotonic: true,
+            sealed: true,
+            reconciled: true,
+        };
+        assert_eq!(capabilities_for("synthetic", None), full);
+        assert!(capabilities_for("postgres", None).reconciled);
+        assert!(!capabilities_for("mongodb", None).reconciled);
+        assert!(!capabilities_for("redis", None).monotonic);
+        assert!(capabilities_for("scylla", None).sealed);
+        assert!(capabilities_for("unknown", None).best_effort);
+        assert!(!capabilities_for("unknown", None).monotonic);
+        assert_eq!(
+            provenance_for("postgres", ConsumptionMode::Monotonic, Some("pg")),
+            GuaranteeProvenance::RuntimeValidated
+        );
+        assert_eq!(
+            provenance_for("postgres", ConsumptionMode::BestEffort, Some("pg")),
+            GuaranteeProvenance::OperatorAsserted
+        );
+    }
+
+    #[test]
+    fn object_modes_match_the_matrix_and_pin_the_digest() {
+        let directory = serde_json::json!({
+            "mode": "list",
+            "ordering": "producer_monotonic",
+            "bucket_type": "directory"
+        });
+        let err = validate_contract(
+            "s3",
+            Some("s3"),
+            Some(&directory),
+            ConsumptionMode::Monotonic,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("directory"));
+        let sha = "ab".repeat(32);
+        let manifest = serde_json::json!({
+            "mode": "manifest",
+            "manifest": {"sha256": sha}
+        });
+        let boundary =
+            resolve_boundary("s3", 0, ConsumptionMode::Sealed, None, Some(&manifest)).unwrap();
+        assert_eq!(
+            boundary,
+            SourceBoundary::Snapshot {
+                snapshot_id: sha.clone()
+            }
+        );
+        let other_sha = "cd".repeat(32);
+        let other = serde_json::json!({
+            "mode": "manifest",
+            "manifest": {"sha256": other_sha}
+        });
+        let sealed = SourceCapabilities {
+            best_effort: false,
+            monotonic: false,
+            sealed: true,
+            reconciled: false,
+        };
+        let a = validate_contract_with(
+            "s3",
+            Some("s3"),
+            Some(&manifest),
+            ConsumptionMode::Sealed,
+            boundary,
+            "g",
+            None,
+            sealed,
+        )
+        .unwrap();
+        let b = validate_contract_with(
+            "s3",
+            Some("s3"),
+            Some(&other),
+            ConsumptionMode::Sealed,
+            SourceBoundary::Snapshot {
+                snapshot_id: other_sha,
+            },
+            "g",
+            None,
+            sealed,
+        )
+        .unwrap();
+        assert_ne!(a.run.fingerprint, b.run.fingerprint);
+        assert_eq!(a.run.provenance, GuaranteeProvenance::OperatorAsserted);
+        let monotonic = validate_contract_with(
+            "file",
+            Some("files"),
+            Some(&serde_json::json!({"mode": "walk", "ordering": "producer_monotonic"})),
+            ConsumptionMode::Monotonic,
+            SourceBoundary::None,
+            "g",
+            None,
+            SourceCapabilities {
+                best_effort: true,
+                monotonic: true,
+                sealed: false,
+                reconciled: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            monotonic.run.provenance,
+            GuaranteeProvenance::OperatorAsserted
+        );
+        let relist = validate_contract_with(
+            "s3",
+            Some("s3"),
+            Some(&serde_json::json!({"mode": "relist", "bucket": "b"})),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+            SourceCapabilities {
+                best_effort: false,
+                monotonic: false,
+                sealed: false,
+                reconciled: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            relist.run.reconcile.unwrap().domain,
+            Some(ReconcileDomain::Snapshot)
+        );
+        let inventory = validate_contract(
+            "s3",
+            Some("s3"),
+            Some(&serde_json::json!({"mode": "inventory"})),
+            ConsumptionMode::Reconciled,
+            SourceBoundary::None,
+            "g",
+            None,
+        )
+        .unwrap_err();
+        assert!(inventory.0.contains("deferred"));
     }
 }

@@ -19,6 +19,7 @@ diavasi-adapter-mongodb = { workspace = true }
 diavasi-adapter-postgres = { workspace = true }
 diavasi-adapter-redis = { workspace = true }
 diavasi-adapter-scylla = { workspace = true }
+diavasi-adapter-object = { workspace = true }
 futures.workspace = true
 mongodb = "3"
 ratatui = "0.29"
@@ -33,4 +34,9 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile = "3"
 tokio = { workspace = true, features = ["full", "process"] }
+tokio-postgres.workspace = true
+tokio-stream = "0.1"
+tonic = { workspace = true, features = ["tls"] }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"], default-features = false }
+bytes.workspace = true
+object_store.workspace = true

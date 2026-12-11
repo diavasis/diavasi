@@ -28,7 +28,7 @@ message Envelope {
     RecordBatch record_batch = 6;
     // Client: the batch is processed.
     Ack ack = 7;
-    // Reserved. Clients must not send this; the server rejects it.
+    // Client, since server 0.15.0: refuse a batch. Requeue, delay, or quarantine.
     Nack nack = 8;
     // Both: keeps an idle stream alive. The client answers the server's.
     Heartbeat heartbeat = 9;
@@ -38,6 +38,8 @@ message Envelope {
     ErrorMessage error = 11;
     // Client: leave the group. Unacked batches return for redelivery.
     Leave leave = 12;
+    // Client, since server 0.15.0: extend the soft lease on a batch still in flight.
+    Renew renew = 13;
   }
 }
 
@@ -87,9 +89,10 @@ message RecordBatch {
   // Records in stream order. At most the group's batch_max_records, and at
   // most 4 MiB less 64 KiB of payload unless one record alone is larger.
   repeated Record records = 2;
-  // Delivery attempt id for fencing (v0.15). Zero means legacy / unspecified.
+  // Since server 0.15.0. Delivery attempt id for fencing. Zero means legacy: the current lease is accepted.
   uint64 attempt_id = 3;
-  // Optional soft-lease deadline as unix milliseconds. Zero means unspecified.
+  // Approximate soft-lease deadline as unix milliseconds. Zero means unspecified.
+  // Expiry is detected on the next tick, so this clock is not the lease itself.
   uint64 lease_deadline_unix_ms = 4;
 }
 
@@ -97,11 +100,11 @@ message RecordBatch {
 message Ack {
   // The batch processed.
   uint64 batch_id = 1;
-  // Optional attempt id; when set, must match the current lease.
+  // Since server 0.15.0. Optional attempt id. Zero accepts the current lease; any other value must match it.
   uint64 attempt_id = 2;
 }
 
-// Negative acknowledgement: requeue or poison.
+// Since server 0.15.0. Negative acknowledgement: requeue or poison.
 message Nack {
   // The batch refused.
   uint64 batch_id = 1;
@@ -109,8 +112,34 @@ message Nack {
   uint64 attempt_id = 2;
   // When true, route toward quarantine after accounting (poison).
   bool poison = 3;
-  // Optional short reason code (not a payload).
+  // Since server 0.15.0. Optional reason code. At most 64 bytes matching [a-z0-9_.-]. Empty is allowed.
+  // Anything else closes the stream. This is not a place for payloads or free text.
   string reason = 4;
+  // How to treat this refusal. Unspecified keeps `poison`: false retries, true quarantines.
+  NackClass class = 5;
+  // Delay hint in milliseconds when `class` is NACK_CLASS_RETRY_AFTER.
+  // The server caps it at the group's retry_after_cap_ms, or retry_backoff_max_ms when that cap is 0.
+  uint64 retry_after_ms = 6;
+}
+
+// How a NACK should be retried. `poison: true` still quarantines, whatever this says.
+enum NackClass {
+  // Use the `poison` flag: false retries, true quarantines.
+  NACK_CLASS_UNSPECIFIED = 0;
+  // Requeue with the group's backoff.
+  NACK_CLASS_RETRYABLE = 1;
+  // Quarantine this identity.
+  NACK_CLASS_POISON = 2;
+  // Requeue after `retry_after_ms`, capped by the group.
+  NACK_CLASS_RETRY_AFTER = 3;
+}
+
+// Client: extend the soft lease for a batch this stream still holds.
+message Renew {
+  // The batch to keep.
+  uint64 batch_id = 1;
+  // Must match the current attempt. A mismatch does not extend the lease.
+  uint64 attempt_id = 2;
 }
 
 // Keeps the stream alive. The server sends one every 5 seconds and closes a

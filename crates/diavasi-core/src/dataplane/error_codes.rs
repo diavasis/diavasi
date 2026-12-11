@@ -8,7 +8,7 @@ pub const UNKNOWN_ACK: u32 = 3;
 pub const DUPLICATE_ACK: u32 = 4;
 /// The group is not running.
 pub const NOT_RUNNING: u32 = 5;
-/// A reserved frame, such as `Nack`.
+/// A frame this server does not handle. `Nack` is a real frame since 0.15.0.
 pub const UNSUPPORTED: u32 = 6;
 /// A server error, such as a failed checkpoint write.
 pub const INTERNAL: u32 = 7;

@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+use crate::core::is_safe_nack_reason;
 
 use super::error_codes::{BAD_STATE, BAD_VERSION, DUPLICATE_ACK, UNKNOWN_ACK};
 use super::pb::envelope::Body;
@@ -7,6 +9,8 @@ use super::{Envelope, PROTOCOL_VERSION, error_envelope, hello_ack};
 /// Unacked batches allowed on a stream before the client sends `FlowControl`.
 pub const DEFAULT_MAX_IN_FLIGHT: u32 = 1;
 const MAX_IN_FLIGHT_CAP: u32 = 1024;
+/// Recent NACK batch ids remembered so a duplicate NACK is a no-op.
+const RECENT_NACKS: usize = 64;
 
 /// Where a session is in the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,15 @@ pub enum Effect {
         poison: bool,
         /// Optional short reason.
         reason: String,
+        /// Client delay hint. `None` uses the group's backoff.
+        retry_after_ms: Option<u64>,
+    },
+    /// Extend the soft lease on an outstanding batch.
+    Renew {
+        /// The batch to keep.
+        batch_id: u64,
+        /// Attempt id. Zero means unspecified.
+        attempt_id: u64,
     },
     /// Leave the group.
     Leave,
@@ -73,6 +86,7 @@ pub struct Session {
     max_in_flight: u32,
     outstanding: HashSet<u64>,
     acked: HashSet<u64>,
+    nacked: VecDeque<u64>,
 }
 
 impl Default for Session {
@@ -89,6 +103,7 @@ impl Session {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             outstanding: HashSet::new(),
             acked: HashSet::new(),
+            nacked: VecDeque::new(),
         }
     }
 
@@ -164,12 +179,24 @@ impl Session {
                 }
             }
             (Phase::Active, Body::Ack(ack)) => self.on_ack(ack.batch_id, ack.attempt_id),
-            (Phase::Active, Body::Nack(nack)) => self.on_nack(
-                nack.batch_id,
-                nack.attempt_id,
-                nack.poison,
-                nack.reason.clone(),
-            ),
+            (Phase::Active, Body::Nack(nack)) => {
+                let class = super::pb::NackClass::try_from(nack.class)
+                    .unwrap_or(super::pb::NackClass::Unspecified);
+                let poison = nack.poison || class == super::pb::NackClass::Poison;
+                let retry_after_ms = if !poison && class == super::pb::NackClass::RetryAfter {
+                    Some(nack.retry_after_ms)
+                } else {
+                    None
+                };
+                self.on_nack(
+                    nack.batch_id,
+                    nack.attempt_id,
+                    poison,
+                    nack.reason.clone(),
+                    retry_after_ms,
+                )
+            }
+            (Phase::Active, Body::Renew(renew)) => self.on_renew(renew.batch_id, renew.attempt_id),
             (Phase::Active, Body::FlowControl(flow)) => {
                 if flow.max_in_flight == 0 || flow.max_in_flight > MAX_IN_FLIGHT_CAP {
                     self.phase = Phase::Closed;
@@ -222,10 +249,35 @@ impl Session {
         }
     }
 
-    fn on_nack(&mut self, batch_id: u64, attempt_id: u64, poison: bool, reason: String) -> Step {
+    fn on_nack(
+        &mut self,
+        batch_id: u64,
+        attempt_id: u64,
+        poison: bool,
+        reason: String,
+        retry_after_ms: Option<u64>,
+    ) -> Step {
+        if self.nacked.contains(&batch_id) {
+            return Step {
+                frames: Vec::new(),
+                effects: Vec::new(),
+                close: false,
+            };
+        }
         if !self.outstanding.remove(&batch_id) {
             self.phase = Phase::Closed;
             return close_step(UNKNOWN_ACK, "unknown nack");
+        }
+        if !is_safe_nack_reason(&reason) {
+            self.phase = Phase::Closed;
+            return close_step(
+                BAD_STATE,
+                "nack reason must be at most 64 bytes of [a-z0-9_.-]",
+            );
+        }
+        self.nacked.push_back(batch_id);
+        if self.nacked.len() > RECENT_NACKS {
+            self.nacked.pop_front();
         }
         Step {
             frames: Vec::new(),
@@ -234,6 +286,25 @@ impl Session {
                 attempt_id,
                 poison,
                 reason,
+                retry_after_ms,
+            }],
+            close: false,
+        }
+    }
+
+    fn on_renew(&mut self, batch_id: u64, attempt_id: u64) -> Step {
+        if !self.outstanding.contains(&batch_id) {
+            return Step {
+                frames: Vec::new(),
+                effects: Vec::new(),
+                close: false,
+            };
+        }
+        Step {
+            frames: Vec::new(),
+            effects: vec![Effect::Renew {
+                batch_id,
+                attempt_id,
             }],
             close: false,
         }

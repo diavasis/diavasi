@@ -67,6 +67,10 @@ pub struct SourceOpen {
     pub source_spec: serde_json::Value,
     /// The connection secret, already opened with the store key.
     pub secret: Vec<u8>,
+    /// Group id for metric labels. Empty while the control plane is only validating.
+    pub group_id: String,
+    /// Object and file counters. Other adapters leave this empty.
+    pub metrics: Option<crate::observe::ObjectMetrics>,
 }
 
 /// Opens [`RecordSource`]s for one connection kind. The binary that links the
@@ -148,6 +152,19 @@ pub trait SourceFactory: Send + Sync {
     /// A router overrides this to accept every leaf factory it holds.
     fn supports(&self, kind: &str) -> bool {
         self.kind() == kind
+    }
+
+    /// Capabilities for `kind` and `source_spec`. Group create and group view
+    /// call this. The default matches
+    /// [`crate::core::contract_validate::capabilities_for`] for this factory's
+    /// own kind. A router dispatches `kind` to the leaf factory.
+    fn capabilities(
+        &self,
+        kind: &str,
+        source_spec: Option<&serde_json::Value>,
+    ) -> crate::core::SourceCapabilities {
+        let _ = kind;
+        crate::core::contract_validate::capabilities_for(self.kind(), source_spec)
     }
 
     /// Open a source for a group. Errors are reported as transient and retried with backoff.

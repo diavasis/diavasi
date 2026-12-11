@@ -12,9 +12,9 @@ use crate::store::{
 };
 
 use super::dto::{
-    BackupRequest, BackupView, CheckpointView, ConnectionCreateRequest, ConnectionView,
-    ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView, QuarantineListView,
-    ReconcileRequest, ReconcileView, RedriveRequest, RedriveView, StatusView,
+    BackupRequest, BackupView, CapabilityView, CheckpointView, ConnectionCreateRequest,
+    ConnectionView, ConsumersView, DiagnosticsView, GroupCreateRequest, GroupView,
+    QuarantineListView, ReconcileRequest, ReconcileView, RedriveRequest, RedriveView, StatusView,
     group_config_from_create,
 };
 use super::error::{ControlError, ControlResult};
@@ -293,6 +293,7 @@ impl ControlService {
         if self.store.get_group(&config.group_id)?.is_some() {
             return Err(StoreError::GroupExists(req.group_id).into());
         }
+        let mut adapter_caps = None;
         if let Some(cid) = &req.connection_id {
             let connection = self
                 .store
@@ -318,12 +319,15 @@ impl ControlService {
                     connection.kind
                 )));
             }
+            adapter_caps = Some(factory.capabilities(&connection.kind, req.source_spec.as_ref()));
             let secret = open_secret(&self.key, &connection.sealed_secret)?;
             factory
                 .validate(SourceOpen {
                     connection,
                     source_spec,
                     secret,
+                    group_id: String::new(),
+                    metrics: None,
                 })
                 .await
                 .map_err(ControlError::BadRequest)?;
@@ -361,7 +365,10 @@ impl ControlService {
             req.source_spec.as_ref(),
         )
         .map_err(|e| ControlError::BadRequest(e.0))?;
-        let validated = crate::core::contract_validate::validate_contract(
+        let caps = adapter_caps.unwrap_or_else(|| {
+            crate::core::contract_validate::capabilities_for(&kind, req.source_spec.as_ref())
+        });
+        let validated = crate::core::contract_validate::validate_contract_with(
             &kind,
             req.connection_id.as_deref(),
             req.source_spec.as_ref(),
@@ -369,6 +376,7 @@ impl ControlService {
             boundary,
             &req.group_id,
             req.reconcile.as_ref(),
+            caps,
         )
         .map_err(|e| {
             // Best-effort metric; lock contention should not hide the 400.
@@ -397,7 +405,15 @@ impl ControlService {
         sup.collect_finished();
         Ok(records
             .iter()
-            .map(|rec| group_view(rec, presence(&sup, rec.group_id())))
+            .map(|rec| {
+                let kind = connection_kind(self.store.as_ref(), rec);
+                let caps = caps_for(
+                    sup.source_factory().as_ref(),
+                    &kind,
+                    rec.source_spec.as_ref(),
+                );
+                group_view(rec, presence(&sup, rec.group_id()), caps)
+            })
             .collect())
     }
 
@@ -410,7 +426,16 @@ impl ControlService {
             .ok_or_else(|| ControlError::NotFound(format!("group not found: {id}")))?;
         let mut sup = self.supervisor.lock().await;
         sup.collect_finished();
-        Ok(group_view(&rec, presence(&sup, &gid)))
+        let kind = connection_kind(self.store.as_ref(), &rec);
+        Ok(group_view(
+            &rec,
+            presence(&sup, &gid),
+            caps_for(
+                sup.source_factory().as_ref(),
+                &kind,
+                rec.source_spec.as_ref(),
+            ),
+        ))
     }
 
     fn group_view_from_store(&self, id: &str, running: bool) -> ControlResult<GroupView> {
@@ -424,7 +449,22 @@ impl ControlService {
         } else {
             Presence::Idle
         };
-        Ok(group_view(&rec, presence))
+        let kind = connection_kind(self.store.as_ref(), &rec);
+        let caps = self
+            .supervisor
+            .try_lock()
+            .ok()
+            .map(|sup| {
+                caps_for(
+                    sup.source_factory().as_ref(),
+                    &kind,
+                    rec.source_spec.as_ref(),
+                )
+            })
+            .unwrap_or_else(|| {
+                crate::core::contract_validate::capabilities_for(&kind, rec.source_spec.as_ref())
+            });
+        Ok(group_view(&rec, presence, caps))
     }
 
     /// `DELETE /v1/groups/{id}`. 409 while the group runs; removes its metrics.
@@ -548,6 +588,11 @@ impl ControlService {
             Some(snap) => snap.committed.clone(),
             None => self.store.load_checkpoint(&gid)?,
         };
+        let epoch = self.store.get_reconcile_epoch(&gid)?;
+        let waiting_for_consumer = live.as_ref().is_some_and(|snap| {
+            rec.run.as_ref().is_some_and(|run| run.boundary.is_finite())
+                && snap.consumers.is_empty()
+        });
         Ok(DiagnosticsView {
             group_id: id.to_string(),
             running,
@@ -595,16 +640,23 @@ impl ControlService {
                 .map(ToString::to_string),
             recovered: outcome.map(|outcome| outcome.recovered).unwrap_or(false),
             quarantine_count: Some(self.store.list_quarantine(&gid)?.len() as u64),
-            reconcile_epoch_id: self.store.get_reconcile_epoch(&gid)?.map(|e| e.epoch_id),
-            reconcile_rediscovered: self
-                .store
-                .get_reconcile_epoch(&gid)?
-                .map(|e| e.rediscovered),
-            late_beyond_window: self
-                .store
-                .get_reconcile_epoch(&gid)?
-                .map(|e| e.late_beyond_window),
-            ledger_entries: Some(self.store.count_identity_ledger(&gid)?),
+            reconcile_epoch_id: epoch.as_ref().map(|e| e.epoch_id),
+            reconcile_rediscovered: epoch.as_ref().map(|e| e.rediscovered),
+            late_beyond_window: epoch.as_ref().map(|e| e.late_beyond_window),
+            dropped_bands: epoch.as_ref().map(|e| e.dropped_bands),
+            ledger_entries: Some(match &epoch {
+                Some(epoch) if epoch.ledger_rows > 0 || epoch.epoch_id > 0 => epoch.ledger_rows,
+                _ => self.store.count_identity_ledger(&gid)?,
+            }),
+            reconcile_state: epoch.as_ref().map(|e| {
+                if e.quota_exhausted {
+                    "quota_exhausted".to_string()
+                } else {
+                    "active".to_string()
+                }
+            }),
+            source_missing: epoch.as_ref().map(|e| e.source_missing),
+            waiting_for_consumer,
         })
     }
 
@@ -614,8 +666,7 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let mut entries = self.store.list_quarantine(&gid)?;
-        entries.sort_by(|a, b| a.identity_json.cmp(&b.identity_json));
+        let entries = self.store.list_quarantine(&gid)?;
         Ok(QuarantineListView {
             group_id: id.to_string(),
             entries,
@@ -628,26 +679,26 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let before = self.store.list_quarantine(&gid)?;
-        let redriven = before.iter().any(|e| e.identity_json == req.identity_json);
-        if redriven {
-            self.store.delete_quarantine(&gid, &req.identity_json)?;
-            let ledger = crate::core::IdentityLedgerEntry {
-                identity_json: req.identity_json.clone(),
-                first_seen_epoch: 0,
-                last_seen_epoch: 0,
-                state: crate::core::IdentityLedgerState::Scheduled,
-                attempts: 0,
-            };
-            self.store.put_identity_ledger(&gid, &ledger)?;
-            // Nudge a running group to rescan.
-            if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
-                let _ = handle.reconcile_tick().await;
-            }
-        }
+        let identity: crate::core::OrderingValue = serde_json::from_value(req.identity.clone())
+            .map_err(|_| ControlError::BadRequest("identity is not an ordering value".into()))?;
+        let identity_json = crate::core::identity_key(&identity);
+        let redriven = if let Some(handle) = self.supervisor.lock().await.get_handle(&gid) {
+            handle
+                .redrive(identity_json.clone(), req.dry_run)
+                .await
+                .map_err(ControlError::from)?
+        } else {
+            crate::store::DurableGroup::queue_stopped_redrive(
+                self.store.as_ref(),
+                &gid,
+                &identity_json,
+                req.dry_run,
+                "api",
+            )?
+        };
         Ok(RedriveView {
             group_id: id.to_string(),
-            identity_json: req.identity_json,
+            identity,
             redriven,
         })
     }
@@ -680,6 +731,7 @@ impl ControlService {
         Ok(ReconcileView {
             group_id: id.to_string(),
             tick_requested,
+            queued: tick_requested,
             epoch,
         })
     }
@@ -806,7 +858,37 @@ fn view_lifecycle(stored: GroupLifecycle, presence: Presence) -> GroupLifecycle 
     }
 }
 
-fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView {
+fn connection_kind(
+    store: &impl crate::store::StateStore,
+    rec: &crate::store::GroupRecord,
+) -> String {
+    match &rec.connection_id {
+        None => "synthetic".into(),
+        Some(id) => store
+            .get_connection(id)
+            .ok()
+            .flatten()
+            .map(|connection| connection.kind)
+            .unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+fn caps_for(
+    factory: Option<&Arc<dyn SourceFactory>>,
+    kind: &str,
+    source_spec: Option<&serde_json::Value>,
+) -> crate::core::SourceCapabilities {
+    match factory {
+        Some(factory) if factory.supports(kind) => factory.capabilities(kind, source_spec),
+        _ => crate::core::contract_validate::capabilities_for(kind, source_spec),
+    }
+}
+
+fn group_view(
+    rec: &crate::store::GroupRecord,
+    presence: Presence,
+    caps: crate::core::SourceCapabilities,
+) -> GroupView {
     let run = rec.run_or_legacy();
     let mut view = GroupView {
         group_id: rec.group_id().as_str().to_string(),
@@ -828,8 +910,22 @@ fn group_view(rec: &crate::store::GroupRecord, presence: Presence) -> GroupView 
         run_outcome: None,
         run_id: None,
         reconcile: None,
+        capabilities: None,
+        waiting_for_consumer: false,
     };
     super::dto::apply_run_to_view(&mut view, &run);
+    view.capabilities = Some(CapabilityView {
+        best_effort: caps.best_effort,
+        monotonic: caps.monotonic,
+        sealed: caps.sealed,
+        reconciled: caps.reconciled,
+        source_mode: rec
+            .source_spec
+            .as_ref()
+            .and_then(|spec| spec.get("mode"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+    });
     view
 }
 
@@ -838,7 +934,9 @@ fn validate_connection_create(req: &ConnectionCreateRequest) -> ControlResult<()
     if req.kind.is_empty() || req.kind.len() > 64 {
         return Err(ControlError::BadRequest("invalid connection kind".into()));
     }
-    if req.secret.is_empty() || req.secret.len() > MAX_SECRET_BYTES {
+    if (req.secret.is_empty() && req.kind != "s3" && req.kind != "file")
+        || req.secret.len() > MAX_SECRET_BYTES
+    {
         return Err(ControlError::BadRequest("invalid secret length".into()));
     }
     let cfg_bytes = serde_json::to_vec(&req.config_json)

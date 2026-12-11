@@ -154,6 +154,29 @@ pub struct GroupView {
     /// Reconcile policy when mode is reconciled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcilePolicy>,
+    /// What the connection kind can promise for this group's source spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<CapabilityView>,
+    /// True while a finite group is running and nobody has joined. The forward
+    /// read waits, so the group does not drain before a consumer can join.
+    #[serde(default)]
+    pub waiting_for_consumer: bool,
+}
+
+/// Resolved source capabilities for one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityView {
+    /// `best_effort` is accepted.
+    pub best_effort: bool,
+    /// `monotonic` is accepted.
+    pub monotonic: bool,
+    /// `sealed` is accepted.
+    pub sealed: bool,
+    /// `reconciled` is accepted.
+    pub reconciled: bool,
+    /// `source_spec.mode` when the adapter has one (`list`, `manifest`, `walk`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<String>,
 }
 
 /// `GET /v1/groups/{id}/checkpoint`.
@@ -292,15 +315,32 @@ pub struct DiagnosticsView {
     /// Rediscoveries in the latest epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile_rediscovered: Option<u64>,
-    /// Late-beyond-window count in the latest epoch.
+    /// Cumulative rows that appeared in a watched band after its baseline count.
+    /// Deletes in that band can hide inserts. Bands older than `late_watch_epochs` are not counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_beyond_window: Option<u64>,
+    /// Watched bands dropped after `late_watch_epochs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_bands: Option<u64>,
     /// Identity ledger size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_entries: Option<u64>,
+    /// `active` or `quota_exhausted` when a reconcile epoch exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_state: Option<String>,
+    /// Ledger identities a reconcile page walked past and did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_missing: Option<u64>,
+    /// True while a finite group is running and nobody has joined.
+    #[serde(default)]
+    pub waiting_for_consumer: bool,
 }
 
 /// `GET /v1/groups/{id}/quarantine`.
+///
+/// ```json
+/// {"group_id": "orders", "entries": [{"identity": [{"I64": 42}], "reason": "poison_nack", "attempts": 1, "quarantined_at_ms": 1700000000000, "history": [{"attempt_id": 7, "outcome": "poison", "at_ms": 1700000000000, "reason": "poison"}]}]}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineListView {
     /// Group id.
@@ -310,24 +350,47 @@ pub struct QuarantineListView {
 }
 
 /// `POST /v1/groups/{id}/quarantine/redrive`.
+///
+/// `identity` is an ordering value. A Postgres `int8` key is
+/// `[{"I64":42}]`, not `[{"U64":42}]`. Malformed JSON is HTTP 400. A missing
+/// row returns `redriven: false`.
+///
+/// ```json
+/// {"identity": [{"I64": 42}], "dry_run": false}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveRequest {
-    /// Canonical identity JSON (ordering atoms).
-    pub identity_json: String,
+    /// Record key. An ordering value, for example `[{"I64":42}]`.
+    pub identity: serde_json::Value,
+    /// When true, report whether the identity is quarantined and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Result of a redrive.
+///
+/// ```json
+/// {"group_id": "orders", "identity": [{"I64": 42}], "redriven": true}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedriveView {
     /// Group id.
     pub group_id: String,
     /// Identity that was redriven.
-    pub identity_json: String,
+    pub identity: crate::core::OrderingValue,
     /// False when the identity was not in quarantine (idempotent no-op).
     pub redriven: bool,
 }
 
 /// `POST /v1/groups/{id}/reconcile` — start or continue a reconcile scan.
+///
+/// HTTP 400 when the group is not reconciled. HTTP 409 when a live scan is
+/// requested and the group is stopped. `dry_run` reports the epoch and does
+/// not queue a tick.
+///
+/// ```json
+/// {"dry_run": false}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileRequest {
     /// When true, only report current epoch without scheduling a tick.
@@ -336,12 +399,21 @@ pub struct ReconcileRequest {
 }
 
 /// Reconcile status / initiate response.
+///
+/// `queued` matches `tick_requested`: the scan waits for the fetch slot.
+///
+/// ```json
+/// {"group_id": "orders", "tick_requested": true, "queued": true}
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileView {
     /// Group id.
     pub group_id: String,
     /// Whether a tick was requested.
     pub tick_requested: bool,
+    /// True when the scan was queued for the fetch slot. The scan may still be running.
+    #[serde(default)]
+    pub queued: bool,
     /// Current epoch, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<crate::core::ReconcileEpoch>,

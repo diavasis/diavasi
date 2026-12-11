@@ -81,6 +81,13 @@ impl GroupHandle {
     }
 
     /// Complete a batch with optional attempt fencing.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// when the group task does not accept the command in time, and
+    /// [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed)
+    /// when the task has stopped. A stale attempt is `Ok`.
     pub async fn ack_attempt(
         &self,
         batch_id: BatchId,
@@ -95,6 +102,11 @@ impl GroupHandle {
     }
 
     /// Nack a batch (requeue or quarantine).
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// or [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed).
     pub async fn nack_attempt(
         &self,
         batch_id: BatchId,
@@ -102,17 +114,65 @@ impl GroupHandle {
         poison: bool,
         reason: String,
     ) -> RuntimeResult<()> {
+        self.nack_classified(batch_id, attempt_id, poison, reason, None)
+            .await
+    }
+
+    /// Nack with a client delay hint.
+    pub async fn nack_classified(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+        poison: bool,
+        reason: String,
+        retry_after_ms: Option<u64>,
+    ) -> RuntimeResult<()> {
         self.call(|reply| RuntimeCommand::Nack {
             batch_id,
             attempt_id,
             poison,
             reason,
+            retry_after_ms,
             reply,
         })
         .await
     }
 
-    /// Request a reconcile scan tick for a reconciled group.
+    /// Extend the soft lease. A stale attempt does not move the deadline.
+    pub async fn renew(
+        &self,
+        batch_id: BatchId,
+        attempt_id: Option<u64>,
+    ) -> RuntimeResult<crate::core::RenewOutcome> {
+        self.call(|reply| RuntimeCommand::Renew {
+            batch_id,
+            attempt_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Clear a quarantine row and schedule that identity again.
+    pub async fn redrive(&self, identity_json: String, dry_run: bool) -> RuntimeResult<bool> {
+        self.call(|reply| RuntimeCommand::Redrive {
+            identity_json,
+            dry_run,
+            reply,
+        })
+        .await
+    }
+
+    /// Ask the group task to run one reconcile page when the fetch slot is free.
+    ///
+    /// A tick sent while the task is already fetching sets a flag. The next
+    /// fetch serves one reconcile page, then a forward page. The tick itself
+    /// does not wait for that page, so a caller can observe `queued` before
+    /// the scan runs.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ChannelFull`](crate::runtime::RuntimeError::ChannelFull)
+    /// or [`RuntimeError::ChannelClosed`](crate::runtime::RuntimeError::ChannelClosed).
     pub async fn reconcile_tick(&self) -> RuntimeResult<()> {
         self.tx
             .send_timeout(RuntimeCommand::ReconcileTick, DEFAULT_SEND_TIMEOUT)

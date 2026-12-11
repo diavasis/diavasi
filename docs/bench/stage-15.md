@@ -1,13 +1,13 @@
-# Stage 15 reconcile overhead
+# Stage 15 reconcile overhead — measurement plan
 
-Measured as an honest local note for v0.15. Numbers are wall-clock on one machine/config; they are not a marketing claim. Re-run on your hardware before quoting them.
+Not measured in this tree. The table below is the plan, not a result. Run it on your hardware with a `--release` build before quoting a number.
 
 ## What moves
 
 | Path | Cost shape |
 |------|------------|
 | Identity ledger / quarantine rows | One Redb put per scheduled or quarantined identity; disk growth ≈ O(unique identities in window × epochs retained) |
-| `reconcile_scan` | Extra keyset `SELECT` pages over `[window_lo, window_hi]` plus a bounded below-window `COUNT` (≤1000) when a window completes |
+| `reconcile_scan` | Extra keyset `SELECT` pages over `[window_lo, window_hi]`, plus one uncapped `COUNT` per watched band `[lo, hi)` |
 | Assign / ack hot path | Unchanged except optional attempt fencing fields and, when reconciled, a ledger upsert on applied ack |
 | NACK / timeout retry | Optional delayed requeue (`retry_backoff_ms`); default best_effort stays immediate |
 
@@ -23,6 +23,6 @@ Measured as an honest local note for v0.15. Numbers are wall-clock on one machin
 |----------|--------|
 | Reconcile on vs off, assign p99 | *not recorded in-tree yet — run locally* |
 | Ledger growth per 10k rediscoveries | *not recorded in-tree yet — run locally* |
-| Below-window probe | Cap 1000 rows; constant extra query per completed epoch |
+| Band recount | Not recorded. One uncapped `COUNT` per watched band, kept for `late_watch_epochs` (default 10) |
 
 Do not invent wins against an untuned baseline.

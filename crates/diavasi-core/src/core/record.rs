@@ -38,9 +38,12 @@ pub struct Batch {
     pub consumer_id: ConsumerId,
     /// Records in stream order.
     pub records: Vec<Record>,
-    /// Delivery attempt id for fencing (monotonic per group).
+    /// Delivery attempt id. High 32 bits are the group's lease epoch when one
+    /// has been persisted, so an id from before the last open does not match.
     pub attempt_id: u64,
-    /// Soft lease deadline as unix milliseconds, when known.
+    /// Approximate soft-lease deadline as unix milliseconds. The engine expires
+    /// a lease on the next tick using `Instant`, so this value can lead or lag
+    /// the real timeout by one tick.
     pub lease_deadline_unix_ms: Option<u64>,
 }
 

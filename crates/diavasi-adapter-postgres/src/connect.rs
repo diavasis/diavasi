@@ -216,6 +216,8 @@ mod tests {
             },
             source_spec: serde_json::json!({}),
             secret,
+            group_id: String::new(),
+            metrics: None,
         }
     }
 

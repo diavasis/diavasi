@@ -1,4 +1,6 @@
-use crate::core::{GroupId, IdentityLedgerEntry, LogicalCursor, QuarantineEntry, ReconcileEpoch};
+use crate::core::{
+    GroupId, IdentityLedgerEntry, LogicalCursor, QuarantineEntry, ReconcileEpoch, RedriveAuditEntry,
+};
 
 use super::error::StoreResult;
 use super::types::{ConnectionRecord, GroupRecord};
@@ -84,9 +86,9 @@ pub trait StateStore: Send + Sync {
     fn get_identity_ledger(
         &self,
         group_id: &GroupId,
-        identity_json: &str,
+        identity: &crate::core::OrderingValue,
     ) -> StoreResult<Option<IdentityLedgerEntry>> {
-        let _ = (group_id, identity_json);
+        let _ = (group_id, identity);
         Ok(None)
     }
 
@@ -115,14 +117,148 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Remove a quarantine row (after redrive resolution).
-    fn delete_quarantine(&self, group_id: &GroupId, identity_json: &str) -> StoreResult<()> {
-        let _ = (group_id, identity_json);
+    fn delete_quarantine(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
         Ok(())
     }
 
-    /// List quarantine rows for a group.
+    /// List quarantine rows for a group, sorted by identity.
     fn list_quarantine(&self, group_id: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
         let _ = group_id;
         Ok(vec![])
+    }
+
+    /// Ledger rows for one group.
+    fn list_identity_ledger(&self, group_id: &GroupId) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let _ = group_id;
+        Ok(vec![])
+    }
+
+    /// Ledger rows in `(after, through]`. `None` is unbounded on that side.
+    /// The default filters [`Self::list_identity_ledger`]. The redb store reads the
+    /// order-preserving key range.
+    fn list_identity_ledger_span(
+        &self,
+        group_id: &GroupId,
+        after: Option<&crate::core::OrderingValue>,
+        through: Option<&crate::core::OrderingValue>,
+    ) -> StoreResult<Vec<IdentityLedgerEntry>> {
+        let rows = self.list_identity_ledger(group_id)?;
+        Ok(rows
+            .into_iter()
+            .filter(|entry| {
+                let id = &entry.identity;
+                after.is_none_or(|start| id > start) && through.is_none_or(|hi| id <= hi)
+            })
+            .collect())
+    }
+
+    /// Remove one ledger row.
+    fn delete_identity_ledger(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
+        Ok(())
+    }
+
+    /// Lease epoch for attempt-id fencing. Zero when the group has never opened.
+    fn load_lease_epoch(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let _ = group_id;
+        Ok(0)
+    }
+
+    /// Persist the lease epoch.
+    fn store_lease_epoch(&self, group_id: &GroupId, epoch: u64) -> StoreResult<()> {
+        let _ = (group_id, epoch);
+        Ok(())
+    }
+
+    /// Checkpoint and ledger rows in one transaction.
+    fn commit_progress_and_ledger(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.commit_progress_with_hook(group, cursor, frontier, before_commit)?;
+        self.put_identity_ledger_batch(group.group_id(), ledger)
+    }
+
+    /// Write ledger rows in one transaction. Default writes them one by one.
+    fn put_identity_ledger_batch(
+        &self,
+        group_id: &GroupId,
+        entries: &[IdentityLedgerEntry],
+    ) -> StoreResult<()> {
+        for entry in entries {
+            self.put_identity_ledger(group_id, entry)?;
+        }
+        Ok(())
+    }
+
+    /// Quarantine rows, ledger updates, and the checkpoint in one transaction.
+    ///
+    /// The default writes each piece separately. [`RedbStore`](super::RedbStore)
+    /// commits them together so a crash leaves both effects or neither.
+    fn commit_quarantine_progress(
+        &self,
+        group: &GroupRecord,
+        cursor: &LogicalCursor,
+        frontier: &LogicalCursor,
+        quarantine: &[QuarantineEntry],
+        ledger: &[IdentityLedgerEntry],
+        before_commit: &dyn Fn() -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        let group_id = group.group_id();
+        for entry in quarantine {
+            self.put_quarantine(group_id, entry)?;
+        }
+        for entry in ledger {
+            self.put_identity_ledger(group_id, entry)?;
+        }
+        self.commit_progress_with_hook(group, cursor, frontier, before_commit)
+    }
+
+    /// Append a redrive audit row.
+    fn put_redrive_audit(&self, group_id: &GroupId, entry: &RedriveAuditEntry) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Queue a redrive that a stopped group will apply on start.
+    fn put_redrive_pending(
+        &self,
+        group_id: &GroupId,
+        entry: &crate::core::RedrivePending,
+    ) -> StoreResult<()> {
+        let _ = (group_id, entry);
+        Ok(())
+    }
+
+    /// Pending redrives for a group.
+    fn list_redrive_pending(
+        &self,
+        group_id: &GroupId,
+    ) -> StoreResult<Vec<crate::core::RedrivePending>> {
+        let _ = group_id;
+        Ok(vec![])
+    }
+
+    /// Drop one pending redrive after the runtime has scheduled it.
+    fn delete_redrive_pending(
+        &self,
+        group_id: &GroupId,
+        identity: &crate::core::OrderingValue,
+    ) -> StoreResult<()> {
+        let _ = (group_id, identity);
+        Ok(())
     }
 }

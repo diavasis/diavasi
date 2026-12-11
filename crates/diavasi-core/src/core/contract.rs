@@ -254,8 +254,16 @@ fn fingerprint_parts(
     let boundary_json = serde_json::to_string(boundary).unwrap_or_default();
     hasher.update(boundary_json.as_bytes());
     hasher.update([0]);
+    // Coverage only. Scan interval, quota, retries, and on_quota can change without a new run.
     let policy_json = reconcile
-        .map(|p| serde_json::to_string(p).unwrap_or_default())
+        .map(|p| {
+            serde_json::json!({
+                "lookback_keys": p.lookback_keys,
+                "lookback_ms": p.lookback_ms,
+                "domain": p.domain,
+            })
+            .to_string()
+        })
         .unwrap_or_default();
     hasher.update(policy_json.as_bytes());
     hex::encode(hasher.finalize())
@@ -297,6 +305,40 @@ mod tests {
             reconcile: None,
         });
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn fingerprint_ignores_operational_reconcile_knobs() {
+        use crate::core::{OnQuota, ReconcileDomain, ReconcilePolicy};
+        let boundary = SourceBoundary::None;
+        let coverage = ReconcilePolicy {
+            lookback_keys: 50,
+            domain: Some(ReconcileDomain::IntegerKey),
+            ..ReconcilePolicy::default()
+        };
+        let retuned = ReconcilePolicy {
+            scan_interval_ms: 250,
+            ledger_quota: 10,
+            max_delivery_attempts: 2,
+            on_quota: OnQuota::Stop,
+            ..coverage.clone()
+        };
+        let wider = ReconcilePolicy {
+            lookback_keys: 51,
+            ..coverage.clone()
+        };
+        let fp = |policy: &ReconcilePolicy| {
+            run_fingerprint(&FingerprintInput {
+                kind: "postgres",
+                connection_id: Some("pg"),
+                source_spec: None,
+                mode: ConsumptionMode::Reconciled,
+                boundary: &boundary,
+                reconcile: Some(policy),
+            })
+        };
+        assert_eq!(fp(&coverage), fp(&retuned));
+        assert_ne!(fp(&coverage), fp(&wider));
     }
 
     #[test]

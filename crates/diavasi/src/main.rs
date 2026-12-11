@@ -38,6 +38,27 @@ enum OutputFormat {
     Json,
 }
 
+/// CLI names for [`diavasi::core::ConsumptionMode`].
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ConsumptionModeArg {
+    #[value(name = "best_effort")]
+    BestEffort,
+    Monotonic,
+    Sealed,
+    Reconciled,
+}
+
+impl ConsumptionModeArg {
+    fn to_core(self) -> diavasi::core::ConsumptionMode {
+        match self {
+            Self::BestEffort => diavasi::core::ConsumptionMode::BestEffort,
+            Self::Monotonic => diavasi::core::ConsumptionMode::Monotonic,
+            Self::Sealed => diavasi::core::ConsumptionMode::Sealed,
+            Self::Reconciled => diavasi::core::ConsumptionMode::Reconciled,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum AdapterName {
     Postgres,
@@ -178,9 +199,6 @@ impl SecretSource {
             .strip_suffix('\n')
             .map(|rest| rest.strip_suffix('\r').unwrap_or(rest))
             .unwrap_or(&raw);
-        if secret.is_empty() {
-            return Err("the secret is empty".into());
-        }
         Ok(secret.to_string())
     }
 }
@@ -235,11 +253,15 @@ enum GroupCmd {
         #[arg(long)]
         source_json: Option<String>,
         /// Consumption mode: best_effort, monotonic, sealed, or reconciled.
-        #[arg(long)]
-        consumption_mode: Option<String>,
+        #[arg(long, value_enum)]
+        consumption_mode: Option<ConsumptionModeArg>,
         /// Lookback keys for reconciled mode.
         #[arg(long)]
         lookback_keys: Option<u64>,
+        /// How often a reconciled group scans, in milliseconds. At least 100.
+        /// The default is 5000 when this flag is omitted.
+        #[arg(long)]
+        scan_interval_ms: Option<u64>,
     },
     List,
     Show {
@@ -270,9 +292,12 @@ enum GroupCmd {
     /// Redrive a quarantined identity (JSON ordering key).
     Redrive {
         id: String,
-        /// Canonical identity JSON.
+        /// Ordering value, for example `[{"I64":42}]`.
         #[arg(long)]
         identity: String,
+        /// Report whether the identity is quarantined and change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Start or report a reconcile scan (reconciled groups only).
     Reconcile {
@@ -453,14 +478,19 @@ impl Client {
                         eprintln!("error: invalid --config-json: {e}");
                         ExitCode::from(2)
                     })?;
+                let secret = secret.resolve().map_err(|err| {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                })?;
+                if secret.is_empty() && kind != "s3" && kind != "file" {
+                    eprintln!("error: connection secret is empty");
+                    return Err(ExitCode::from(2));
+                }
                 let body = ConnectionCreateRequest {
                     id,
                     kind,
                     config_json: config,
-                    secret: secret.resolve().map_err(|err| {
-                        eprintln!("error: {err}");
-                        ExitCode::from(2)
-                    })?,
+                    secret,
                 };
                 let v = self.post_json("/v1/connections", &body).await?;
                 self.print_value(&v, |v| {
@@ -518,6 +548,7 @@ impl Client {
                 source_json,
                 consumption_mode,
                 lookback_keys,
+                scan_interval_ms,
             }) => {
                 let source_spec = match source_json {
                     Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw).map_err(
@@ -528,23 +559,19 @@ impl Client {
                     )?),
                     None => None,
                 };
-                let consumption_mode = match consumption_mode.as_deref() {
-                    None => None,
-                    Some("best_effort") => Some(diavasi::core::ConsumptionMode::BestEffort),
-                    Some("monotonic") => Some(diavasi::core::ConsumptionMode::Monotonic),
-                    Some("sealed") => Some(diavasi::core::ConsumptionMode::Sealed),
-                    Some("reconciled") => Some(diavasi::core::ConsumptionMode::Reconciled),
-                    Some(other) => {
-                        eprintln!(
-                            "error: unknown --consumption-mode {other} (best_effort|monotonic|sealed|reconciled)"
-                        );
-                        return Err(ExitCode::from(2));
+                let consumption_mode = consumption_mode.map(ConsumptionModeArg::to_core);
+                let reconcile = if lookback_keys.is_some() || scan_interval_ms.is_some() {
+                    let mut policy = diavasi::core::ReconcilePolicy::default();
+                    if let Some(n) = lookback_keys {
+                        policy.lookback_keys = n;
                     }
+                    if let Some(ms) = scan_interval_ms {
+                        policy.scan_interval_ms = ms;
+                    }
+                    Some(policy)
+                } else {
+                    None
                 };
-                let reconcile = lookback_keys.map(|n| diavasi::core::ReconcilePolicy {
-                    lookback_keys: n,
-                    ..Default::default()
-                });
                 // Adapter groups take neither synthetic field; the server
                 // rejects non-zero values for them.
                 let synthetic = connection_id.is_none();
@@ -593,12 +620,14 @@ impl Client {
                 let v = self.get_json(&format!("/v1/groups/{id}")).await?;
                 self.print_value(&v, |v| {
                     println!(
-                        "group={} running={} lifecycle={} records={} mode={} outcome={} fingerprint={}",
+                        "group={} running={} lifecycle={} records={} mode={} provenance={} source_mode={} outcome={} fingerprint={}",
                         v["group_id"].as_str().unwrap_or("?"),
                         v["running"],
                         text(&v["lifecycle"]),
                         v["total_records"],
                         text(&v["consumption_mode"]),
+                        text(&v["guarantee_provenance"]),
+                        text(&v["capabilities"]["source_mode"]),
                         text(&v["run_outcome"]),
                         text(&v["run_fingerprint"]),
                     );
@@ -652,7 +681,7 @@ impl Client {
                         for e in arr {
                             println!(
                                 "{}\tattempts={}\treason={}",
-                                e["identity_json"].as_str().unwrap_or("?"),
+                                e["identity"],
                                 e["attempts"],
                                 text(&e["reason"]),
                             );
@@ -661,8 +690,14 @@ impl Client {
                 });
                 Ok(())
             }
-            Commands::Group(GroupCmd::Redrive { id, identity }) => {
-                let body = serde_json::json!({ "identity_json": identity });
+            Commands::Group(GroupCmd::Redrive {
+                id,
+                identity,
+                dry_run,
+            }) => {
+                let identity: serde_json::Value =
+                    serde_json::from_str(&identity).map_err(|_| ExitCode::from(2u8))?;
+                let body = serde_json::json!({ "identity": identity, "dry_run": dry_run });
                 let v = self
                     .post_json(&format!("/v1/groups/{id}/quarantine/redrive"), &body)
                     .await?;
@@ -670,7 +705,7 @@ impl Client {
                     println!(
                         "group={} identity={} redriven={}",
                         v["group_id"].as_str().unwrap_or("?"),
-                        v["identity_json"].as_str().unwrap_or("?"),
+                        v["identity"],
                         v["redriven"]
                     );
                 });

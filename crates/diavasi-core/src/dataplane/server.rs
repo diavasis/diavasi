@@ -403,10 +403,16 @@ async fn drive_session(
                                             );
                                             session.close();
                                             let _ = tx
-                                                .send(Ok(error_envelope(INTERNAL, e.to_string())))
+                                                .send(Ok(error_envelope(INTERNAL, "internal error")))
                                                 .await;
                                             failed = true;
                                         }
+                                    } else {
+                                        session.close();
+                                        let _ = tx
+                                            .send(Ok(error_envelope(BAD_STATE, "ack before join")))
+                                            .await;
+                                        failed = true;
                                     }
                                 }
                                 Effect::Nack {
@@ -414,6 +420,7 @@ async fn drive_session(
                                     attempt_id,
                                     poison,
                                     reason,
+                                    retry_after_ms,
                                 } => {
                                     if let Some(consumer) = joined.as_ref() {
                                         let attempt = if attempt_id == 0 {
@@ -423,11 +430,12 @@ async fn drive_session(
                                         };
                                         if let Err(e) = consumer
                                             .handle
-                                            .nack_attempt(
+                                            .nack_classified(
                                                 BatchId::from_u64(batch_id),
                                                 attempt,
                                                 poison,
                                                 reason,
+                                                retry_after_ms,
                                             )
                                             .await
                                         {
@@ -439,10 +447,50 @@ async fn drive_session(
                                             );
                                             session.close();
                                             let _ = tx
-                                                .send(Ok(error_envelope(INTERNAL, e.to_string())))
+                                                .send(Ok(error_envelope(INTERNAL, "internal error")))
                                                 .await;
                                             failed = true;
                                         }
+                                    } else {
+                                        session.close();
+                                        let _ = tx
+                                            .send(Ok(error_envelope(BAD_STATE, "nack before join")))
+                                            .await;
+                                        failed = true;
+                                    }
+                                }
+                                Effect::Renew {
+                                    batch_id,
+                                    attempt_id,
+                                } => {
+                                    if let Some(consumer) = joined.as_ref() {
+                                        let attempt = if attempt_id == 0 {
+                                            None
+                                        } else {
+                                            Some(attempt_id)
+                                        };
+                                        if let Err(e) = consumer
+                                            .handle
+                                            .renew(BatchId::from_u64(batch_id), attempt)
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                group_id = %consumer.handle.group_id(),
+                                                error = %e,
+                                                "renew failed"
+                                            );
+                                            session.close();
+                                            let _ = tx
+                                                .send(Ok(error_envelope(INTERNAL, "internal error")))
+                                                .await;
+                                            failed = true;
+                                        }
+                                    } else {
+                                        session.close();
+                                        let _ = tx
+                                            .send(Ok(error_envelope(BAD_STATE, "renew before join")))
+                                            .await;
+                                        failed = true;
                                     }
                                 }
                                 Effect::Leave => {
@@ -485,8 +533,11 @@ async fn drive_session(
                     }
                     Pull::Idle => {}
                     Pull::Failed(message) => {
+                        tracing::warn!(error = %message, "assign failed");
                         session.close();
-                        let _ = tx.send(Ok(error_envelope(INTERNAL, message))).await;
+                        let _ = tx
+                            .send(Ok(error_envelope(INTERNAL, "internal error")))
+                            .await;
                         if let Some(consumer) = joined.as_mut() {
                             consumer.leave().await;
                         }

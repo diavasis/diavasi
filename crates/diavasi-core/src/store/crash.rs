@@ -23,6 +23,9 @@ pub enum CrashPoint {
     AfterTxnCommit,
     /// After the ack is answered.
     AfterAckResponse,
+    /// After reconcile ledger rows are durable and before they enter the buffer.
+    /// A restart replays `Scheduled` identities.
+    AfterLedgerSchedule,
 }
 
 impl fmt::Display for CrashPoint {

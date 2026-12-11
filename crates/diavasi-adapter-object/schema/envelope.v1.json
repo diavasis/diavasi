@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://diavasi.dev/schema/object-envelope.v1.json",
+  "title": "Diavasi object reference",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "source_id", "key", "identity", "retrieval"],
+  "properties": {
+    "schema": { "const": "diavasi.object.v1" },
+    "source_id": { "type": "string", "minLength": 1 },
+    "key": { "type": "string" },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "version": { "type": ["string", "null"] },
+    "size": { "type": ["integer", "null"], "minimum": 0 },
+    "content_type": { "type": ["string", "null"] },
+    "checksum": { "type": ["string", "null"] },
+    "weaker": { "type": "boolean" },
+    "retrieval": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bucket"],
+          "properties": {
+            "kind": { "const": "object" },
+            "bucket": { "type": "string" },
+            "endpoint": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "root_id", "path"],
+          "properties": {
+            "kind": { "const": "file" },
+            "root_id": { "type": "string" },
+            "path": { "type": "string" }
+          }
+        }
+      ]
+    }
+  }
+}

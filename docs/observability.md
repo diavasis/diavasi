@@ -42,10 +42,27 @@ Labels `group_id` and `adapter` are on the record counters. `adapter` is `synthe
 | `diavasi_group_rediscoveries_total` | counter | `group_id`, `adapter` |
 | `diavasi_group_late_beyond_window_total` | counter | `group_id` |
 | `diavasi_group_quarantine_entries` | gauge | `group_id` |
+| `diavasi_group_ledger_quota_exhausted_total` | counter | `group_id` |
+| `diavasi_group_reconcile_lag` | gauge | `group_id`, `adapter` |
+| `diavasi_group_reconcile_scans_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_retries_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_lease_expiries_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_stale_attempts_total` | counter | `group_id`, `adapter` |
+| `diavasi_group_ledger_entries` | gauge | `group_id`, `adapter` |
+| `diavasi_group_late_band_delta_total` | counter | `group_id`, `adapter` |
 | `diavasi_group_contract_failures_total` | counter | `group_id` |
 | `diavasi_contract_validation_failures_total` | counter | `kind`, `mode` |
 | `diavasi_group_run_completions_total` | counter | `outcome` |
 | `diavasi_adapter_errors_total` | counter | `group_id`, `adapter` |
+| `diavasi_object_source_errors_total` | counter | `group_id`, `adapter`, `class` (`list`, `get`, `head`, `get_meta`, `missing`, `version_mismatch`, `throttle`, `skipped_symlink`, `skipped_special`, `skipped_name`) |
+| `diavasi_object_list_calls_total` | counter | `group_id`, `adapter` |
+| `diavasi_object_listed_keys_total` | counter | `group_id`, `adapter` |
+| `diavasi_object_metadata_bytes_total` | counter | `group_id`, `adapter` |
+| `diavasi_object_scan_progress` | gauge | `group_id`, `adapter` |
+
+`diavasi_adapter_errors_total` counts failed source reads for every adapter. `diavasi_object_source_errors_total` is the object and file adapter only, split by class. Those classes are server-side discovery errors. A worker that cannot fetch the object body counts that on its own NACK (`missing` or `version_mismatch`); it does not increment the server counter. No metric label contains an object key or a file path.
+
+`diavasi_object_scan_progress` is the number of entries emitted in the current scan. A page with no cursor resets it to that page's count. Later pages add to the total. It is not the size of the last page. `diavasi_object_metadata_bytes_total` is the byte length of the keys or relative paths just listed, on both the S3 and file adapters. It is not the size of object bodies.
 
 `diavasi_group_checkpoint_lag` is records sitting in the buffer plus records assigned to a consumer and not yet acked. It is not a distance between cursor tuples. A slow consumer grows this number until the buffer cap stops further fetches. The buffer gauge stays at or under `max_buffer_records`. In-flight records sit outside that cap, bounded by the batches already assigned.
 

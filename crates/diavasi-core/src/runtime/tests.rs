@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::{ConsumerId, GroupConfig, GroupId, OrderingValue, RecordSource, SourceError};
+use crate::core::{
+    ConsumerId, GroupConfig, GroupId, OrderingValue, RecordSource, SourceError, SyntheticSource,
+};
 use crate::runtime::{
     GroupHandle, GroupRuntimeConfig, GroupSupervisor, RuntimeError, spawn_group_runtime,
 };
@@ -566,7 +568,7 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 
-use crate::core::{LogicalCursor, Record, SyntheticSource};
+use crate::core::{LogicalCursor, Record};
 use crate::runtime::{SourceFactory, SourceOpen};
 use crate::store::{ConnectionRecord, StoreKey, seal_secret};
 
@@ -1077,4 +1079,351 @@ async fn regress_p06_assign_wait_answers_when_records_arrive() {
         Err(RuntimeError::Core(crate::core::CoreError::NoWork))
     ));
     assert!(started.elapsed() >= Duration::from_millis(200));
+}
+
+/// A full forward buffer does not starve reconcile: the next fetch serves a
+/// reconcile page before another forward page.
+#[tokio::test]
+async fn reconcile_runs_while_the_forward_buffer_is_full() {
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, ReconcilePolicy, RunMeta, RunOutcome, SourceBoundary,
+    };
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("fair").unwrap();
+    let run = RunMeta {
+        run_id: "fair".into(),
+        mode: ConsumptionMode::Reconciled,
+        provenance: GuaranteeProvenance::RuntimeValidated,
+        boundary: SourceBoundary::None,
+        fingerprint: "fp".into(),
+        outcome: RunOutcome::Active,
+        reconcile: Some(ReconcilePolicy {
+            lookback_keys: 4,
+            scan_interval_ms: 60_000,
+            ..ReconcilePolicy::default()
+        }),
+    };
+    DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("fair", 40, 1, 1),
+        "synthetic-u64",
+        None,
+        None,
+        Some(run),
+    )
+    .unwrap();
+    let durable = DurableGroup::open(Arc::clone(&store), &gid).unwrap();
+    let spawned = spawn_group_runtime(
+        durable,
+        GroupRuntimeConfig {
+            fetch_interval: Duration::from_millis(5),
+            tick_interval: Duration::from_secs(30),
+            ..Default::default()
+        },
+        Some(Box::new(SyntheticSource::new(40, 8))),
+        crate::observe::Observe::new(),
+        "synthetic".into(),
+    );
+    let handle = spawned.handle;
+    let mut full = false;
+    for _ in 0..100 {
+        let stats = handle.buffer_stats().await.unwrap();
+        if stats.buffer_len == stats.max_buffer_records && stats.max_buffer_records > 0 {
+            full = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(full, "forward buffer did not fill");
+    handle.reconcile_tick().await.unwrap();
+    let mut epoch_id = 0u64;
+    for _ in 0..50 {
+        if let Some(epoch) = store.get_reconcile_epoch(&gid).unwrap() {
+            epoch_id = epoch.epoch_id;
+            if epoch_id > 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        epoch_id > 0,
+        "reconcile did not run while the buffer was full"
+    );
+}
+
+fn quarantine_outside(store: &RedbStore, gid: &GroupId, id: u64) {
+    use crate::core::{QuarantineEntry, QuarantineReason};
+    store
+        .put_quarantine(
+            gid,
+            &QuarantineEntry {
+                identity: OrderingValue::single_u64(id),
+                reason: QuarantineReason::MaxAttempts,
+                attempts: 1,
+                quarantined_at_ms: 1,
+                note: None,
+                history: Vec::new(),
+            },
+        )
+        .unwrap();
+}
+
+fn finite_run(id: &str) -> crate::core::RunMeta {
+    crate::core::RunMeta::legacy_best_effort(
+        id,
+        "synthetic",
+        None,
+        None,
+        crate::core::SourceBoundary::SyntheticTotal { total_records: 4 },
+    )
+}
+
+/// `fetch_exact` waits until `go` is set. Forward reads are empty.
+struct HoldExact {
+    go: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<AtomicUsize>,
+    seen: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl RecordSource for HoldExact {
+    fn fetch_after<'a>(
+        &'a mut self,
+        _cursor: &'a LogicalCursor,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_exact<'a>(
+        &'a mut self,
+        keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<crate::core::ExactPage, SourceError>> {
+        let ids: Vec<u64> = keys
+            .iter()
+            .filter_map(|key| match key.atoms() {
+                [crate::core::OrderingAtom::U64(id)] => Some(*id),
+                _ => None,
+            })
+            .collect();
+        self.seen.lock().unwrap().extend(ids.iter().copied());
+        self.entered.fetch_add(1, AtomicOrdering::SeqCst);
+        let go = Arc::clone(&self.go);
+        let records = ids
+            .into_iter()
+            .map(|id| Record {
+                ordering: OrderingValue::single_u64(id),
+                payload: bytes::Bytes::from(id.to_string()),
+            })
+            .collect();
+        Box::pin(async move {
+            while !go.load(AtomicOrdering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(crate::core::ExactPage::records(records))
+        })
+    }
+}
+
+/// Two exact fetches can be outstanding, and a third `try_send` that fails
+/// must not clear them. An empty forward read must not drain the group
+/// while either one is still unanswered.
+#[tokio::test]
+async fn two_redrives_stay_outstanding_when_a_third_send_fails() {
+    use crate::core::identity_key;
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("gate").unwrap();
+    DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("gate", 4, 8, 1),
+        "synthetic-u64",
+        None,
+        None,
+        Some(finite_run("gate")),
+    )
+    .unwrap();
+    for id in [101, 102, 103] {
+        quarantine_outside(&store, &gid, id);
+    }
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut sup =
+        GroupSupervisor::new(Arc::clone(&store)).with_runtime_config(GroupRuntimeConfig {
+            fetch_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+    let handle = sup
+        .start_group_with_source(
+            &gid,
+            Some(Box::new(HoldExact {
+                go: Arc::clone(&go),
+                entered: Arc::clone(&entered),
+                seen: Arc::clone(&seen),
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .redrive(identity_key(&OrderingValue::single_u64(101)), false)
+            .await
+            .unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(AtomicOrdering::SeqCst) < 1 {
+        assert!(Instant::now() < deadline, "first exact fetch did not start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        handle
+            .redrive(identity_key(&OrderingValue::single_u64(102)), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        handle
+            .redrive(identity_key(&OrderingValue::single_u64(103)), false)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        entered.load(AtomicOrdering::SeqCst),
+        1,
+        "the failed send must not start a third fetch or drop the first"
+    );
+    assert!(
+        sup.get_handle(&gid).is_some(),
+        "empty discovery drained the group while an exact fetch was in flight"
+    );
+    let worker = ConsumerId::new("w").unwrap();
+    handle.join(worker.clone()).await.unwrap();
+    go.store(true, AtomicOrdering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(AtomicOrdering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "queued exact fetch did not run");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let batch = handle
+            .assign_wait(&worker, Duration::from_secs(2))
+            .await
+            .expect("redriven record");
+        got.push(batch.records[0].ordering.clone());
+        handle.ack(batch.id).await.unwrap();
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            OrderingValue::single_u64(101),
+            OrderingValue::single_u64(102)
+        ]
+    );
+    let pending = store.list_redrive_pending(&gid).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].identity, OrderingValue::single_u64(103));
+    assert_eq!(seen.lock().unwrap().as_slice(), &[101, 102]);
+}
+
+struct ExactMiss;
+
+impl RecordSource for ExactMiss {
+    fn fetch_after<'a>(
+        &'a mut self,
+        _cursor: &'a LogicalCursor,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_exact<'a>(
+        &'a mut self,
+        _keys: &'a [OrderingValue],
+    ) -> BoxFuture<'a, Result<crate::core::ExactPage, SourceError>> {
+        Box::pin(async { Err(SourceError::Missing("gone".into())) })
+    }
+}
+
+/// `fetch_exact` returning an error is a reply, not a dead group task.
+#[tokio::test]
+async fn fetch_exact_error_keeps_the_group_running() {
+    use crate::core::{IdentityLedgerState, identity_key};
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("miss").unwrap();
+    persist_group(&store, "miss", 4, 8, 1);
+    quarantine_outside(&store, &gid, 201);
+    let mut sup =
+        GroupSupervisor::new(Arc::clone(&store)).with_runtime_config(GroupRuntimeConfig {
+            fetch_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+    let handle = sup
+        .start_group_with_source(&gid, Some(Box::new(ExactMiss)))
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .redrive(identity_key(&OrderingValue::single_u64(201)), false)
+            .await
+            .unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(row) = store
+            .get_identity_ledger(&gid, &OrderingValue::single_u64(201))
+            .unwrap()
+        {
+            if row.state == IdentityLedgerState::SourceMissing {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "exact miss was not recorded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sup.get_handle(&gid).is_some());
+    assert!(sup.observe().counters("miss", "synthetic").adapter_errors >= 1);
+    let worker = ConsumerId::new("w").unwrap();
+    handle.join(worker).await.unwrap();
+}
+
+/// A finite synthetic group does not read, and does not finish, before a consumer joins.
+#[tokio::test]
+async fn finite_group_waits_for_a_consumer() {
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("wait").unwrap();
+    DurableGroup::create_with_run(
+        Arc::clone(&store),
+        cfg("wait", 4, 8, 1),
+        "synthetic-u64",
+        None,
+        None,
+        Some(finite_run("wait")),
+    )
+    .unwrap();
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut sup =
+        GroupSupervisor::new(Arc::clone(&store)).with_runtime_config(GroupRuntimeConfig {
+            fetch_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+    let handle = sup
+        .start_group_with_source(
+            &gid,
+            Some(Box::new(CountingEmptySource(Arc::clone(&fetches)))),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(fetches.load(AtomicOrdering::SeqCst), 0);
+    assert!(sup.get_handle(&gid).is_some());
+    let worker = ConsumerId::new("w").unwrap();
+    handle.join(worker).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fetches.load(AtomicOrdering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "fetch did not start after join");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

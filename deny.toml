@@ -5,6 +5,7 @@ all-features = true
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "workspace"
+ignore = []
 
 [licenses]
 version = 2

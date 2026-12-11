@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
-use crate::core::{ConsumerId, CoreError, GroupConfig, GroupEngine, GroupId, OrderingValue};
+use crate::core::{
+    ConsumerId, CoreError, GroupConfig, GroupEngine, GroupId, OrderingAtom, OrderingValue, Record,
+    identity_row_key,
+};
 
 fn cfg(total: u64) -> GroupConfig {
     GroupConfig {
@@ -290,5 +293,156 @@ proptest! {
                 "missing replay of record {id} after crash"
             );
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ReconcileStep {
+    Fetch,
+    Ack,
+    Nack,
+    Crash,
+    Behind,
+    Ahead,
+}
+
+fn arb_reconcile_step() -> impl Strategy<Value = ReconcileStep> {
+    prop_oneof![
+        Just(ReconcileStep::Fetch),
+        Just(ReconcileStep::Ack),
+        Just(ReconcileStep::Nack),
+        Just(ReconcileStep::Crash),
+        Just(ReconcileStep::Behind),
+        Just(ReconcileStep::Ahead),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// In-window keys from the forward source are delivered, and the committed
+    /// cursor never moves backward. A key past the source is rediscovery: acking
+    /// it does not pull the cursor past the forward prefix. Late rows outside
+    /// the window are the store test
+    /// `reconcile_reference_model_reports_late_keys_within_watch`.
+    #[test]
+    fn reconcile_model_in_window_delivered_cursor_monotonic(
+        total in 4u64..12,
+        steps in prop::collection::vec(arb_reconcile_step(), 1..40),
+    ) {
+        let mut engine = GroupEngine::new(cfg(total)).unwrap();
+        engine.set_retry_backoff(0, 1);
+        engine.set_max_delivery_attempts(1_000);
+        engine.start().unwrap();
+        let consumers: Vec<ConsumerId> = (0..2)
+            .map(|i| ConsumerId::new(format!("c{i}")).unwrap())
+            .collect();
+        for c in &consumers {
+            engine.join_consumer(c.clone()).unwrap();
+        }
+        let mut last_committed: Option<OrderingValue> = None;
+
+        for step in steps {
+            match step {
+                ReconcileStep::Fetch => {
+                    let _ = engine.poll_fetch();
+                }
+                ReconcileStep::Ack => {
+                    if let Ok(batch) = engine.assign_batch(&consumers[0]) {
+                        let before = engine.committed_cursor().clone();
+                        let only_ahead = batch.records.iter().all(|record| {
+                            matches!(record.ordering.atoms(), [crate::core::OrderingAtom::U64(id)] if *id > total)
+                        });
+                        engine.ack(batch.id).unwrap();
+                        if only_ahead {
+                            prop_assert_eq!(engine.committed_cursor(), &before);
+                        }
+                    }
+                }
+                ReconcileStep::Nack => {
+                    if let Ok(batch) = engine.assign_batch(&consumers[1]) {
+                        let _ = engine.nack_attempt(batch.id, None, false);
+                    }
+                }
+                ReconcileStep::Crash => {
+                    let snap = engine.snapshot();
+                    let committed = snap.committed_cursor.clone();
+                    engine = GroupEngine::recover_from(snap).unwrap();
+                    engine.set_retry_backoff(0, 1);
+                    engine.set_max_delivery_attempts(1_000);
+                    for c in &consumers {
+                        engine.join_consumer(c.clone()).unwrap();
+                    }
+                    prop_assert_eq!(engine.committed_cursor(), &committed);
+                }
+                ReconcileStep::Behind => {
+                    if let Some(record) = engine.synthetic_record(&OrderingValue::single_u64(1)) {
+                        let _ = engine.ingest_rediscovery(vec![record]);
+                    }
+                }
+                ReconcileStep::Ahead => {
+                    let _ = engine.ingest_rediscovery(vec![Record {
+                        ordering: OrderingValue::single_u64(total + 1),
+                        payload: bytes::Bytes::from_static(b"z"),
+                    }]);
+                }
+            }
+            let committed = engine.committed_cursor().clone();
+            if let (Some(prev), Some(cur)) = (&last_committed, &committed) {
+                prop_assert!(cur >= prev, "committed moved backward");
+            }
+            if committed.is_some() {
+                last_committed = committed;
+            }
+        }
+
+        let mut delivered = std::collections::HashSet::new();
+        if let Some(cursor) = engine.committed_cursor() {
+            if let [crate::core::OrderingAtom::U64(n)] = cursor.atoms() {
+                for id in 1..=*n {
+                    delivered.insert(id);
+                }
+            }
+        }
+        for _ in 0..(total * 8 + 16) {
+            let _ = engine.poll_fetch();
+            let _ = engine.tick(Instant::now() + Duration::from_secs(1));
+            if let Ok(batch) = engine.assign_batch(&consumers[0]) {
+                for record in &batch.records {
+                    if let [crate::core::OrderingAtom::U64(id)] = record.ordering.atoms() {
+                        if *id <= total {
+                            delivered.insert(*id);
+                        }
+                    }
+                }
+                engine.ack(batch.id).unwrap();
+            }
+        }
+        for id in 1..=total {
+            prop_assert!(delivered.contains(&id), "key {id} was never delivered");
+        }
+        prop_assert_eq!(
+            engine.committed_cursor(),
+            &Some(OrderingValue::single_u64(total))
+        );
+    }
+}
+
+fn arb_atom() -> impl Strategy<Value = OrderingAtom> {
+    prop_oneof![
+        any::<i64>().prop_map(OrderingAtom::I64),
+        any::<u64>().prop_map(OrderingAtom::U64),
+        prop::collection::vec(any::<u8>(), 0..16).prop_map(OrderingAtom::Bytes),
+    ]
+}
+
+fn arb_ordering() -> impl Strategy<Value = OrderingValue> {
+    prop::collection::vec(arb_atom(), 1..4).prop_map(|atoms| OrderingValue::new(atoms).unwrap())
+}
+
+proptest! {
+    #[test]
+    fn identity_row_key_order_matches_ordering_value(a in arb_ordering(), b in arb_ordering()) {
+        prop_assert_eq!(a.cmp(&b), identity_row_key(&a).cmp(&identity_row_key(&b)));
     }
 }

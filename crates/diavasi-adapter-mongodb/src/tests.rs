@@ -939,6 +939,8 @@ async fn connection_loss_reconnects() {
             "order_by": int_order("id", "int64", "asc")
         })),
         secret,
+        group_id: String::new(),
+        metrics: None,
     })
     .await
     .unwrap();
@@ -1215,8 +1217,7 @@ async fn regress_b01_prefix_of_a_composite_unique_index_is_not_unique() {
 
     let err = try_group(&lab, "prefix", lab.spec(int64_order(&["a"])))
         .await
-        .err()
-        .expect("order_by [a] accepted although only (a, b) is unique");
+        .expect_err("order_by [a] accepted although only (a, b) is unique");
     assert!(err.to_string().contains("unique"), "{err}");
 
     try_group(&lab, "exact", lab.spec(int64_order(&["a", "b"])))

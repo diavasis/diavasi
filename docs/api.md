@@ -37,7 +37,7 @@ curl -s -H "$AUTH" $DIAVASI_URL/v1/status
 ```
 
 ```json
-{"version": "0.15.0", "schema_version": 3, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+{"version": "0.16.0", "schema_version": 4, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
 ```
 
 ## Connections
@@ -103,7 +103,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/groups -d
 | `batch_timeout_ms` | At least 100. A batch not acked in time is delivered again. |
 | `ordering_contract` | Optional label, at most 1024 bytes. Stored and shown, not interpreted. Defaults to `synthetic-u64`, or to the connection's `kind`. |
 | `connection_id`, `source_spec` | Both or neither. The spec keys depend on the adapter; an unknown key or a wrong type is `400`, with the key named. |
-| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`, `reconciled`. `reconciled` requires adapter capability (Postgres unique order prefix, or synthetic) and an optional `reconcile` policy. |
+| `consumption_mode` | Optional: `best_effort` (default), `monotonic`, `sealed`, `reconciled`. `reconciled` requires adapter capability. Object and file sources only accept the pairs in [docs/adapters/object.md](adapters/object.md). |
 | `reconcile` | Optional policy when mode is `reconciled`: `lookback_keys`, `scan_interval_ms`, `ledger_quota`, `max_delivery_attempts`, retry backoff fields. Defaults apply for omitted fields. |
 | `source_boundary` | Optional finite boundary. Synthetic groups with `total_records` get a synthetic boundary. Sealed adapter groups need `sealed_max_key` / `sealed_snapshot_id` on `source_spec` or this field. |
 
@@ -115,6 +115,7 @@ A group as returned:
  "batch_timeout_ms": 30000, "ordering_contract": "postgres-keyset",
  "connection_id": "pg-main", "lifecycle": "Running", "next_batch_id": 1532, "running": true,
  "consumption_mode": "best_effort", "guarantee_provenance": "operator_asserted",
+ "capabilities": {"best_effort": true, "monotonic": true, "sealed": true, "reconciled": true, "source_mode": null},
  "source_boundary": {"kind": "none"}, "run_fingerprint": "…", "run_outcome": "active", "run_id": "…"}
 ```
 
@@ -133,13 +134,40 @@ A cursor is `null` at the start of the stream, otherwise an array of tagged valu
 
 | Route | Returns |
 | --- | --- |
-| `POST /v1/groups/{id}/reconcile` | Start or continue a reconcile scan tick on a running `reconciled` group. Body: `{"dry_run": false}`. Dry-run returns the current epoch without scheduling. |
-| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows (`identity_json`, reason, attempts, timestamps). |
-| `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row so the next lookback can rediscover it. Body: `{"identity_json": "…"}`. Idempotent; never rewinds the committed cursor. |
+| `POST /v1/groups/{id}/reconcile` | Queue one reconcile page on a running reconciled group. Body: `{"dry_run": false}`. |
+| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows. |
+| `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row and schedule it again. |
 
-Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, and `late_beyond_window` when present.
+`identity` is an ordering value, the same shape as a cursor. A synthetic id is `[{"U64":42}]`. A Postgres `int8` or `timestamptz` (microseconds) is `[{"I64":42}]`. A value that is not an ordering is `400`. `dry_run: true` reports whether the row is quarantined and writes nothing. A redrive of a stopped group is stored as `redrive_pending` and applied on the next start.
 
-CLI: `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '…'`.
+Statuses:
+
+| Request | Status |
+| --- | --- |
+| Reconcile on a group that is not `reconciled` | `400` |
+| Live reconcile while the group is stopped | `409` |
+| Dry-run reconcile while stopped | `200`, `tick_requested` false |
+| Live reconcile while running | `200`, `tick_requested` and `queued` true |
+| Redrive of an identity that is not quarantined | `200`, `redriven` false |
+| Unknown group | `404` |
+
+```bash
+curl -s -H "$AUTH" -H 'content-type: application/json' \
+  $DIAVASI_URL/v1/groups/orders/quarantine/redrive \
+  -d '{"identity":[{"I64":42}],"dry_run":false}'
+```
+
+```json
+{"group_id": "orders", "identity": [{"I64": 42}], "redriven": true}
+```
+
+```json
+{"group_id": "orders", "tick_requested": true, "queued": true}
+```
+
+Diagnostics also expose `quarantine_count`, `ledger_entries`, `reconcile_epoch_id`, `reconcile_rediscovered`, `late_beyond_window`, `dropped_bands`, `source_missing`, and `reconcile_state` (`active` or `quota_exhausted`) when present. `source_missing` counts ledger identities a reconcile page walked past and did not return. It is not a quarantine reason.
+
+CLI: `diavasi group create --consumption-mode reconciled --lookback-keys 2 --scan-interval-ms 200`, `diavasi group reconcile`, `diavasi group quarantine`, `diavasi group redrive --identity '[{"I64":42}]' --dry-run`. `--scan-interval-ms` is the reconcile scan period. Omitting it leaves the default of 5000. The minimum is 100.
 
 ## Store backup
 

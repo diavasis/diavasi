@@ -212,6 +212,8 @@ impl Lab {
                 .unwrap(),
             source_spec: spec,
             secret: b"unused".to_vec(),
+            group_id: String::new(),
+            metrics: None,
         }
     }
 }
