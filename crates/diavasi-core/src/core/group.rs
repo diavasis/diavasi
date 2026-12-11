@@ -146,27 +146,6 @@ pub struct TickOutcome {
     pub quarantine: Vec<(Vec<OrderingValue>, u32)>,
 }
 
-/// One consumer group's state and rules, without I/O.
-///
-/// Fetch fills the buffer from the source, `assign_batch` moves records from
-/// the buffer to a consumer, `ack` completes them, and `tick` returns batches
-/// whose consumer took too long. The committed cursor advances across a
-/// contiguous run of acked records.
-///
-/// ```
-/// use std::time::Duration;
-/// use diavasi::core::{ConsumerId, GroupConfig, GroupEngine, GroupId, OrderingValue};
-///
-/// let mut engine = GroupEngine::new(GroupConfig {
-///     group_id: GroupId::new("demo")?,
-///     total_records: 8,
-///     payload_size: 16,
-///     max_buffer_records: 4,
-///     max_buffer_bytes: 4096,
-///     batch_max_records: 2,
-///     batch_timeout: Duration::from_secs(30),
-/// })?;
-/// engine.start()?;
 /// Joined consumer, as the control plane reports it. Process-local.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerActivity {
@@ -192,6 +171,27 @@ struct ConsumerLive {
     samples: VecDeque<(u64, u64)>,
 }
 
+/// One consumer group's state and rules, without I/O.
+///
+/// Fetch fills the buffer from the source, `assign_batch` moves records from
+/// the buffer to a consumer, `ack` completes them, and `tick` returns batches
+/// whose consumer took too long. The committed cursor advances across a
+/// contiguous run of acked records.
+///
+/// ```
+/// use std::time::Duration;
+/// use diavasi::core::{ConsumerId, GroupConfig, GroupEngine, GroupId, OrderingValue};
+///
+/// let mut engine = GroupEngine::new(GroupConfig {
+///     group_id: GroupId::new("demo")?,
+///     total_records: 8,
+///     payload_size: 16,
+///     max_buffer_records: 4,
+///     max_buffer_bytes: 4096,
+///     batch_max_records: 2,
+///     batch_timeout: Duration::from_secs(30),
+/// })?;
+/// engine.start()?;
 /// let worker = ConsumerId::new("worker-1")?;
 /// engine.join_consumer(worker.clone())?;
 /// assert_eq!(engine.poll_fetch()?, 4, "fills the buffer to its cap");

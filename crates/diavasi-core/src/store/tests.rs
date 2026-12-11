@@ -590,7 +590,7 @@ fn schema_version_too_new_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ),
         "{err:?}"
@@ -624,7 +624,7 @@ fn schema_version_too_old_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 0,
-                supported: 4
+                supported: 5
             }
         ),
         "{err:?}"

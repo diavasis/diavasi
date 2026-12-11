@@ -31,8 +31,7 @@ const HTMX_JS: &[u8] = include_bytes!("../../assets/console/htmx.min.js");
 const CONSOLE_JS: &[u8] = include_bytes!("../../assets/console/console.js");
 const CONSOLE_CSS: &[u8] = include_bytes!("../../assets/console/console.css");
 
-const REJECTED: &str =
-    "<div class=\"page rounded-xl border border-danger bg-danger-bg px-3.5 py-3 text-danger\"><p id=\"token-rejected\" class=\"m-0\">The token was rejected.</p></div>";
+const REJECTED: &str = "<div class=\"page rounded-xl border border-danger bg-danger-bg px-3.5 py-3 text-danger\"><p id=\"token-rejected\" class=\"m-0\">The token was rejected.</p></div>";
 
 /// Console routes. Merge onto the control router only when `--console` is set.
 pub fn routes() -> Router<AppState> {
@@ -95,14 +94,12 @@ fn shown<T: serde::Serialize>(value: &T) -> String {
 
 /// A per-second rate as a whole number. The API keeps the precise value.
 fn shown_rate(value: f64) -> String {
-    let rounded = if value.is_finite() { value.round() } else { 0.0 };
+    let rounded = if value.is_finite() {
+        value.round()
+    } else {
+        0.0
+    };
     shown(&(rounded as i64))
-}
-
-fn is_rate_pointer(pointer: &str) -> bool {
-    pointer.ends_with("_per_sec")
-        || pointer.ends_with("_per_sec_5")
-        || pointer.ends_with("_per_sec_60")
 }
 
 fn encode(value: &str) -> String {
@@ -373,7 +370,11 @@ fn summary_row(base: &str, index: usize, row: &GroupSummaryRow) -> Row {
             ),
             cell(&format!("{pointer}/kind"), &row.kind, None),
             mode,
-            pill(&format!("{pointer}/state"), &row.state, tone_for(&row.state)),
+            pill(
+                &format!("{pointer}/state"),
+                &row.state,
+                tone_for(&row.state),
+            ),
             num(
                 &format!("{pointer}/consumer_count"),
                 &shown(&row.consumer_count),
@@ -725,7 +726,11 @@ async fn group_page(
         contract: shown(&group.ordering_contract),
         contract_field: format!("/v1/groups/{id}#/ordering_contract"),
         has_run: group.run_id.is_some(),
-        run_id: group.run_id.as_deref().map(display_text).unwrap_or_default(),
+        run_id: group
+            .run_id
+            .as_deref()
+            .map(display_text)
+            .unwrap_or_default(),
         run_field: format!("/v1/groups/{id}#/run_id"),
         bar: bar(&parts),
         acked: shown(&diag.records_acked),
@@ -1020,10 +1025,7 @@ async fn reconcile_page(
                             },
                         ),
                         num(&format!("{base}/scanned"), &shown(&epoch.scanned)),
-                        num(
-                            &format!("{base}/rediscovered"),
-                            &shown(&epoch.rediscovered),
-                        ),
+                        num(&format!("{base}/rediscovered"), &shown(&epoch.rediscovered)),
                         num(
                             &format!("{base}/late_beyond_window"),
                             &shown(&epoch.late_beyond_window),
@@ -1365,6 +1367,13 @@ struct QuarantinePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_rate_pointer(pointer: &str) -> bool {
+        pointer.ends_with("_per_sec")
+            || pointer.ends_with("_per_sec_5")
+            || pointer.ends_with("_per_sec_60")
+    }
+
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;

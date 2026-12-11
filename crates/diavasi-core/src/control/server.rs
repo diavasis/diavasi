@@ -291,7 +291,7 @@ pub async fn serve_on(
     service.resume_groups().await;
 
     let rate_svc = Arc::clone(&service);
-    tokio::spawn(async move {
+    let rates = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -352,6 +352,8 @@ pub async fn serve_on(
         },
     };
 
+    rates.abort();
+    let _ = rates.await;
     supervise.abort();
     let _ = supervise.await;
     // `select!` may already have taken the data plane's result.

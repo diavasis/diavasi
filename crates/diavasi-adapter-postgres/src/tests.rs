@@ -1551,6 +1551,33 @@ async fn wait_late_delta(
     }
 }
 
+/// Wait until a departed window has a stored row count. That count is the
+/// baseline: an insert into the band before this returns is invisible to
+/// `late_beyond_window`.
+async fn wait_band_baseline(
+    service: &diavasi::control::ControlService,
+    group: &str,
+    limit: Duration,
+) {
+    let started = std::time::Instant::now();
+    loop {
+        let view = service
+            .reconcile(group, diavasi::control::ReconcileRequest { dry_run: false })
+            .await
+            .unwrap();
+        let ready = view.epoch.as_ref().is_some_and(|epoch| {
+            epoch.late_beyond_window == 0 && epoch.bands.iter().any(|band| band.count.is_some())
+        });
+        if ready {
+            return;
+        }
+        if started.elapsed() > limit {
+            panic!("band baseline was not stored: {:?}", view.epoch);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A row inserted into a band that has already left the window is reported, not delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_visibility_outside_window_not_discovered() {
@@ -1599,8 +1626,7 @@ async fn late_visibility_outside_window_not_discovered() {
         )
         .await;
         assert_eq!(got, vec![11, 12]);
-        let epoch_at_frontier =
-            wait_reconcile_epoch(&lab.service, "late_out", 1, Duration::from_secs(8)).await;
+        wait_reconcile_epoch(&lab.service, "late_out", 1, Duration::from_secs(8)).await;
         assert_eq!(
             lab.service
                 .diagnostics("late_out")
@@ -1629,25 +1655,10 @@ async fn late_visibility_outside_window_not_discovered() {
         )
         .await;
         assert_eq!(advanced, vec![20, 21]);
-        // Two epochs after the frontier moves: one may finish the old window,
-        // the next records the band baseline.
-        let _epoch_after_advance = wait_reconcile_epoch(
-            &lab.service,
-            "late_out",
-            epoch_at_frontier + 2,
-            Duration::from_secs(8),
-        )
-        .await;
-        assert_eq!(
-            lab.service
-                .diagnostics("late_out")
-                .await
-                .unwrap()
-                .late_beyond_window
-                .unwrap_or(0),
-            0,
-            "the first count of a band is a baseline"
-        );
+        // Epoch ids advance when a scan starts, before the departed window is
+        // counted. Inserting before that count is stored makes the late row
+        // part of the baseline.
+        wait_band_baseline(&lab.service, "late_out", Duration::from_secs(8)).await;
 
         lab.admin
             .execute(
