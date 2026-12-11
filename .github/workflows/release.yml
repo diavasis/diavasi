@@ -126,6 +126,10 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
+          # rust-toolchain.toml selects 1.97.1. The toolchain action's
+          # `targets` input is applied to stable, so the cross target has to
+          # be added to the toolchain Cargo actually uses.
+          rustup target add "${{ matrix.target }}"
           if [ "${{ matrix.asset }}" = "macos-x86_64" ]; then
             export CMAKE_OSX_ARCHITECTURES=x86_64
           fi
