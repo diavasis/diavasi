@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
@@ -33,6 +34,14 @@ pub struct ControlService {
     /// The key lives only in this process. Secrets sealed with it could not
     /// be opened after a restart, so connection create is refused.
     ephemeral_key: bool,
+    started: Instant,
+    /// Full summary rows for the current unix second. Filters and pages are
+    /// applied to this list, so many tabs share one computation.
+    summary_cache: StdMutex<Option<(u64, Vec<super::dto::GroupSummaryRow>)>>,
+    /// Nonzero in tests. Zero uses the system clock.
+    now_ms: AtomicU64,
+    /// How many times the summary cache missed.
+    summary_fills: AtomicU64,
 }
 
 impl ControlService {
@@ -45,7 +54,41 @@ impl ControlService {
             supervisor: Arc::new(Mutex::new(supervisor)),
             bind: bind.into(),
             ephemeral_key: false,
+            started: Instant::now(),
+            summary_cache: StdMutex::new(None),
+            now_ms: AtomicU64::new(0),
+            summary_fills: AtomicU64::new(0),
         }
+    }
+
+    /// Pin the clock used by rates and the summary cache. `0` returns to the
+    /// system clock.
+    pub fn set_now_ms(&self, now_ms: u64) {
+        self.now_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    fn now_ms(&self) -> u64 {
+        match self.now_ms.load(Ordering::Relaxed) {
+            0 => crate::samples::system_now_ms(),
+            now => now,
+        }
+    }
+
+    /// Summary computations since the process started. Tests check the cache.
+    pub fn summary_fills(&self) -> u64 {
+        self.summary_fills.load(Ordering::Relaxed)
+    }
+
+    /// Process-local counters. The console and the tests read the same book the
+    /// runtime writes.
+    pub async fn observe(&self) -> crate::observe::Observe {
+        self.supervisor.lock().await.observe()
+    }
+
+    /// One rate sample, using the service clock. `serve` calls this every second.
+    pub async fn sample_rates(&self) {
+        let observe = self.supervisor.lock().await.observe();
+        observe.sample_rates(self.now_ms());
     }
 
     /// Mark the store key as temporary. Connection create is then refused.
@@ -179,6 +222,8 @@ impl ControlService {
             schema_version: self.store.schema_version(),
             running_groups: running,
             bind: self.bind.clone(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            store_bytes: self.store.file_bytes(),
         }
     }
 
@@ -541,18 +586,31 @@ impl ControlService {
     pub async fn list_consumers(&self, id: &str) -> ControlResult<ConsumersView> {
         let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
         let handle = self.supervisor.lock().await.get_handle(&gid);
-        let consumers = match handle {
-            Some(h) => h
-                .list_consumers()
-                .await?
-                .into_iter()
-                .map(|c| c.to_string())
-                .collect(),
-            None => Vec::new(),
+        let (consumers, details) = match handle {
+            Some(h) => {
+                let snap = h.live_snapshot().await?;
+                let ids = snap.consumers.iter().map(|c| c.to_string()).collect();
+                let now = self.now_ms();
+                let details = snap
+                    .consumer_activity
+                    .into_iter()
+                    .map(|row| super::dto::ConsumerDetailView {
+                        id: row.id.to_string(),
+                        connected_since_ms: row.connected_since_ms,
+                        inflight_records: row.inflight_records,
+                        acked_total: row.acked_total,
+                        ack_per_sec: crate::samples::per_sec(&row.ack_samples, now, 5_000),
+                        last_ack_ms: row.last_ack_ms,
+                    })
+                    .collect();
+                (ids, details)
+            }
+            None => (Vec::new(), Vec::new()),
         };
         Ok(ConsumersView {
             group_id: id.to_string(),
             consumers,
+            details,
         })
     }
 
@@ -593,6 +651,15 @@ impl ControlService {
             rec.run.as_ref().is_some_and(|run| run.boundary.is_finite())
                 && snap.consumers.is_empty()
         });
+        let now = self.now_ms();
+        let rates = observe.rates(gid.as_str(), now);
+        let last_error = observe.last_error(gid.as_str());
+        let (rows_left, rows_left_at_ms) = rows_left_for(
+            &rec,
+            &committed_cursor,
+            observe.rows_left(gid.as_str()),
+            now,
+        );
         Ok(DiagnosticsView {
             group_id: id.to_string(),
             running,
@@ -639,7 +706,7 @@ impl ControlService {
                 .and_then(|outcome| outcome.last_stop_reason.as_ref())
                 .map(ToString::to_string),
             recovered: outcome.map(|outcome| outcome.recovered).unwrap_or(false),
-            quarantine_count: Some(self.store.list_quarantine(&gid)?.len() as u64),
+            quarantine_count: Some(self.store.count_quarantine(&gid)?),
             reconcile_epoch_id: epoch.as_ref().map(|e| e.epoch_id),
             reconcile_rediscovered: epoch.as_ref().map(|e| e.rediscovered),
             late_beyond_window: epoch.as_ref().map(|e| e.late_beyond_window),
@@ -657,19 +724,40 @@ impl ControlService {
             }),
             source_missing: epoch.as_ref().map(|e| e.source_missing),
             waiting_for_consumer,
+            fetched_per_sec_5: rates.fetched_per_sec_5,
+            fetched_per_sec_60: rates.fetched_per_sec_60,
+            delivered_per_sec_5: rates.delivered_per_sec_5,
+            delivered_per_sec_60: rates.delivered_per_sec_60,
+            acked_per_sec_5: rates.acked_per_sec_5,
+            acked_per_sec_60: rates.acked_per_sec_60,
+            last_error_class: last_error.as_ref().map(|err| err.class.clone()),
+            last_error_at_ms: last_error.as_ref().map(|err| err.at_ms),
+            last_error_message: last_error.as_ref().map(|err| err.message.clone()),
+            rows_left,
+            rows_left_at_ms,
         })
     }
 
     /// `GET /v1/groups/{id}/quarantine`.
-    pub async fn list_quarantine(&self, id: &str) -> ControlResult<QuarantineListView> {
+    ///
+    /// `limit == None` returns every row and no cursor, matching v0.16.
+    /// A limit is capped at 200. `after` is the opaque order key.
+    pub async fn list_quarantine(
+        &self,
+        id: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> ControlResult<QuarantineListView> {
         let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let entries = self.store.list_quarantine(&gid)?;
+        let limit = limit.map(|limit| limit.clamp(1, 200));
+        let (entries, next) = self.store.list_quarantine_page(&gid, after, limit)?;
         Ok(QuarantineListView {
             group_id: id.to_string(),
             entries,
+            next,
         })
     }
 
@@ -810,6 +898,261 @@ impl ControlService {
         }
         Ok(())
     }
+
+    /// `GET /v1/groups/summary`.
+    pub async fn group_summary(
+        &self,
+        after: Option<&str>,
+        limit: Option<usize>,
+        query: Option<&str>,
+        attention_only: bool,
+    ) -> ControlResult<super::dto::GroupSummaryView> {
+        let now = self.now_ms();
+        let second = now / 1000;
+        let cached = self
+            .summary_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .filter(|(at, _)| *at == second)
+            .map(|(_, rows)| rows.clone());
+        let rows = if let Some(rows) = cached {
+            rows
+        } else {
+            let built = self.build_summary_rows(now).await?;
+            self.summary_fills.fetch_add(1, Ordering::Relaxed);
+            *self
+                .summary_cache
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some((second, built.clone()));
+            built
+        };
+        let filtered: Vec<_> = rows
+            .into_iter()
+            .filter(|row| query.is_none_or(|q| q.is_empty() || row.group_id.contains(q)))
+            .filter(|row| !attention_only || row.attention)
+            .collect();
+        let running = filtered
+            .iter()
+            .filter(|row| row.lifecycle == GroupLifecycle::Running)
+            .count() as u64;
+        let delivered_per_sec = filtered.iter().map(|row| row.delivered_per_sec).sum();
+        let acked_per_sec = filtered.iter().map(|row| row.ack_per_sec).sum();
+        let checkpoint_lag = filtered.iter().map(|row| row.checkpoint_lag).sum();
+        let quarantined = filtered.iter().map(|row| row.quarantine_count).sum();
+        let total = filtered.len() as u64;
+        let limit = limit.unwrap_or(50).clamp(1, 100);
+        let mut passed = after.is_none();
+        let mut page = Vec::new();
+        for row in &filtered {
+            if !passed {
+                if after == Some(row.group_id.as_str()) {
+                    passed = true;
+                }
+                continue;
+            }
+            page.push(row.clone());
+            if page.len() > limit {
+                break;
+            }
+        }
+        let more = page.len() > limit;
+        page.truncate(limit);
+        let next = if more {
+            page.last().map(|row| row.group_id.clone())
+        } else {
+            None
+        };
+        Ok(super::dto::GroupSummaryView {
+            groups: page,
+            next,
+            running,
+            total,
+            delivered_per_sec,
+            acked_per_sec,
+            checkpoint_lag,
+            quarantined,
+        })
+    }
+
+    async fn build_summary_rows(
+        &self,
+        now: u64,
+    ) -> ControlResult<Vec<super::dto::GroupSummaryRow>> {
+        let ids: Vec<String> = self
+            .store
+            .list_groups()?
+            .into_iter()
+            .map(|group| group.group_id().to_string())
+            .collect();
+        let mut rows = Vec::new();
+        for id in ids {
+            let diag = self.diagnostics(&id).await?;
+            let group = self.get_group(&id).await?;
+            let age = diag.last_error_at_ms.map(|at| now.saturating_sub(at));
+            let attention = diag.lifecycle == GroupLifecycle::Failed
+                || group.run_outcome == Some(crate::core::RunOutcome::Failed)
+                || diag.waiting_for_consumer
+                || diag.quarantine_count.unwrap_or(0) > 0
+                || age.is_some_and(|age| age <= 10 * 60 * 1000);
+            let kind = self.adapter_label(&GroupId::new(&id).expect("listed id"))?;
+            rows.push(super::dto::GroupSummaryRow {
+                group_id: id,
+                kind,
+                mode: group.consumption_mode.map(|mode| mode.as_str().to_string()),
+                provenance: group
+                    .guarantee_provenance
+                    .map(|prov| prov.as_str().to_string()),
+                lifecycle: diag.lifecycle,
+                run_outcome: group.run_outcome,
+                waiting_for_consumer: diag.waiting_for_consumer,
+                consumer_count: diag.consumers.len() as u64,
+                buffered: diag.buffer_records,
+                inflight: diag.inflight_records,
+                ack_per_sec: diag.acked_per_sec_5,
+                delivered_per_sec: diag.delivered_per_sec_5,
+                checkpoint_lag: diag.checkpoint_lag,
+                quarantine_count: diag.quarantine_count.unwrap_or(0),
+                last_error_age_ms: age,
+                attention,
+                state: super::dto::operator_state(
+                    diag.lifecycle,
+                    group.run_outcome,
+                    diag.waiting_for_consumer,
+                )
+                .to_string(),
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.attention
+                .cmp(&a.attention)
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        });
+        Ok(rows)
+    }
+
+    /// `GET /v1/groups/{id}/metrics`.
+    pub async fn group_metrics(&self, id: &str) -> ControlResult<super::dto::GroupMetricsView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if self.store.get_group(&gid)?.is_none() {
+            return Err(ControlError::NotFound(format!("group not found: {id}")));
+        }
+        let text = self.encode_metrics().await;
+        let mut samples = Vec::new();
+        for line in text.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if !line.contains(&format!("group_id=\"{id}\"")) {
+                continue;
+            }
+            let Some((head, value)) = line.rsplit_once(' ') else {
+                continue;
+            };
+            let Ok(value) = value.parse::<f64>() else {
+                continue;
+            };
+            let (name, labels) = split_metric(head);
+            samples.push(super::dto::MetricSampleView {
+                name,
+                labels,
+                value,
+            });
+            if samples.len() == 200 {
+                break;
+            }
+        }
+        Ok(super::dto::GroupMetricsView {
+            group_id: id.to_string(),
+            samples,
+        })
+    }
+
+    /// `GET /v1/groups/{id}/reconcile/history`.
+    pub fn reconcile_history(
+        &self,
+        id: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> ControlResult<super::dto::ReconcileHistoryView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if self.store.get_group(&gid)?.is_none() {
+            return Err(ControlError::NotFound(format!("group not found: {id}")));
+        }
+        let limit = limit.unwrap_or(50).clamp(1, 50);
+        let (epochs, next) = self.store.list_reconcile_history(&gid, after, limit)?;
+        Ok(super::dto::ReconcileHistoryView {
+            group_id: id.to_string(),
+            epochs,
+            next,
+        })
+    }
+
+    /// `GET /v1/groups/{id}/redrive`.
+    pub fn redrive_audit(
+        &self,
+        id: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> ControlResult<super::dto::RedriveAuditView> {
+        let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if self.store.get_group(&gid)?.is_none() {
+            return Err(ControlError::NotFound(format!("group not found: {id}")));
+        }
+        let limit = limit.unwrap_or(50).clamp(1, 200);
+        let (entries, next) = self.store.list_redrive_audit(&gid, after, limit)?;
+        Ok(super::dto::RedriveAuditView {
+            group_id: id.to_string(),
+            entries,
+            next,
+        })
+    }
+}
+
+fn rows_left_for(
+    rec: &crate::store::GroupRecord,
+    cursor: &crate::core::LogicalCursor,
+    cached: Option<crate::samples::RowsLeftSample>,
+    now_ms: u64,
+) -> (Option<u64>, Option<u64>) {
+    use crate::core::{ConsumptionMode, OrderingAtom, SourceBoundary};
+    let Some(run) = rec.run.as_ref() else {
+        return (None, None);
+    };
+    if run.mode != ConsumptionMode::Sealed || !run.boundary.is_finite() {
+        return (None, None);
+    }
+    if let SourceBoundary::SyntheticTotal { total_records } = run.boundary {
+        let done = cursor
+            .as_ref()
+            .and_then(|value| match value.atoms() {
+                [OrderingAtom::U64(n)] => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(0);
+        return (Some(total_records.saturating_sub(done)), Some(now_ms));
+    }
+    match cached {
+        Some(sample) => (sample.value, Some(sample.at_ms)),
+        None => (None, None),
+    }
+}
+
+fn split_metric(head: &str) -> (String, Vec<(String, String)>) {
+    let Some(brace) = head.find('{') else {
+        return (head.to_string(), Vec::new());
+    };
+    let name = head[..brace].to_string();
+    let body = head[brace + 1..].trim_end_matches('}');
+    let mut labels = Vec::new();
+    for part in body.split(',') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').to_string();
+        labels.push((key.trim().to_string(), value));
+    }
+    (name, labels)
 }
 
 fn connection_view(rec: &ConnectionRecord) -> ConnectionView {

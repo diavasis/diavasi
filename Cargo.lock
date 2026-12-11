@@ -121,6 +121,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "askama"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d4744ed2eef2645831b441d8f5459689ade2ab27c854488fbab1fbe94fce1a7"
+dependencies = [
+ "askama_derive",
+ "itoa",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "askama_derive"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d661e0f57be36a5c14c48f78d09011e67e0cb618f269cca9f2fd8d15b68c46ac"
+dependencies = [
+ "askama_parser",
+ "basic-toml",
+ "memchr",
+ "proc-macro2",
+ "quote",
+ "rustc-hash",
+ "serde",
+ "serde_derive",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "askama_parser"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf315ce6524c857bb129ff794935cf6d42c82a6cff60526fe2a63593de4d0d4f"
+dependencies = [
+ "memchr",
+ "serde",
+ "serde_derive",
+ "winnow",
+]
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -352,6 +394,15 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "basic-toml"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bit-set"
@@ -988,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1017,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-mongodb"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1032,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-object"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1050,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-postgres"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1069,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-redis"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "diavasi-core",
@@ -1084,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-adapter-scylla"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1103,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "diavasi-bench"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1123,9 +1174,10 @@ dependencies = [
 
 [[package]]
 name = "diavasi-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
+ "askama",
  "axum 0.8.9",
  "bytes",
  "chacha20poly1305",
@@ -5081,6 +5133,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "wit-bindgen"

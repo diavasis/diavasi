@@ -319,6 +319,7 @@ async fn consume(test: &AdapterTest, prepared: &Prepared) -> Result<Report, Stri
         tls_key: None,
         source_factory: Some(Arc::new(RoutingFactory::installed())),
         checkpoint_interval: std::time::Duration::ZERO,
+        console: false,
         tls_san: Vec::new(),
         http_tls_cert: None,
         http_tls_key: None,

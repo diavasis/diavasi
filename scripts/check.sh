@@ -76,6 +76,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace \
 
 echo "==> test"
 cargo test --all --all-features
+# The console feature is on in the line above. This is the build without it:
+# `/console` must be absent when askama is not compiled in.
+cargo test -p diavasi-core --lib console_is_absent_without_the_feature
 
 echo "==> deny"
 cargo deny check

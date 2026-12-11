@@ -268,6 +268,52 @@ pub struct ReconcileEpoch {
     /// atom and leaves rows above it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_frontier: Option<super::ordering::OrderingValue>,
+    /// Unix milliseconds when this epoch id was first written. Absent on rows
+    /// migrated from schema 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// Unix milliseconds when `completed` first became true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    /// Records the epoch's scans returned. Not a source `COUNT`.
+    #[serde(default)]
+    pub scanned: u64,
+}
+
+/// One finished or in-progress epoch, kept for the console history.
+///
+/// At most 50 of these are stored per group. Times are absent when the row
+/// was seeded from a schema 4 epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReconcileEpochSummary {
+    /// Epoch id.
+    pub epoch_id: u64,
+    /// When the epoch was first written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// When the epoch completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    /// `active`, `completed`, or `quota_exhausted`.
+    pub state: String,
+    /// Records returned by scans in this epoch.
+    #[serde(default)]
+    pub scanned: u64,
+    /// Identities rediscovered.
+    #[serde(default)]
+    pub rediscovered: u64,
+    /// Ledger identities a page walked past.
+    #[serde(default)]
+    pub source_missing: u64,
+    /// Late rows beyond the window.
+    #[serde(default)]
+    pub late_beyond_window: u64,
+    /// Ledger size at the time of the write.
+    #[serde(default)]
+    pub ledger_rows: u64,
+    /// `finished_ms - started_ms` when both are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// A fixed key range counted once when it left the window, then recounted.

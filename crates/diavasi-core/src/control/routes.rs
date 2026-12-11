@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::IntoResponse;
@@ -24,7 +24,15 @@ pub struct AppState {
 }
 
 /// The control-plane routes. `docs/api.md` describes each one.
+/// The console is not mounted; [`router_with`] mounts it when the flag is on.
 pub fn router(state: AppState) -> Router {
+    router_with(state, false)
+}
+
+/// The control-plane routes. `console` mounts `/console` when this crate is
+/// built with the `console` feature. Without that feature the flag is ignored
+/// and `/console` is absent.
+pub fn router_with(state: AppState, console: bool) -> Router {
     let authed = Router::new()
         .route("/v1/status", get(status))
         .route("/metrics", get(metrics))
@@ -37,6 +45,7 @@ pub fn router(state: AppState) -> Router {
             get(get_connection).delete(delete_connection),
         )
         .route("/v1/groups", get(list_groups).post(create_group))
+        .route("/v1/groups/summary", get(group_summary))
         .route("/v1/groups/{id}", get(get_group).delete(delete_group))
         .route("/v1/groups/{id}/start", post(start_group))
         .route("/v1/groups/{id}/pause", post(pause_group))
@@ -46,6 +55,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/groups/{id}/checkpoint", get(checkpoint))
         .route("/v1/groups/{id}/diagnostics", get(diagnostics))
         .route("/v1/groups/{id}/quarantine", get(list_quarantine))
+        .route("/v1/groups/{id}/metrics", get(group_metrics))
+        .route("/v1/groups/{id}/reconcile/history", get(reconcile_history))
+        .route("/v1/groups/{id}/redrive", get(redrive_audit))
         .route(
             "/v1/groups/{id}/quarantine/redrive",
             post(redrive_quarantine),
@@ -57,12 +69,31 @@ pub fn router(state: AppState) -> Router {
             require_bearer,
         ));
 
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
-        .merge(authed)
-        .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
+        .merge(authed);
+    #[cfg(feature = "console")]
+    let mount_console = console;
+    #[cfg(not(feature = "console"))]
+    let mount_console = false;
+    #[cfg(feature = "console")]
+    if mount_console {
+        app = app.merge(super::console::routes());
+    }
+    if !mount_console {
+        app = app
+            .route("/console", get(console_absent))
+            .route("/console/{*path}", get(console_absent));
+    }
+    #[cfg(not(feature = "console"))]
+    let _ = console;
+    app.layer(RequestBodyLimitLayer::new(BODY_LIMIT))
         .with_state(state)
+}
+
+async fn console_absent() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 async fn health() -> &'static str {
@@ -192,11 +223,83 @@ async fn diagnostics(
     Ok(Json(state.service.diagnostics(&id).await?))
 }
 
+#[derive(serde::Deserialize)]
+struct PageQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct SummaryQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+    q: Option<String>,
+    attention: Option<String>,
+}
+
+async fn group_summary(
+    State(state): State<AppState>,
+    Query(query): Query<SummaryQuery>,
+) -> ControlResult<Json<super::dto::GroupSummaryView>> {
+    let attention = query
+        .attention
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
+    Ok(Json(
+        state
+            .service
+            .group_summary(
+                query.after.as_deref(),
+                query.limit,
+                query.q.as_deref(),
+                attention,
+            )
+            .await?,
+    ))
+}
+
 async fn list_quarantine(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
 ) -> ControlResult<Json<super::dto::QuarantineListView>> {
-    Ok(Json(state.service.list_quarantine(&id).await?))
+    Ok(Json(
+        state
+            .service
+            .list_quarantine(&id, query.after.as_deref(), query.limit)
+            .await?,
+    ))
+}
+
+async fn group_metrics(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ControlResult<Json<super::dto::GroupMetricsView>> {
+    Ok(Json(state.service.group_metrics(&id).await?))
+}
+
+async fn reconcile_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ControlResult<Json<super::dto::ReconcileHistoryView>> {
+    Ok(Json(state.service.reconcile_history(
+        &id,
+        query.after.as_deref(),
+        query.limit,
+    )?))
+}
+
+async fn redrive_audit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> ControlResult<Json<super::dto::RedriveAuditView>> {
+    Ok(Json(state.service.redrive_audit(
+        &id,
+        query.after.as_deref(),
+        query.limit,
+    )?))
 }
 
 async fn redrive_quarantine(

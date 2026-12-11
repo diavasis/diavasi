@@ -17,6 +17,7 @@ path = "src/lib.rs"
 # build QUIC and WebTransport.
 default = []
 transport-bench = ["dep:quinn", "dep:hdrhistogram", "dep:sysinfo", "dep:wtransport"]
+console = ["dep:askama"]
 
 [dependencies]
 anyhow.workspace = true
@@ -52,6 +53,7 @@ axum.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 http-body-util.workspace = true
+askama = { version = "0.13", optional = true }
 
 [build-dependencies]
 tonic-build.workspace = true

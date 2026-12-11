@@ -1,0 +1,48 @@
+<div class="page" hx-get="{{ self_href }}" hx-trigger="every 5s" hx-target="#content">
+{% include "console/meta.html" %}
+{% include "console/crumb.html" %}
+{% include "console/tabs.html" %}
+<section class="rounded-xl border border-line px-3.5 py-3">
+<h2 class="m-0 mb-2 text-[13px] font-medium">Quarantine</h2>
+{% if has_empty %}
+<p class="m-0 max-w-xl text-muted">{{ empty }}</p>
+{% else %}
+<div class="overflow-x-auto">
+<table class="w-full table-fixed border-collapse">
+<thead>
+<tr>
+<th class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Identity</th>
+<th class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Reason</th>
+<th class="border-b border-line-strong px-1 py-1.5 text-right text-xs font-medium text-muted tabular-nums">Attempts</th>
+<th class="w-[28%] border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">History</th>
+</tr>
+</thead>
+<tbody>
+{% for row in entries %}
+<tr>
+<td class="overflow-hidden text-ellipsis whitespace-nowrap border-b border-line px-1 py-[7px] align-top"><span class="value font-mono text-xs" data-field="{{ row.identity_field }}">{{ row.identity }}</span></td>
+<td class="border-b border-line px-1 py-[7px] align-top"><span class="value pill {{ row.reason_tone }}" data-field="{{ row.reason_field }}">{{ row.reason }}</span></td>
+<td class="border-b border-line px-1 py-[7px] text-right align-top tabular-nums"><span class="value" data-field="{{ row.attempts_field }}">{{ row.attempts }}</span></td>
+<td class="border-b border-line px-1 py-[7px] align-top whitespace-normal">
+{% if row.has_history %}
+<table class="w-full border-collapse">
+<tbody>
+{% for note in row.history %}
+<tr>{% for cell in note.cells %}<td class="px-1 py-0.5 align-top {% if cell.numeric %}text-right tabular-nums{% endif %}"><span class="value text-xs {% if cell.mono %}font-mono{% endif %} {% if cell.when %}when{% endif %}" {% if cell.when %}data-ms="{{ cell.text }}"{% endif %} data-field="{{ cell.field }}">{{ cell.text }}</span></td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p class="m-0 mt-1.5 flex flex-wrap items-center gap-2 text-xs"><span class="text-muted">Redrive with</span> <code class="cli rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{{ row.command }}</code> <button type="button" class="copy rounded-md bg-neutral px-2 py-0.5 text-xs text-ink">Copy</button></p>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% if has_next %}
+<p class="mt-2.5 mb-0"><a class="text-accent no-underline" href="{{ next_push }}" hx-get="{{ next_href }}" hx-target="#content" hx-push-url="{{ next_push }}">Next page</a></p>
+{% endif %}
+</section>
+</div>

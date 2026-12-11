@@ -97,6 +97,11 @@ pub enum RuntimeCommand {
         /// The records those identities currently have, or why the read failed.
         result: Result<crate::core::ExactPage, SourceError>,
     },
+    /// A sealed-run rows-left count finished. `None` means the statement timed out.
+    RowsLeftFetched {
+        /// The count, a source error, or a timeout (`None`).
+        result: Option<Result<u64, SourceError>>,
+    },
     /// Read positions, counts, and consumers in one call.
     LiveSnapshot {
         /// Receives the snapshot.
@@ -156,6 +161,8 @@ pub struct LiveSnapshot {
     pub max_buffer_bytes: usize,
     /// Joined consumers, sorted.
     pub consumers: Vec<ConsumerId>,
+    /// Per-consumer counters. Empty when the engine has not recorded a join.
+    pub consumer_activity: Vec<crate::core::ConsumerActivity>,
 }
 
 /// Buffer and in-flight counts with the buffer caps.

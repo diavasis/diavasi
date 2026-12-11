@@ -570,8 +570,8 @@ Stage tutorials and reviews live under [docs/](docs/).
 | v0.14.0 | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
 | v0.15.0 | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
 | v0.15.1 | Not released. The schema 4 migration from tag v0.15.0 is the v0.16.0 upgrade | Not tagged |
-| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Prepared |
-| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine | Planned |
+| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Shipped |
+| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Prepared |
 | v0.18.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases. Console shows adapter capabilities | Planned |
 | v0.19.0 | Partitioned consumption: parallel readers over key ranges and manifest ranges. Console shows the partition plan, progress per partition, and skew | Planned |
 | v0.20.0 | Analytical snapshots: Iceberg file references, sealed DuckDB, and warehouse snapshot reads through ODBC. Console shows snapshot boundaries and lineage | Planned |

@@ -30,14 +30,14 @@ Ids of groups, connections, and consumers are 1 to 128 characters from `A-Z a-z 
 | `GET /health` | none | `200 ok` while the process runs. |
 | `GET /ready` | none | `200 ok` when the store can be read, otherwise `503 not ready`. |
 | `GET /metrics` | bearer | Prometheus text. See [observability.md](observability.md). |
-| `GET /v1/status` | bearer | Version, schema version, running groups, bind address. |
+| `GET /v1/status` | bearer | Version, schema version, running groups, bind address, `uptime_secs`, and `store_bytes`. |
 
 ```bash
 curl -s -H "$AUTH" $DIAVASI_URL/v1/status
 ```
 
 ```json
-{"version": "0.16.0", "schema_version": 4, "running_groups": ["orders"], "bind": "127.0.0.1:7700"}
+{"version": "0.17.0", "schema_version": 5, "running_groups": ["orders"], "bind": "127.0.0.1:7700", "uptime_secs": 12, "store_bytes": 4096}
 ```
 
 ## Connections
@@ -71,16 +71,18 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/connectio
 | Route | Returns |
 | --- | --- |
 | `POST /v1/groups` | The group, stopped. For an adapter group the source is checked first. |
-| `GET /v1/groups` | Every group, sorted by id. |
+| `GET /v1/groups` | Every group, sorted by id. The body stays a JSON array. |
+| `GET /v1/groups/summary` | One page of operator rows. Query: `after`, `limit` (default 50, max 100), `q` (group id substring), `attention` (`1`, `true`, or `yes`). Attention is a failed lifecycle or outcome, waiting for a consumer, a quarantine row, or a last error in the last 10 minutes. Attention sorts first, then the name. The full list is computed at most once per unix second. |
 | `GET /v1/groups/{id}` | One group. |
 | `DELETE /v1/groups/{id}` | `200` with an empty body. `409` while running. Removes the checkpoint and the group's metrics. |
 | `POST /v1/groups/{id}/start` | The group, running. Starting a running group is not an error. |
 | `POST /v1/groups/{id}/resume` | Same as start. |
 | `POST /v1/groups/{id}/pause` | The group, stopped. Progress is saved; unacked batches are delivered again on the next start. |
 | `POST /v1/groups/{id}/drain` | The group, draining. It delivers what it has read, reads nothing new, refuses new consumers, and stops when every record is acked. `409` when not running or already draining. |
-| `GET /v1/groups/{id}/consumers` | Joined consumers. Empty when not running. |
+| `GET /v1/groups/{id}/consumers` | Joined consumer ids, plus `details` (connected since, in flight, acked, ack rate over 5 seconds, last ack). `consumers` stays a list of strings. |
 | `GET /v1/groups/{id}/checkpoint` | The stored and live committed cursors. |
-| `GET /v1/groups/{id}/diagnostics` | Position, lag, counters, and the last stop. See [observability.md](observability.md). |
+| `GET /v1/groups/{id}/diagnostics` | Position, lag, counters, rates over 5 and 60 seconds, the last source error, and `rows_left` when the run is sealed and finite. See [observability.md](observability.md). |
+| `GET /v1/groups/{id}/metrics` | Current Prometheus samples for this group, at most 200. Not a time series. |
 
 Create:
 
@@ -135,7 +137,9 @@ A cursor is `null` at the start of the stream, otherwise an array of tagged valu
 | Route | Returns |
 | --- | --- |
 | `POST /v1/groups/{id}/reconcile` | Queue one reconcile page on a running reconciled group. Body: `{"dry_run": false}`. |
-| `GET /v1/groups/{id}/quarantine` | List durable quarantine rows. |
+| `GET /v1/groups/{id}/quarantine` | Quarantine rows. `after` is an opaque key. `limit` defaults to the full list (deprecated) and is at most 200. `next` is absent on the full list and on the last page. |
+| `GET /v1/groups/{id}/reconcile/history` | Epoch summaries, oldest first, at most 50 kept. |
+| `GET /v1/groups/{id}/redrive` | Redrive audit rows. No secrets. |
 | `POST /v1/groups/{id}/quarantine/redrive` | Clear one quarantine row and schedule it again. |
 
 `identity` is an ordering value, the same shape as a cursor. A synthetic id is `[{"U64":42}]`. A Postgres `int8` or `timestamptz` (microseconds) is `[{"I64":42}]`. A value that is not an ordering is `400`. `dry_run: true` reports whether the row is quarantined and writes nothing. A redrive of a stopped group is stored as `redrive_pending` and applied on the next start.
@@ -185,6 +189,12 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/store/bac
 ```
 
 `path` must be absolute (`400`) and must not exist (`409`); the parent directory must exist. The copy is one consistent read of connections, groups, and checkpoints, taken while groups keep running. Secrets stay sealed with the store key, so the backup needs that key to be used.
+
+## Console
+
+`diavasi serve --console` serves a read-only HTML console on the same listener. The flag is off by default. `GET /console` and `GET /console/assets/*` need no token. `GET /console/fragments/*` needs the same bearer token as `/v1`. The console does not call POST, PUT, PATCH, or DELETE. See [ADR 0017](adr/0017-read-only-web-console.md).
+
+`GET /v1/status` adds `uptime_secs` and `store_bytes`. Older clients still decode the previous fields.
 
 ## Data plane
 

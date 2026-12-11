@@ -1,0 +1,7 @@
+{% if has_tabs %}
+<nav class="mb-3 flex flex-wrap gap-1">
+{% for tab in tabs %}
+<a class="rounded-md px-2.5 py-1 text-xs text-muted no-underline {% if tab.on %}tab-on{% endif %}" href="{{ tab.push }}" hx-get="{{ tab.href }}" hx-target="#content" hx-push-url="{{ tab.push }}">{{ tab.label }}</a>
+{% endfor %}
+</nav>
+{% endif %}

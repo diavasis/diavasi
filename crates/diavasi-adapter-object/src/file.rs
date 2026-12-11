@@ -1261,4 +1261,46 @@ mod tests {
         again.extend(tail.iter().map(|record| decode_key(&record.payload)));
         assert_eq!(again, keys);
     }
+
+    /// P0-3: manifest discovery returns the envelope and does not open the
+    /// object. A FIFO would block a body read.
+    #[tokio::test]
+    async fn manifest_discovery_does_not_read_the_object_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blob");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let body = b"{\"schema\":\"diavasi.manifest.v1\",\"namespace\":\"docs\",\"manifest_id\":\"m\",\"sealed\":true,\"entries\":[{\"identity\":\"blob\",\"key\":\"blob\",\"version\":\"1\"}]}";
+        std::fs::write(dir.path().join("MANIFEST.json"), body).unwrap();
+        let sha = crate::manifest::sha256_hex(body);
+        let spec = FileSpec::parse(&serde_json::json!({
+            "root_id": "docs",
+            "mode": "manifest",
+            "manifest": {"path": "MANIFEST.json", "sha256": sha}
+        }))
+        .unwrap();
+        let mut source = FileSource::open_root(
+            spec,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            source.fetch_after(&None, 10),
+        )
+        .await
+        .expect("reading the object body would block on the fifo")
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(decode_key(&page[0].payload), "blob");
+        assert!(page[0].payload.len() < 2048);
+    }
 }

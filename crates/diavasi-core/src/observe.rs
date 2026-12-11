@@ -68,6 +68,10 @@ pub struct CounterSnapshot {
 #[derive(Clone)]
 pub struct Observe {
     inner: Arc<Inner>,
+    book: Arc<Mutex<crate::samples::OperatorBook>>,
+    /// Group and adapter pairs that have recorded a counter, so the sampler
+    /// knows what to read. Dropped in [`Self::forget_group`].
+    seen: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 struct Inner {
@@ -500,7 +504,91 @@ impl Observe {
                 object_scan_progress,
                 scrape: Mutex::new(()),
             }),
+            book: Arc::new(Mutex::new(crate::samples::OperatorBook::default())),
+            seen: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn remember(&self, group: &str, adapter: &str) {
+        let mut seen = self.seen.lock().unwrap_or_else(|err| err.into_inner());
+        let pair = (group.to_string(), adapter.to_string());
+        if !seen.contains(&pair) {
+            seen.push(pair);
+        }
+    }
+
+    /// Read current counters into the rate rings. The sampler calls this once
+    /// a second. Tests call it with a chosen timestamp. Rates are not durable:
+    /// a new process starts at zero.
+    pub fn sample_rates(&self, now_ms: u64) {
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let mut book = self.book.lock().unwrap_or_else(|err| err.into_inner());
+        for (group, adapter) in seen {
+            let counters = self.counters(&group, &adapter);
+            book.sample(
+                &group,
+                now_ms,
+                counters.records_fetched,
+                counters.records_delivered,
+                counters.records_acked,
+            );
+        }
+    }
+
+    /// Rates for one group. Zeros when the ring has fewer than two samples.
+    pub fn rates(&self, group: &str, now_ms: u64) -> crate::samples::Rates {
+        self.book
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .rates(group, now_ms)
+    }
+
+    /// Record a source failure with its class and a redacted message.
+    pub fn note_source_error(
+        &self,
+        group: &str,
+        adapter: &str,
+        err: &crate::core::SourceError,
+        at_ms: u64,
+    ) {
+        self.record_adapter_error(group, adapter);
+        self.book
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .note_error(
+                group,
+                crate::samples::source_error_class(err),
+                at_ms,
+                &err.to_string(),
+            );
+    }
+
+    /// The last adapter error this process recorded for the group.
+    pub fn last_error(&self, group: &str) -> Option<crate::samples::LastError> {
+        self.book
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .last_error(group)
+    }
+
+    /// Publish the runtime's rows-left estimate. Diagnostics only reads it.
+    pub fn set_rows_left(&self, group: &str, at_ms: u64, value: Option<u64>) {
+        self.book
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .set_rows_left(group, at_ms, value);
+    }
+
+    /// The cached rows-left estimate, with the time it was published.
+    pub fn rows_left(&self, group: &str) -> Option<crate::samples::RowsLeftSample> {
+        self.book
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .rows_left(group)
     }
 
     /// Handle the object and file adapters use. Label sets are fixed:
@@ -525,6 +613,7 @@ impl Observe {
         bytes: u64,
         latency: Duration,
     ) {
+        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .fetched
@@ -545,6 +634,7 @@ impl Observe {
 
     /// `records` records were assigned to a consumer.
     pub fn record_deliver(&self, group: &str, adapter: &str, records: u64) {
+        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .delivered
@@ -555,6 +645,7 @@ impl Observe {
 
     /// `records` records were acked; applying the ack took `latency`.
     pub fn record_ack(&self, group: &str, adapter: &str, records: u64, latency: Duration) {
+        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .acked
@@ -730,6 +821,7 @@ impl Observe {
 
     /// A source read failed.
     pub fn record_adapter_error(&self, group: &str, adapter: &str) {
+        self.remember(group, adapter);
         self.inner
             .adapter_errors
             .with_label_values(&[group, adapter])
@@ -807,6 +899,14 @@ impl Observe {
         let _ = inner
             .object_scan_progress
             .remove_label_values(&[group, adapter]);
+        self.seen
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|(seen_group, seen_adapter)| seen_group != group || seen_adapter != adapter);
+        self.book
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .forget(group);
     }
 
     /// Replace gauge series with `samples` and encode the registry as Prometheus text.

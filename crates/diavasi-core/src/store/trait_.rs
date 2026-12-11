@@ -110,10 +110,76 @@ pub trait StateStore: Send + Sync {
         Ok(None)
     }
 
+    /// Epoch summaries, oldest first. `after` is the opaque epoch key from the
+    /// previous page. The default has no history.
+    fn list_reconcile_history(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<(Vec<crate::core::ReconcileEpochSummary>, Option<String>)> {
+        let _ = (group_id, after, limit);
+        Ok((Vec::new(), None))
+    }
+
     /// Upsert a quarantine row.
     fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
         let _ = (group_id, entry);
         Ok(())
+    }
+
+    /// Quarantine rows in identity order, without decoding when the store can
+    /// count keys. The default decodes the list.
+    fn count_quarantine(&self, group_id: &GroupId) -> StoreResult<u64> {
+        Ok(self.list_quarantine(group_id)?.len() as u64)
+    }
+
+    /// A page of quarantine rows. `after` is the opaque order key, exclusive.
+    /// `limit == None` returns every row and no cursor, which is the v0.16 list.
+    fn list_quarantine_page(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> StoreResult<(Vec<QuarantineEntry>, Option<String>)> {
+        let all = self.list_quarantine(group_id)?;
+        let mut passed = after.is_none();
+        let mut chosen = Vec::new();
+        for entry in all {
+            let cursor = crate::core::identity_row_key(&entry.identity);
+            if !passed {
+                if after == Some(cursor.as_str()) {
+                    passed = true;
+                }
+                continue;
+            }
+            chosen.push((cursor, entry));
+            if limit.is_some_and(|limit| chosen.len() > limit) {
+                break;
+            }
+        }
+        let Some(limit) = limit else {
+            return Ok((chosen.into_iter().map(|(_, row)| row).collect(), None));
+        };
+        let more = chosen.len() > limit;
+        chosen.truncate(limit);
+        let next = if more {
+            chosen.last().map(|(cursor, _)| cursor.clone())
+        } else {
+            None
+        };
+        Ok((chosen.into_iter().map(|(_, row)| row).collect(), next))
+    }
+
+    /// Redrive audit rows in time order. `after` is the opaque key suffix.
+    fn list_redrive_audit(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<(Vec<crate::core::RedriveAuditEntry>, Option<String>)> {
+        let _ = (group_id, after, limit);
+        Ok((Vec::new(), None))
     }
 
     /// Remove a quarantine row (after redrive resolution).

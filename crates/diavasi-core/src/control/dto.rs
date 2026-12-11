@@ -230,6 +230,12 @@ pub struct StatusView {
     pub running_groups: Vec<String>,
     /// Control-plane address.
     pub bind: String,
+    /// Seconds since this process started. Not durable.
+    #[serde(default)]
+    pub uptime_secs: u64,
+    /// Bytes in the redb file.
+    #[serde(default)]
+    pub store_bytes: u64,
 }
 
 /// `GET /v1/groups/{id}/consumers`.
@@ -243,6 +249,28 @@ pub struct ConsumersView {
     pub group_id: String,
     /// Joined consumers, sorted. Empty when the group is not running.
     pub consumers: Vec<String>,
+    /// Per-consumer counters. Empty when the group is not running.
+    /// `consumers` stays a list of ids so older clients keep decoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<ConsumerDetailView>,
+}
+
+/// One joined consumer. Times are unix milliseconds and are not durable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerDetailView {
+    /// Consumer id.
+    pub id: String,
+    /// When the consumer joined this process.
+    pub connected_since_ms: u64,
+    /// Records assigned and not yet acked.
+    pub inflight_records: u64,
+    /// Records this consumer has acked in this process.
+    pub acked_total: u64,
+    /// Acks per second over the last 5 seconds. Zero until two samples exist.
+    pub ack_per_sec: f64,
+    /// When this consumer last acked, if it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_ms: Option<u64>,
 }
 
 /// Operator view of one group: position, lag, counters, and the last stop.
@@ -334,6 +362,41 @@ pub struct DiagnosticsView {
     /// True while a finite group is running and nobody has joined.
     #[serde(default)]
     pub waiting_for_consumer: bool,
+    /// Fetched records per second over 5 seconds. Not durable; zero after a restart.
+    #[serde(default)]
+    pub fetched_per_sec_5: f64,
+    /// Fetched records per second over 60 seconds.
+    #[serde(default)]
+    pub fetched_per_sec_60: f64,
+    /// Delivered records per second over 5 seconds.
+    #[serde(default)]
+    pub delivered_per_sec_5: f64,
+    /// Delivered records per second over 60 seconds.
+    #[serde(default)]
+    pub delivered_per_sec_60: f64,
+    /// Acked records per second over 5 seconds.
+    #[serde(default)]
+    pub acked_per_sec_5: f64,
+    /// Acked records per second over 60 seconds.
+    #[serde(default)]
+    pub acked_per_sec_60: f64,
+    /// Class of the most recent adapter error in this process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_class: Option<String>,
+    /// Unix milliseconds of that error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at_ms: Option<u64>,
+    /// Redacted message, at most 200 characters. No connection string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_message: Option<String>,
+    /// Estimate of records between the committed cursor and a sealed finite
+    /// boundary. Absent for every other mode. The runtime publishes it; a
+    /// diagnostics poll does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_left: Option<u64>,
+    /// When `rows_left` was published, unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_left_at_ms: Option<u64>,
 }
 
 /// `GET /v1/groups/{id}/quarantine`.
@@ -347,6 +410,10 @@ pub struct QuarantineListView {
     pub group_id: String,
     /// Quarantine rows.
     pub entries: Vec<crate::core::QuarantineEntry>,
+    /// Opaque key to pass as `after` for the next page. Absent when this
+    /// response is the unpaged list or the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// `POST /v1/groups/{id}/quarantine/redrive`.
@@ -445,6 +512,116 @@ pub struct BackupView {
     pub groups: usize,
 }
 
+/// One group on `GET /v1/groups/summary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSummaryRow {
+    /// Group id.
+    pub group_id: String,
+    /// Adapter kind: `synthetic`, `postgres`, `s3`, `file`, and the others.
+    pub kind: String,
+    /// Consumption mode, when the group has a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Guarantee provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    /// Lifecycle.
+    pub lifecycle: GroupLifecycle,
+    /// Run outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_outcome: Option<crate::core::RunOutcome>,
+    /// Finite group with nobody joined.
+    pub waiting_for_consumer: bool,
+    /// Joined consumers.
+    pub consumer_count: u64,
+    /// Records in the buffer.
+    pub buffered: u64,
+    /// Records assigned and not yet acked.
+    pub inflight: u64,
+    /// Ack rate over 5 seconds.
+    pub ack_per_sec: f64,
+    /// Delivered records per second over 5 seconds.
+    pub delivered_per_sec: f64,
+    /// Buffer plus in-flight records.
+    pub checkpoint_lag: u64,
+    /// Durable quarantine rows.
+    pub quarantine_count: u64,
+    /// Age of the last adapter error, milliseconds, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_age_ms: Option<u64>,
+    /// Failed, waiting, quarantined, or a last error in the last 10 minutes.
+    pub attention: bool,
+    /// Badge sentence. Same function the console and the TUI use.
+    pub state: String,
+}
+
+/// `GET /v1/groups/summary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSummaryView {
+    /// Rows in this page, attention first, then name.
+    pub groups: Vec<GroupSummaryRow>,
+    /// Opaque group id to pass as `after`. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// Groups in this response whose lifecycle is running.
+    pub running: u64,
+    /// Groups matching the filter, before paging.
+    pub total: u64,
+    /// Sum of delivered-per-second over the page's groups is not used.
+    /// This is the sum across every matching group, not just the page.
+    pub delivered_per_sec: f64,
+    /// Sum of ack rates across every matching group.
+    pub acked_per_sec: f64,
+    /// Sum of checkpoint lag across every matching group.
+    pub checkpoint_lag: u64,
+    /// Sum of quarantine counts across every matching group.
+    pub quarantined: u64,
+}
+
+/// One current metric sample for a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricSampleView {
+    /// Prometheus name.
+    pub name: String,
+    /// Label names and values, group id included.
+    pub labels: Vec<(String, String)>,
+    /// Current value.
+    pub value: f64,
+}
+
+/// `GET /v1/groups/{id}/metrics`. Current samples only. At most 200 series.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMetricsView {
+    /// Group id.
+    pub group_id: String,
+    /// Samples whose labels include this group.
+    pub samples: Vec<MetricSampleView>,
+}
+
+/// `GET /v1/groups/{id}/reconcile/history`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileHistoryView {
+    /// Group id.
+    pub group_id: String,
+    /// Oldest first.
+    pub epochs: Vec<crate::core::ReconcileEpochSummary>,
+    /// Opaque epoch key for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// `GET /v1/groups/{id}/redrive`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedriveAuditView {
+    /// Group id.
+    pub group_id: String,
+    /// Oldest first.
+    pub entries: Vec<crate::core::RedriveAuditEntry>,
+    /// Opaque key for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 /// The body of every error response.
 ///
 /// ```json
@@ -454,6 +631,56 @@ pub struct BackupView {
 pub struct ErrorBody {
     /// What went wrong.
     pub error: String,
+}
+
+/// Badge shown for a group. First match wins.
+///
+/// `Aborted` and `Finishing` are not in the original screen list. `Finishing`
+/// is an exhausted run that still has work in flight. `Starting` and
+/// `Recovering` are Running.
+pub fn operator_state(
+    lifecycle: GroupLifecycle,
+    outcome: Option<crate::core::RunOutcome>,
+    waiting_for_consumer: bool,
+) -> &'static str {
+    use crate::core::RunOutcome;
+    if lifecycle == GroupLifecycle::Failed || outcome == Some(RunOutcome::Failed) {
+        return "Failed";
+    }
+    if outcome == Some(RunOutcome::Aborted) {
+        return "Aborted";
+    }
+    if waiting_for_consumer {
+        return "Waiting for consumer";
+    }
+    if outcome == Some(RunOutcome::Paused) {
+        return "Paused";
+    }
+    if lifecycle == GroupLifecycle::Draining {
+        return "Draining";
+    }
+    if outcome == Some(RunOutcome::Completed) {
+        return "Completed";
+    }
+    if outcome == Some(RunOutcome::CompletedWithExceptions) {
+        return "Completed with exceptions";
+    }
+    if outcome == Some(RunOutcome::Exhausted) {
+        return "Finishing";
+    }
+    if lifecycle == GroupLifecycle::Stopped {
+        return "Stopped";
+    }
+    "Running"
+}
+
+/// Cursor text shared by the console and the TUI. Null is a dash.
+pub fn cursor_text(value: &serde_json::Value) -> String {
+    if value.is_null() {
+        "-".into()
+    } else {
+        value.to_string()
+    }
 }
 
 /// Longest group, connection, or consumer id.
@@ -510,4 +737,74 @@ pub fn group_config_from_create(req: &GroupCreateRequest) -> Result<GroupConfig,
         batch_max_records: req.batch_max_records,
         batch_timeout: std::time::Duration::from_millis(req.batch_timeout_ms),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operator_state;
+    use crate::core::{GroupLifecycle, RunOutcome};
+
+    fn spec(lifecycle: GroupLifecycle, outcome: Option<RunOutcome>, waiting: bool) -> &'static str {
+        if lifecycle == GroupLifecycle::Failed || outcome == Some(RunOutcome::Failed) {
+            return "Failed";
+        }
+        if outcome == Some(RunOutcome::Aborted) {
+            return "Aborted";
+        }
+        if waiting {
+            return "Waiting for consumer";
+        }
+        if outcome == Some(RunOutcome::Paused) {
+            return "Paused";
+        }
+        if lifecycle == GroupLifecycle::Draining {
+            return "Draining";
+        }
+        if outcome == Some(RunOutcome::Completed) {
+            return "Completed";
+        }
+        if outcome == Some(RunOutcome::CompletedWithExceptions) {
+            return "Completed with exceptions";
+        }
+        if outcome == Some(RunOutcome::Exhausted) {
+            return "Finishing";
+        }
+        if lifecycle == GroupLifecycle::Stopped {
+            return "Stopped";
+        }
+        "Running"
+    }
+
+    #[test]
+    fn every_lifecycle_and_outcome_has_one_badge() {
+        let lives = [
+            GroupLifecycle::Stopped,
+            GroupLifecycle::Starting,
+            GroupLifecycle::Running,
+            GroupLifecycle::Draining,
+            GroupLifecycle::Failed,
+            GroupLifecycle::Recovering,
+        ];
+        let outcomes = [
+            RunOutcome::Active,
+            RunOutcome::Paused,
+            RunOutcome::Exhausted,
+            RunOutcome::Completed,
+            RunOutcome::CompletedWithExceptions,
+            RunOutcome::Failed,
+            RunOutcome::Aborted,
+        ];
+        for life in lives {
+            for outcome in outcomes {
+                for waiting in [false, true] {
+                    assert_eq!(
+                        operator_state(life, Some(outcome), waiting),
+                        spec(life, Some(outcome), waiting),
+                        "{life:?} {outcome:?} waiting={waiting}"
+                    );
+                }
+            }
+            assert_eq!(operator_state(life, None, false), spec(life, None, false));
+        }
+    }
 }

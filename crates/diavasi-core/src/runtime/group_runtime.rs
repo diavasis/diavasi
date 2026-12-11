@@ -36,6 +36,9 @@ pub struct GroupRuntimeConfig {
     pub idle_fetch_max: Duration,
     /// How often timed-out batches are returned to the buffer.
     pub tick_interval: Duration,
+    /// How often a sealed finite run may ask the source how many rows remain.
+    /// Values below 10 seconds are raised to 10 seconds. The default is 30 seconds.
+    pub rows_left_interval: Duration,
     /// Zero writes the checkpoint before each ack is answered; acks already
     /// waiting in the mailbox share that write. A positive interval answers
     /// acks at once and writes at most once per interval, on the timeout
@@ -51,6 +54,7 @@ impl Default for GroupRuntimeConfig {
             idle_fetch_max: DEFAULT_IDLE_FETCH_MAX,
             tick_interval: DEFAULT_TICK_INTERVAL,
             checkpoint_interval: Duration::ZERO,
+            rows_left_interval: Duration::from_secs(30),
         }
     }
 }
@@ -88,6 +92,11 @@ enum FetchRequest {
     },
     /// Load specific identities, including keys outside the lookback window.
     Exact { keys: Vec<OrderingValue> },
+    /// Count rows from the committed cursor to a sealed max key. Not a fetch.
+    RowsLeft {
+        lo: OrderingValue,
+        hi: OrderingValue,
+    },
 }
 
 fn begin_reconcile<S: StateStore>(
@@ -207,6 +216,10 @@ where
         // A command taken from the mailbox while collecting acks, handled next.
         let mut stashed: Option<RuntimeCommand> = None;
         let mut last_checkpoint = Instant::now();
+        let rows_left_interval = config.rows_left_interval.max(Duration::from_secs(10));
+        let mut last_rows_left = Instant::now()
+            .checked_sub(rows_left_interval)
+            .unwrap_or_else(Instant::now);
         // Consumers waiting for records, oldest first.
         let mut waiters: VecDeque<Waiter> = VecDeque::new();
         let run = async {
@@ -540,7 +553,12 @@ where
                                 }
                             },
                             Err(err) => {
-                                observe.record_adapter_error(&group_label, &adapter);
+                                observe.note_source_error(
+                                    &group_label,
+                                    &adapter,
+                                    &err,
+                                    crate::samples::system_now_ms(),
+                                );
                                 tracing::warn!(
                                     group_id = %group_label,
                                     adapter = %adapter,
@@ -619,7 +637,12 @@ where
                                         }
                                     }
                                 }
-                                observe.record_adapter_error(&group_label, &adapter);
+                                observe.note_source_error(
+                                    &group_label,
+                                    &adapter,
+                                    &err,
+                                    crate::samples::system_now_ms(),
+                                );
                                 tracing::warn!(
                                     group_id = %group_label,
                                     error = %err,
@@ -628,6 +651,34 @@ where
                             }
                         }
                     }
+                    RuntimeCommand::RowsLeftFetched { result } => match result {
+                        Some(Ok(count)) => {
+                            observe.set_rows_left(
+                                &group_label,
+                                crate::samples::system_now_ms(),
+                                Some(count),
+                            );
+                        }
+                        Some(Err(err)) => {
+                            observe.note_source_error(
+                                &group_label,
+                                &adapter,
+                                &err,
+                                crate::samples::system_now_ms(),
+                            );
+                        }
+                        None => {
+                            observe.note_source_error(
+                                &group_label,
+                                &adapter,
+                                &SourceError::Transient(
+                                    "rows_left count exceeded 5s and kept the previous value"
+                                        .into(),
+                                ),
+                                crate::samples::system_now_ms(),
+                            );
+                        }
+                    },
                     RuntimeCommand::LiveSnapshot { reply } => {
                         let eng = durable.engine();
                         let _ = reply.send(Ok(LiveSnapshot {
@@ -641,6 +692,7 @@ where
                             max_buffer_records: eng.config().max_buffer_records,
                             max_buffer_bytes: eng.config().max_buffer_bytes,
                             consumers: durable.list_consumers(),
+                            consumer_activity: eng.consumer_activity(),
                         }));
                     }
                     RuntimeCommand::Drain { reply } => {
@@ -719,7 +771,12 @@ where
                             Ok(records) => records,
                             Err(err) => {
                                 observe.record_fetch(&group_label, &adapter, 0, 0, latency);
-                                observe.record_adapter_error(&group_label, &adapter);
+                                observe.note_source_error(
+                                    &group_label,
+                                    &adapter,
+                                    &err,
+                                    crate::samples::system_now_ms(),
+                                );
                                 tracing::warn!(
                                     group_id = %group_label,
                                     adapter = %adapter,
@@ -786,6 +843,15 @@ where
                             before,
                             durable.engine().inflight_records(),
                         );
+                        if !fetch_in_flight
+                            && last_rows_left.elapsed() >= rows_left_interval
+                            && let Some(requests) = &fetch_requests
+                            && let Some((lo, hi)) =
+                                rows_left_band(durable.run(), durable.engine().committed_cursor())
+                            && requests.try_send(FetchRequest::RowsLeft { lo, hi }).is_ok()
+                        {
+                            last_rows_left = Instant::now();
+                        }
                     }
                     RuntimeCommand::Stop { reply } => {
                         let started = Instant::now();
@@ -1032,10 +1098,68 @@ fn spawn_fetcher(
                         break;
                     }
                 }
+                FetchRequest::RowsLeft { lo, hi } => {
+                    let counted = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        source.count_bands(&[(lo, hi)]),
+                    )
+                    .await;
+                    let result = match counted {
+                        Ok(Ok(counts)) => Some(Ok(counts.first().copied().unwrap_or(0))),
+                        Ok(Err(err)) => Some(Err(err)),
+                        Err(_elapsed) => None,
+                    };
+                    if owner
+                        .send(RuntimeCommand::RowsLeftFetched { result })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });
     (requests, task)
+}
+
+fn rows_left_band(
+    run: &crate::core::RunMeta,
+    cursor: &crate::core::LogicalCursor,
+) -> Option<(OrderingValue, OrderingValue)> {
+    use crate::core::{ConsumptionMode, RunOutcome, SourceBoundary, parse_identity_key};
+    if run.mode != ConsumptionMode::Sealed || run.outcome != RunOutcome::Active {
+        return None;
+    }
+    let SourceBoundary::SealedMaxKey { max_key_json } = &run.boundary else {
+        return None;
+    };
+    let end = parse_identity_key(max_key_json)?;
+    let hi = successor(&end)?;
+    let lo = match cursor {
+        None => floor_like(&end)?,
+        Some(cursor) => successor(cursor)?,
+    };
+    Some((lo, hi))
+}
+
+fn successor(value: &OrderingValue) -> Option<OrderingValue> {
+    use crate::core::OrderingAtom;
+    let atom = match value.atoms() {
+        [OrderingAtom::U64(n)] => OrderingAtom::U64(n.checked_add(1)?),
+        [OrderingAtom::I64(n)] => OrderingAtom::I64(n.checked_add(1)?),
+        _ => return None,
+    };
+    OrderingValue::new(vec![atom]).ok()
+}
+
+fn floor_like(value: &OrderingValue) -> Option<OrderingValue> {
+    use crate::core::OrderingAtom;
+    match value.atoms() {
+        [OrderingAtom::U64(_)] => OrderingValue::new(vec![OrderingAtom::U64(0)]).ok(),
+        [OrderingAtom::I64(_)] => OrderingValue::new(vec![OrderingAtom::I64(i64::MIN)]).ok(),
+        _ => None,
+    }
 }
 
 fn note_replay(observe: &Observe, group: &str, adapter: &str, before: usize, after: usize) {

@@ -1,0 +1,18 @@
+<div class="page" hx-get="{{ self_href }}" hx-trigger="every 5s" hx-target="#content">
+{% include "console/meta.html" %}
+<section class="mb-3.5 grid grid-cols-2 gap-2 sm:grid-cols-5">
+<div class="rounded-md bg-neutral px-3 py-2.5"><p class="m-0 text-xs text-muted">Groups running</p><p class="m-0"><b class="text-xl font-medium tabular-nums"><span class="value" data-field="/v1/groups/summary#/running">{{ running }}</span></b><span class="text-muted"> / <span class="value" data-field="/v1/groups/summary#/total">{{ total }}</span></span></p></div>
+<div class="rounded-md bg-neutral px-3 py-2.5"><p class="m-0 text-xs text-muted">Delivered/s</p><p class="m-0"><b class="value text-xl font-medium tabular-nums" data-field="/v1/groups/summary#/delivered_per_sec">{{ delivered }}</b></p></div>
+<div class="rounded-md bg-neutral px-3 py-2.5"><p class="m-0 text-xs text-muted">Acked/s</p><p class="m-0"><b class="value text-xl font-medium tabular-nums" data-field="/v1/groups/summary#/acked_per_sec">{{ acked }}</b></p></div>
+<div class="rounded-md bg-neutral px-3 py-2.5"><p class="m-0 text-xs text-muted">Checkpoint lag</p><p class="m-0"><b class="value text-xl font-medium tabular-nums" data-field="/v1/groups/summary#/checkpoint_lag">{{ lag }}</b></p></div>
+<div class="rounded-md bg-neutral px-3 py-2.5"><p class="m-0 text-xs text-muted">Quarantined</p><p class="m-0"><b class="value text-xl font-medium tabular-nums {% if danger %}text-danger{% endif %}" data-field="/v1/groups/summary#/quarantined">{{ quarantined }}</b></p></div>
+</section>
+<form id="overview-filter" class="mb-2 flex flex-wrap items-center gap-2" action="/console/groups" method="get">
+<input class="h-[30px] w-56 max-w-full rounded-md border border-line bg-white px-2 text-[13px]" name="q" placeholder="Filter groups" aria-label="Filter groups">
+<a class="pill tone-neutral no-underline" href="/console/groups" hx-get="/console/fragments/groups" hx-target="#content" hx-push-url="/console/groups">All</a>
+<a class="pill tone-danger no-underline" href="/console/groups?attention=1" hx-get="/console/fragments/groups?attention=1" hx-target="#content" hx-push-url="/console/groups?attention=1">Needs attention</a>
+<span class="flex-1"></span>
+<span class="text-xs text-muted">Sorted by attention, then name</span>
+</form>
+{% include "console/table.html" %}
+</div>

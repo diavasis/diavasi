@@ -7,6 +7,8 @@
 //! `*View` types. `docs/api.md` lists every route.
 
 mod auth;
+#[cfg(feature = "console")]
+pub mod console;
 mod dto;
 mod error;
 mod routes;
@@ -20,6 +22,6 @@ mod tests;
 pub use auth::{AuthValidator, BearerTokenAuth};
 pub use dto::*;
 pub use error::{ControlError, ControlResult};
-pub use routes::router;
+pub use routes::{router, router_with};
 pub use server::{API_TOKEN_ENV, Listeners, ServeConfig, ServeError, serve, serve_on, serve_until};
 pub use service::ControlService;

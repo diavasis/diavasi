@@ -1,0 +1,9 @@
+<div class="page" hx-get="{{ self_href }}" hx-trigger="every 5s" hx-target="#content">
+{% include "console/meta.html" %}
+{% include "console/crumb.html" %}
+{% include "console/tabs.html" %}
+<section class="rounded-xl border border-line px-3.5 py-3">
+<h2 class="m-0 mb-2 text-[13px] font-medium">{{ heading }}{% if has_note %} <span class="font-normal text-muted">{{ note_label }} <span class="value tabular-nums" data-field="{{ note_field }}">{{ note }}</span></span>{% endif %}</h2>
+{% include "console/table.html" %}
+</section>
+</div>

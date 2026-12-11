@@ -645,8 +645,8 @@ impl DiagnosticsBody {
             group_id: group_id.to_string(),
             running: self.running,
             lifecycle: self.lifecycle,
-            committed: cursor_text(&self.committed_cursor),
-            fetched: cursor_text(&self.fetched_cursor),
+            committed: diavasi::control::cursor_text(&self.committed_cursor),
+            fetched: diavasi::control::cursor_text(&self.fetched_cursor),
             buffer_records: self.buffer_records,
             buffer_bytes: self.buffer_bytes,
             inflight_records: self.inflight_records,
@@ -663,14 +663,6 @@ impl DiagnosticsBody {
             last_stop_reason: self.last_stop_reason.unwrap_or_else(|| "-".into()),
             recovered: self.recovered,
         }
-    }
-}
-
-fn cursor_text(value: &serde_json::Value) -> String {
-    if value.is_null() {
-        "-".into()
-    } else {
-        value.to_string()
     }
 }
 

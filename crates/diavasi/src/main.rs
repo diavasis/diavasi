@@ -104,6 +104,9 @@ enum Commands {
         /// throughput; a crash can replay up to one interval of acked records.
         #[arg(long, default_value_t = 0, env = "DIAVASI_CHECKPOINT_INTERVAL_MS")]
         checkpoint_interval_ms: u64,
+        /// Serve the read-only web console. Off unless this flag is set.
+        #[arg(long, default_value_t = false, env = "DIAVASI_CONSOLE")]
+        console: bool,
     },
     /// Print the library version.
     Version,
@@ -285,9 +288,15 @@ enum GroupCmd {
     Diagnostics {
         id: String,
     },
-    /// List durable quarantine rows.
+    /// List durable quarantine rows. One page by default.
     Quarantine {
         id: String,
+        /// Opaque cursor from the previous page.
+        #[arg(long)]
+        after: Option<String>,
+        /// Page size. The server caps this at 200.
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
     },
     /// Redrive a quarantined identity (JSON ordering key).
     Redrive {
@@ -364,6 +373,7 @@ async fn run(cli: Cli) -> Result<(), ExitCode> {
             http_tls_cert,
             http_tls_key,
             checkpoint_interval_ms,
+            console,
         } => {
             let token = require_token(cli.token)?;
             diavasi::observe::init_serve_tracing();
@@ -387,6 +397,7 @@ async fn run(cli: Cli) -> Result<(), ExitCode> {
                 tls_san,
                 http_tls_cert,
                 http_tls_key,
+                console,
             })
             .await
             {
@@ -672,10 +683,13 @@ impl Client {
                 });
                 Ok(())
             }
-            Commands::Group(GroupCmd::Quarantine { id }) => {
-                let v = self
-                    .get_json(&format!("/v1/groups/{id}/quarantine"))
-                    .await?;
+            Commands::Group(GroupCmd::Quarantine { id, after, limit }) => {
+                let mut uri = format!("/v1/groups/{id}/quarantine?limit={limit}");
+                if let Some(after) = after {
+                    uri.push_str("&after=");
+                    uri.push_str(&encode_query(&after));
+                }
+                let v = self.get_json(&uri).await?;
                 self.print_value(&v, |v| {
                     if let Some(arr) = v["entries"].as_array() {
                         for e in arr {
@@ -686,6 +700,9 @@ impl Client {
                                 text(&e["reason"]),
                             );
                         }
+                    }
+                    if let Some(next) = v["next"].as_str() {
+                        println!("next={next}");
                     }
                 });
                 Ok(())
@@ -869,6 +886,19 @@ impl Client {
 }
 
 /// A JSON value for text output: strings without quotes, other values as JSON.
+fn encode_query(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),
