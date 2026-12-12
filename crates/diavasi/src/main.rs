@@ -906,3 +906,201 @@ fn text(value: &serde_json::Value) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+mod cli_coverage {
+    use super::*;
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap()
+    }
+
+    async fn serve() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let line = text.lines().next().unwrap_or("");
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or(path);
+                    let (status, body) = match (method, path) {
+                        ("GET", "/v1/status") => (
+                            200,
+                            r#"{"version":"0.17.0","schema_version":5,"bind":"127.0.0.1:7700","running_groups":1}"#,
+                        ),
+                        ("GET", "/v1/groups") => (
+                            200,
+                            r#"[{"group_id":"g","running":true,"lifecycle":"Running"}]"#,
+                        ),
+                        ("GET", "/v1/groups/g") => (
+                            200,
+                            r#"{"group_id":"g","running":true,"lifecycle":"Running","total_records":1,"consumption_mode":"sealed","guarantee_provenance":"declared","capabilities":{"source_mode":"finite"},"run_outcome":null,"run_fingerprint":"abc"}"#,
+                        ),
+                        ("GET", "/v1/groups/g/diagnostics") => (
+                            200,
+                            r#"{"group_id":"g","running":true,"lifecycle":"Running","checkpoint_lag":1,"records_fetched":2,"records_acked":1,"records_replayed":0,"consumer_disconnects":0,"restarts":0,"recovered":false,"quarantine_count":1,"ledger_entries":0,"last_stop_reason":""}"#,
+                        ),
+                        ("GET", "/v1/groups/g/quarantine") => (
+                            200,
+                            r#"{"entries":[{"identity":1,"attempts":2,"reason":"poison_nack"}],"next":"n"}"#,
+                        ),
+                        ("GET", "/v1/connections") => (
+                            200,
+                            r#"[{"id":"c","kind":"postgres","secret_sealed":true}]"#,
+                        ),
+                        ("GET", "/v1/connections/c") => (200, r#"{"id":"c","kind":"postgres"}"#),
+                        ("GET", "/v1/blank") => (200, ""),
+                        ("GET", "/v1/junk") => (200, "not-json"),
+                        ("GET", "/v1/fail") => (500, "down"),
+                        ("POST", "/v1/groups") => (200, r#"{"group_id":"g","running":false}"#),
+                        ("POST", "/v1/connections") => (200, r#"{"id":"c"}"#),
+                        ("POST", "/v1/fail") => (500, "no"),
+                        ("DELETE", "/v1/connections/missing") => (500, "nope"),
+                        ("DELETE", _) => (204, ""),
+                        _ => (404, "nope"),
+                    };
+                    let bytes = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(bytes.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn cli(url: &str, args: &[&str]) -> Result<(), ExitCode> {
+        let mut all = vec!["diavasi", "--token", "t", "--url", url];
+        all.extend_from_slice(args);
+        let parsed = Cli::try_parse_from(all).unwrap();
+        run(parsed).await
+    }
+
+    #[test]
+    fn text_and_query_encoding() {
+        assert_eq!(text(&serde_json::json!("ok")), "ok");
+        assert_eq!(text(&serde_json::Value::Null), "-");
+        assert_eq!(text(&serde_json::json!(3)), "3");
+        assert_eq!(encode_query("a b"), "a%20b");
+        assert_eq!(encode_query("ok"), "ok");
+    }
+
+    #[tokio::test]
+    async fn admin_commands_print_and_errors_come_back() {
+        let url = serve().await;
+        cli(&url, &["group", "list"]).await.unwrap();
+        cli(&url, &["--output", "json", "group", "list"])
+            .await
+            .unwrap();
+        cli(&url, &["group", "show", "g"]).await.unwrap();
+        cli(&url, &["group", "diagnostics", "g"]).await.unwrap();
+        cli(&url, &["group", "quarantine", "g", "--after", "a b"])
+            .await
+            .unwrap();
+        cli(
+            &url,
+            &[
+                "group",
+                "create",
+                "--group-id",
+                "g",
+                "--connection-id",
+                "c",
+                "--source-json",
+                r#"{"table":"t"}"#,
+                "--consumption-mode",
+                "reconciled",
+                "--lookback-keys",
+                "3",
+                "--scan-interval-ms",
+                "200",
+            ],
+        )
+        .await
+        .unwrap();
+        cli(&url, &["connection", "list"]).await.unwrap();
+        cli(&url, &["connection", "show", "c"]).await.unwrap();
+        cli(
+            &url,
+            &[
+                "connection",
+                "add",
+                "--id",
+                "c",
+                "--kind",
+                "postgres",
+                "--secret",
+                "s",
+            ],
+        )
+        .await
+        .unwrap();
+        cli(&url, &["status"]).await.unwrap();
+        let err = cli(
+            &url,
+            &["group", "create", "--group-id", "g", "--source-json", "{"],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ExitCode::from(2));
+        let err = cli(
+            &url,
+            &[
+                "connection",
+                "add",
+                "--id",
+                "c",
+                "--kind",
+                "postgres",
+                "--secret",
+                "",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ExitCode::from(2));
+        let err = cli(&url, &["connection", "delete", "missing"])
+            .await
+            .unwrap_err();
+        assert_eq!(err, ExitCode::from(1));
+
+        let client = Client {
+            base: url,
+            token: "t".into(),
+            output: OutputFormat::Text,
+            http: http_client(),
+        };
+        assert_eq!(
+            client.get_json("/v1/blank").await.unwrap(),
+            serde_json::json!({"ok": true})
+        );
+        assert!(client.get_json("/v1/junk").await.is_err());
+        assert!(client.get_json("/v1/fail").await.is_err());
+        assert!(client.delete("/v1/connections/c").await.is_ok());
+        assert!(client.get_json("http://127.0.0.1:1/nope").await.is_err());
+    }
+}

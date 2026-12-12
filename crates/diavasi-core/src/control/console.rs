@@ -1745,4 +1745,298 @@ mod tests {
         assert!(!message.contains("s3cret"));
         assert!(message.contains("***"));
     }
+
+    fn synthetic(id: &str) -> GroupCreateRequest {
+        GroupCreateRequest {
+            group_id: id.into(),
+            total_records: 4,
+            payload_size: 4,
+            max_buffer_records: 8,
+            max_buffer_bytes: 1024,
+            batch_max_records: 1,
+            batch_timeout_ms: 1000,
+            ordering_contract: "synthetic-u64".into(),
+            connection_id: None,
+            source_spec: None,
+            consumption_mode: None,
+            source_boundary: None,
+            reconcile: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn populated_pages_filters_and_edges() {
+        use crate::core::{
+            AttemptNote, AttemptOutcome, ConsumptionMode, GroupId, QuarantineEntry,
+            QuarantineReason, ReconcileEpoch, RedriveAuditEntry, SourceBoundary,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::create(dir.path().join("meta.redb")).unwrap());
+        let service = Arc::new(ControlService::new(
+            Arc::clone(&store),
+            StoreKey::generate(),
+            "127.0.0.1:7700".to_string(),
+        ));
+        service
+            .create_connection(super::super::dto::ConnectionCreateRequest {
+                id: "pg-main".into(),
+                kind: "postgres".into(),
+                config_json: serde_json::json!({}),
+                secret: "s3cret".into(),
+            })
+            .unwrap();
+        service
+            .create_connection(super::super::dto::ConnectionCreateRequest {
+                id: "spare".into(),
+                kind: "redis".into(),
+                config_json: serde_json::json!({}),
+                secret: "s3cret".into(),
+            })
+            .unwrap();
+        let duplicate = service.create_connection(super::super::dto::ConnectionCreateRequest {
+            id: "spare".into(),
+            kind: "redis".into(),
+            config_json: serde_json::json!({}),
+            secret: "s3cret".into(),
+        });
+        assert!(duplicate.is_err(), "{duplicate:?}");
+        let missing_spec = synthetic("needs-spec");
+        let mut missing_spec = missing_spec;
+        missing_spec.total_records = 0;
+        missing_spec.payload_size = 0;
+        missing_spec.connection_id = Some("spare".into());
+        assert!(service.create_group(missing_spec).await.is_err());
+
+        service.create_group(synthetic("orders")).await.unwrap();
+        for id in ["finite", "wide", "keyed", "keyed-empty", "live"] {
+            let mut req = synthetic(id);
+            req.total_records = 10;
+            req.consumption_mode = Some(ConsumptionMode::Sealed);
+            service.create_group(req).await.unwrap();
+        }
+        for n in 0..52 {
+            service
+                .create_group(synthetic(&format!("n{n:02}")))
+                .await
+                .unwrap();
+        }
+
+        let gid = GroupId::new("orders").unwrap();
+        let reasons = [
+            QuarantineReason::MaxAttempts,
+            QuarantineReason::PoisonNack,
+            QuarantineReason::SourceMissing,
+            QuarantineReason::LeaseExpired,
+        ];
+        for n in 1..=51 {
+            store
+                .put_quarantine(
+                    &gid,
+                    &QuarantineEntry {
+                        identity: OrderingValue::single_u64(n),
+                        reason: reasons[(n as usize - 1) % reasons.len()].clone(),
+                        attempts: 1,
+                        quarantined_at_ms: n,
+                        note: None,
+                        history: if n == 1 {
+                            vec![AttemptNote {
+                                attempt_id: 7,
+                                outcome: AttemptOutcome::Poison,
+                                at_ms: 9,
+                                reason: Some("poison".into()),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        for (epoch_id, completed, quota) in [(1, true, false), (2, false, false), (3, false, true)]
+        {
+            store
+                .put_reconcile_epoch(
+                    &gid,
+                    &ReconcileEpoch {
+                        epoch_id,
+                        completed,
+                        quota_exhausted: quota,
+                        scanned: epoch_id,
+                        late_beyond_window: u64::from(quota),
+                        ..ReconcileEpoch::default()
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .put_redrive_audit(
+                &gid,
+                &RedriveAuditEntry {
+                    identity: OrderingValue::single_u64(1),
+                    at_ms: 9,
+                    previous_reason: "poison_nack".into(),
+                    actor: "api".into(),
+                    result: "scheduled".into(),
+                },
+            )
+            .unwrap();
+        let mut orders = store.get_group(&gid).unwrap().unwrap();
+        orders.connection_id = Some("pg-main".into());
+        store.put_group(&orders).unwrap();
+        store
+            .commit_checkpoint(
+                &GroupId::new("finite").unwrap(),
+                &Some(OrderingValue::single_u64(2)),
+            )
+            .unwrap();
+        store
+            .commit_checkpoint(
+                &GroupId::new("wide").unwrap(),
+                &Some(OrderingValue::new(vec![OrderingAtom::I64(2)]).unwrap()),
+            )
+            .unwrap();
+        for id in ["keyed", "keyed-empty"] {
+            let mut rec = store
+                .get_group(&GroupId::new(id).unwrap())
+                .unwrap()
+                .unwrap();
+            rec.run.as_mut().unwrap().boundary = SourceBoundary::SealedMaxKey {
+                max_key_json: "1".into(),
+            };
+            store.put_group(&rec).unwrap();
+        }
+        service.set_now_ms(5_000);
+        service
+            .observe()
+            .await
+            .set_rows_left("keyed", 5_000, Some(3));
+        service.observe().await.note_source_error(
+            "orders",
+            "postgres",
+            &SourceError::Transient("down".into()),
+            5_000,
+        );
+        service.sample_rates().await;
+        service.start_group("live").await.unwrap();
+
+        let state = AppState {
+            service: Arc::clone(&service),
+            auth: Arc::new(BearerTokenAuth::new("tok")),
+        };
+        let pages = [
+            "/console/fragments/overview",
+            "/console/fragments/overview?after=orders",
+            "/console/fragments/groups?attention=yes&q=a%20b&after=orders",
+            "/console/fragments/groups?q=n0",
+            "/console/fragments/connections",
+            "/console/fragments/groups/orders",
+            "/console/fragments/groups/orders/consumers",
+            "/console/fragments/groups/orders/quarantine",
+            "/console/fragments/groups/orders/reconcile",
+            "/console/fragments/groups/orders/redrive",
+            "/console/fragments/groups/finite",
+            "/console/fragments/groups/wide",
+            "/console/fragments/groups/keyed",
+            "/console/fragments/groups/keyed-empty",
+            "/console/fragments/groups/live",
+            "/console/assets/console.js",
+            "/console/assets/console.css",
+        ];
+        for path in pages {
+            let (status, _, body) = call(state.clone(), "GET", path, Some("tok")).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}");
+        }
+        let (_, _, overview) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/overview",
+            Some("tok"),
+        )
+        .await;
+        assert!(overview.contains("fragments/overview?after="), "{overview}");
+        let (_, _, quarantine) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/groups/orders/quarantine",
+            Some("tok"),
+        )
+        .await;
+        assert!(quarantine.contains("after="), "{quarantine}");
+        let (_, _, connections) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/connections",
+            Some("tok"),
+        )
+        .await;
+        assert!(connections.contains("pg-main"), "{connections}");
+        assert!(connections.contains("orders"), "{connections}");
+        let (status, _, body) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/groups/missing",
+            Some("tok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("not found") || body.contains("group"),
+            "{body}"
+        );
+        let (status, _, body) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/no-such",
+            Some("tok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("not part of the console"), "{body}");
+        let (status, _, _) = call(state.clone(), "GET", "/console/groups/orders", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(state.clone(), "GET", "/console/assets/missing.js", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, body) = call(
+            state.clone(),
+            "GET",
+            "/console/fragments/overview",
+            Some("nope"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        assert_eq!(shown_rate(1.5), "2");
+        assert_eq!(shown_rate(1.4), "1");
+        assert_eq!(shown_rate(f64::NAN), "0");
+        assert_eq!(shown_rate(f64::INFINITY), "0");
+        assert_eq!(encode("a b"), "a%20b");
+        assert!(groups_qs(true, "a b", "x/y").contains("attention=1"));
+        assert!(attention_on(Some("yes")));
+        assert!(!attention_on(Some("no")));
+        let cells = bar(&[(3, "committed"), (1, "inflight"), (0, "buffered")]);
+        assert_eq!(cells.len(), 20);
+        assert!(cells.contains(&"committed".to_string()));
+        assert_eq!(bar(&[(0, "committed")]).len(), 20);
+        let broken = page(Err(askama::Error::custom(std::io::Error::other("broken"))));
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let ephemeral = ControlService::new(
+            Arc::new(RedbStore::create(dir.path().join("other.redb")).unwrap()),
+            StoreKey::generate(),
+            "127.0.0.1:1",
+        )
+        .with_ephemeral_key();
+        assert!(
+            ephemeral
+                .create_connection(super::super::dto::ConnectionCreateRequest {
+                    id: "pg-main".into(),
+                    kind: "postgres".into(),
+                    config_json: serde_json::json!({}),
+                    secret: "s3cret".into(),
+                })
+                .is_err()
+        );
+        service.shutdown_groups().await;
+    }
 }

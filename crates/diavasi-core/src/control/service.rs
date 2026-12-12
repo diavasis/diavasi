@@ -1289,3 +1289,22 @@ fn validate_connection_create(req: &ConnectionCreateRequest) -> ControlResult<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod metric_split {
+    use super::split_metric;
+
+    #[test]
+    fn labels_and_a_bare_token() {
+        assert_eq!(split_metric("plain"), ("plain".into(), Vec::new()));
+        let (name, labels) = split_metric("m{group_id=\"g\",bare,adapter=\"pg\"}");
+        assert_eq!(name, "m");
+        assert_eq!(
+            labels,
+            vec![
+                ("group_id".into(), "g".into()),
+                ("adapter".into(), "pg".into())
+            ]
+        );
+    }
+}

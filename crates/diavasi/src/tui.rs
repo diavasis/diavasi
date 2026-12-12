@@ -879,4 +879,200 @@ mod tests {
         });
         assert_eq!(dash.detail.as_ref().unwrap().group_id, "beta");
     }
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap()
+    }
+
+    async fn serve(respond: fn(&str, &str) -> (u16, String)) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let line = text.lines().next().unwrap_or("");
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, body) = respond(method, path);
+                    let bytes = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(bytes.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn ok_api(method: &str, path: &str) -> (u16, String) {
+        let path = path.split('?').next().unwrap_or(path);
+        let body = match (method, path) {
+            ("GET", "/health") => "ok".into(),
+            ("GET", "/ready") => "ok".into(),
+            ("GET", "/v1/status") => r#"{"version":"9.9.9","running_groups":["a"]}"#.into(),
+            ("GET", "/v1/groups") => {
+                r#"[{"group_id":"alpha","running":true,"lifecycle":"Running"}]"#.into()
+            }
+            ("GET", "/v1/groups/alpha/diagnostics") => diagnostics_json(None),
+            ("POST", _) => String::new(),
+            _ => "nope".into(),
+        };
+        let status = if method == "POST" { 204 } else { 200 };
+        if path == "/missing" {
+            return (404, "missing".into());
+        }
+        (status, body)
+    }
+
+    fn diagnostics_json(reason: Option<&str>) -> String {
+        let reason = match reason {
+            Some(reason) => format!("\"{reason}\""),
+            None => "null".into(),
+        };
+        format!(
+            r#"{{"running":true,"lifecycle":"Running","committed_cursor":null,"fetched_cursor":null,
+            "buffer_records":1,"buffer_bytes":2,"inflight_records":0,"consumers":[],
+            "records_fetched":3,"records_delivered":2,"records_acked":1,"records_replayed":0,
+            "bytes":4,"checkpoint_lag":1,"restarts":0,"consumer_disconnects":0,"adapter_errors":0,
+            "last_stop_reason":{reason},"recovered":false}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn load_reads_the_control_plane_and_keeps_errors() {
+        let http = http_client();
+        let base = serve(ok_api).await;
+        let refresh = load(&http, &base, "tok", Some("alpha")).await;
+        assert_eq!(refresh.version, "9.9.9");
+        assert_eq!(refresh.running_groups, 1);
+        assert_eq!(refresh.health, Probe::Ok);
+        assert_eq!(refresh.ready, Probe::Ok);
+        let detail = refresh.detail.unwrap();
+        assert_eq!(detail.group_id, "alpha");
+        assert_eq!(detail.committed, "-");
+        assert_eq!(detail.last_stop_reason, "-");
+        assert!(detail.consumers.is_empty());
+        assert!(refresh.error.is_none(), "{:?}", refresh.error);
+        assert!(
+            post(&http, &base, "tok", "/v1/groups/alpha/start")
+                .await
+                .is_ok()
+        );
+
+        let down = serve(|method, path| {
+            let path = path.split('?').next().unwrap_or(path);
+            match (method, path) {
+                ("GET", "/health") => (200, "ok".into()),
+                ("GET", "/ready") => (500, "down".into()),
+                ("GET", "/v1/status") => (500, "down".into()),
+                ("GET", "/v1/groups") => (200, "not-json".into()),
+                ("POST", _) => (500, "no".into()),
+                _ => (500, "no".into()),
+            }
+        })
+        .await;
+        let refresh = load(&http, &down, "tok", None).await;
+        assert_eq!(refresh.health, Probe::Ok);
+        assert_eq!(refresh.ready, Probe::Down);
+        assert_eq!(refresh.version, "-");
+        assert!(refresh.groups.is_none());
+        assert!(refresh.detail.is_none());
+        assert!(refresh.error.is_some());
+        let err = post(&http, &down, "tok", "/v1/groups/alpha/start")
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+
+        let partial = serve(|_, path| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/health" | "/ready" => (200, "ok".into()),
+                "/v1/status" => (200, r#"{"version":"1"}"#.into()),
+                "/v1/groups" => (
+                    200,
+                    r#"[{"group_id":"alpha","running":false,"lifecycle":"Stopped"}]"#.into(),
+                ),
+                _ => (500, "diag".into()),
+            }
+        })
+        .await;
+        let refresh = load(&http, &partial, "tok", None).await;
+        assert_eq!(refresh.running_groups, 0);
+        assert_eq!(refresh.groups.unwrap()[0].id, "alpha");
+        assert!(refresh.detail.is_none());
+        assert!(refresh.error.unwrap().contains("HTTP 500"));
+
+        let bad_diag = serve(|_, path| {
+            if path.contains("/diagnostics") {
+                (200, "{}".into())
+            } else {
+                ok_api("GET", path)
+            }
+        })
+        .await;
+        let err = match load_detail(&http, &bad_diag, "tok", "alpha").await {
+            Err(err) => err,
+            Ok(_) => panic!("incomplete diagnostics were accepted"),
+        };
+        assert!(err.contains("diagnostics:"), "{err}");
+        let err = get_json(&http, "http://127.0.0.1:1", "tok", "/v1/status")
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(probe(&http, "http://127.0.0.1:1/health").await, Probe::Down);
+        let junk = serve(|_, _| (200, "not-json".into())).await;
+        assert!(get_json(&http, &junk, "tok", "/v1/status").await.is_err());
+    }
+
+    #[test]
+    fn narrow_layout_and_empty_selection() {
+        let mut dash = Dashboard::new("http://127.0.0.1:1");
+        dash.health = Probe::Down;
+        dash.ready = Probe::Unknown;
+        dash.error = Some("refresh failed".into());
+        dash.action_error = Some("start failed".into());
+        let backend = TestBackend::new(40, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &dash)).unwrap();
+        let text = {
+            let buffer = terminal.backend().buffer().clone();
+            let mut text = String::new();
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    text.push_str(buffer[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            text
+        };
+        assert!(text.contains("No group selected."), "{text}");
+        assert!(text.contains("refresh failed"), "{text}");
+        let mut dash = sample();
+        dash.detail.as_mut().unwrap().consumers.clear();
+        assert!(view(&dash).contains("consumers: -"));
+        let code = io_exit(std::io::Error::other("closed"));
+        assert_eq!(code, ExitCode::FAILURE);
+    }
 }

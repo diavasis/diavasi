@@ -517,4 +517,109 @@ mod tests {
         assert!(ok.token);
         assert_eq!(ok.keyspace.as_deref(), Some("ks"));
     }
+
+    fn col(ty: KeyType) -> KeyColumn {
+        KeyColumn {
+            name: "k".into(),
+            ty,
+            direction: Direction::Asc,
+        }
+    }
+
+    #[test]
+    fn json_and_cql_cover_every_key_type() {
+        use scylla::value::Counter;
+        use std::net::IpAddr;
+
+        let cases = [
+            (KeyType::TinyInt, json!(7), CqlValue::TinyInt(7)),
+            (KeyType::SmallInt, json!(8), CqlValue::SmallInt(8)),
+            (KeyType::Int, json!(9), CqlValue::Int(9)),
+            (KeyType::BigInt, json!(10), CqlValue::BigInt(10)),
+            (
+                KeyType::Timestamp,
+                json!(11),
+                CqlValue::Timestamp(CqlTimestamp(11)),
+            ),
+            (KeyType::Boolean, json!(true), CqlValue::Boolean(true)),
+            (KeyType::Text, json!("ok"), CqlValue::Text("ok".into())),
+            (KeyType::Ascii, json!("ok"), CqlValue::Ascii("ok".into())),
+            (
+                KeyType::Uuid,
+                json!("00112233-4455-6677-8899-aabbccddeeff"),
+                CqlValue::Uuid(Uuid::parse_str("00112233-4455-6677-8899-aabbccddeeff").unwrap()),
+            ),
+        ];
+        for (ty, value, expected) in cases {
+            assert_eq!(json_to_cql(ty, &value).unwrap(), expected, "{ty:?}");
+            let atom = cql_to_atom(&col(ty), &expected).unwrap();
+            assert_eq!(atom_to_cql(&col(ty), &atom).unwrap(), expected);
+        }
+        let blob = json_to_cql(KeyType::Blob, &json!("YWI=")).unwrap();
+        assert_eq!(blob, CqlValue::Blob(b"ab".to_vec()));
+        let date = json_to_cql(KeyType::Date, &json!(1)).unwrap();
+        assert_eq!(date, CqlValue::Date(CqlDate((1 << 31) + 1)));
+        assert_eq!(cql_to_json(Some(date)).unwrap(), Value::from(1));
+
+        assert!(json_to_cql(KeyType::TinyInt, &json!(128)).is_err());
+        assert!(json_to_cql(KeyType::SmallInt, &json!("x")).is_err());
+        assert!(json_to_cql(KeyType::BigInt, &json!(1.5)).is_err());
+        assert!(json_to_cql(KeyType::Date, &json!(1i64 << 32)).is_err());
+        assert!(json_to_cql(KeyType::Boolean, &json!(1)).is_err());
+        assert!(json_to_cql(KeyType::Text, &json!(1)).is_err());
+        assert!(json_to_cql(KeyType::Ascii, &json!("é")).is_err());
+        assert!(json_to_cql(KeyType::Blob, &json!(1)).is_err());
+        assert!(json_to_cql(KeyType::Blob, &json!("****")).is_err());
+        assert!(json_to_cql(KeyType::Uuid, &json!(1)).is_err());
+        assert!(json_to_cql(KeyType::Uuid, &json!("not-a-uuid")).is_err());
+
+        assert_eq!(cql_to_json(None).unwrap(), Value::Null);
+        assert_eq!(
+            cql_to_json(Some(CqlValue::Counter(Counter(4)))).unwrap(),
+            Value::from(4)
+        );
+        assert_eq!(
+            cql_to_json(Some(CqlValue::Float(1.5))).unwrap(),
+            Value::from(1.5)
+        );
+        assert_eq!(
+            cql_to_json(Some(CqlValue::Double(2.5))).unwrap(),
+            Value::from(2.5)
+        );
+        assert!(cql_to_json(Some(CqlValue::Float(f32::NAN))).is_err());
+        assert_eq!(
+            cql_to_json(Some(CqlValue::Boolean(false))).unwrap(),
+            Value::from(false)
+        );
+        let other =
+            cql_to_json(Some(CqlValue::Inet("127.0.0.1".parse::<IpAddr>().unwrap()))).unwrap();
+        assert!(other.as_str().unwrap().contains("127.0.0.1"));
+
+        let bad = canonical_to_atom_bytes(&[0xff, 0xfe], Direction::Asc);
+        assert!(atom_to_cql(&col(KeyType::Text), &OrderingAtom::Bytes(bad)).is_err());
+        let latin = canonical_to_atom_bytes("é".as_bytes(), Direction::Asc);
+        assert!(atom_to_cql(&col(KeyType::Ascii), &OrderingAtom::Bytes(latin)).is_err());
+        assert!(atom_to_cql(&col(KeyType::Uuid), &OrderingAtom::Bytes(vec![1, 2, 3])).is_err());
+        assert!(atom_to_cql(&col(KeyType::Text), &OrderingAtom::I64(1)).is_err());
+        assert!(atom_to_cql(&col(KeyType::BigInt), &OrderingAtom::Bytes(vec![1])).is_err());
+        assert!(atom_to_cql(&col(KeyType::TinyInt), &OrderingAtom::I64(999)).is_err());
+        assert!(columns_to_ordering(&[col(KeyType::Int)], &[]).is_err());
+        let ordering =
+            OrderingValue::new(vec![OrderingAtom::I64(1), OrderingAtom::I64(2)]).unwrap();
+        assert!(ordering_to_values(&[col(KeyType::Int)], &ordering).is_err());
+        assert!(signed_of(KeyType::Text, &CqlValue::Text("a".into())).is_err());
+        assert!(signed_to_cql(KeyType::Text, 1).is_err());
+        assert!(bytes_of(KeyType::Int, &CqlValue::Int(1)).is_err());
+        assert!(bytes_to_cql(KeyType::BigInt, vec![1]).is_err());
+        let blob = atom_to_cql(
+            &col(KeyType::Blob),
+            &OrderingAtom::Bytes(canonical_to_atom_bytes(b"ab", Direction::Asc)),
+        )
+        .unwrap();
+        assert_eq!(blob, CqlValue::Blob(b"ab".to_vec()));
+        assert_eq!(
+            cql_to_atom(&col(KeyType::Boolean), &CqlValue::Boolean(false)).unwrap(),
+            OrderingAtom::I64(order_i64(0, Direction::Asc))
+        );
+    }
 }
