@@ -1103,4 +1103,37 @@ mod cli_coverage {
         assert!(client.delete("/v1/connections/c").await.is_ok());
         assert!(client.get_json("http://127.0.0.1:1/nope").await.is_err());
     }
+
+    #[tokio::test]
+    async fn serve_and_adapter_test_report_setup_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("meta.redb");
+        let store = store.to_str().unwrap();
+        let key = "0123456789abcdef".repeat(4);
+        let err = cli(
+            "http://127.0.0.1:1",
+            &[
+                "serve",
+                "--store",
+                store,
+                "--store-key",
+                &key,
+                "--bind",
+                "127.0.0.1:0",
+                "--data-bind",
+                "127.0.0.1:0",
+                "--http-tls-cert",
+                "/no/such.pem",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ExitCode::FAILURE);
+        for adapter in ["postgres", "mongodb", "redis", "scylla"] {
+            let err = cli("http://127.0.0.1:1", &["test", adapter, "-n", "0"])
+                .await
+                .unwrap_err();
+            assert_eq!(err, ExitCode::FAILURE);
+        }
+    }
 }

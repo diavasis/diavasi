@@ -1303,4 +1303,62 @@ mod tests {
         assert_eq!(decode_key(&page[0].payload), "blob");
         assert!(page[0].payload.len() < 2048);
     }
+
+    #[tokio::test]
+    async fn rewalk_reconcile_scans_the_root_and_rejects_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        std::fs::write(dir.path().join("b"), b"b").unwrap();
+        let mut walk = source(dir.path(), "walk", None);
+        let err = RecordSource::reconcile_scan(&mut walk, &None, &None, &None, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rewalk"), "{err}");
+
+        let mut rewalk = source(dir.path(), "rewalk", None);
+        let window = Some(OrderingValue::single_u64(1));
+        let err = RecordSource::reconcile_scan(&mut rewalk, &window, &None, &None, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("window"), "{err}");
+        let page = RecordSource::reconcile_scan(&mut rewalk, &None, &None, &None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert!(page.continuation.is_some());
+        assert!(!page.window_complete);
+        let rest = RecordSource::reconcile_scan(&mut rewalk, &None, &None, &page.continuation, 10)
+            .await
+            .unwrap();
+        assert!(rest.window_complete);
+        assert_eq!(rest.records.len(), 1);
+
+        let spec = FileSpec::parse(&serde_json::json!({
+            "root_id": "docs",
+            "mode": "rewalk",
+            "prefix": "docs"
+        }))
+        .unwrap();
+        let mut prefixed = FileSource::open_root(
+            spec,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let outside =
+            Some(OrderingValue::new(vec![OrderingAtom::Bytes(b"other/a".to_vec())]).unwrap());
+        let err = RecordSource::reconcile_scan(&mut prefixed, &None, &None, &outside, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+        let odd = Some(OrderingValue::new(vec![OrderingAtom::Bytes(vec![0xff])]).unwrap());
+        let err = RecordSource::reconcile_scan(&mut prefixed, &None, &None, &odd, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("utf-8"), "{err}");
+    }
 }

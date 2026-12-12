@@ -574,6 +574,7 @@ mod tests {
         .unwrap();
         assert!(bare.list_redrive_pending(&gid).unwrap().is_empty());
         bare.delete_redrive_pending(&gid, &key(1)).unwrap();
+        touch_required(&bare);
 
         let rich = Rich {
             commits: AtomicU32::new(0),
@@ -629,5 +630,33 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        touch_required(&rich);
+    }
+
+    fn touch_required(store: &impl StateStore) {
+        let gid = GroupId::new("g").unwrap();
+        let record = group();
+        let conn = ConnectionRecord {
+            id: "c".into(),
+            kind: "test".into(),
+            config_json: serde_json::json!({}),
+            sealed_secret: crate::store::types::SealedSecret {
+                nonce: Vec::new(),
+                ciphertext: Vec::new(),
+            },
+        };
+        assert_eq!(store.schema_version(), 5);
+        store.put_connection(&conn).unwrap();
+        assert!(store.get_connection("c").unwrap().is_none());
+        assert!(store.list_connections().unwrap().is_empty());
+        store.delete_connection("c").unwrap();
+        store.put_group(&record).unwrap();
+        store.insert_group(&record, &None).unwrap();
+        assert!(store.get_group(&gid).unwrap().is_none());
+        assert!(store.list_groups().unwrap().is_empty());
+        store.delete_group(&gid).unwrap();
+        let _ = store.load_checkpoint(&gid).unwrap();
+        store.commit_checkpoint(&gid, &None).unwrap();
+        store.commit_progress(&record, &None, &None).unwrap();
     }
 }

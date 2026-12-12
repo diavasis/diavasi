@@ -249,15 +249,16 @@ jobs:
         # /object bench harnesses from the report, and exercise adapters against
         # Compose DBs. object_bench is 0% when unused and pulls TOTAL down.
         # demo_consumer has no tests and is left out for the same reason.
+        # tests.rs is excluded explicitly so cargo-llvm-cov 0.6 matches 0.9.
         run: >
           cargo llvm-cov --workspace --all-features
           --exclude-from-report diavasi-bench
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer'
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$'
           --lcov --output-path lcov.info
       - name: Coverage summary
         run: >
           cargo llvm-cov report --summary-only
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer'
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$'
           --fail-under-lines 90
       - name: Upload lcov artifact
         uses: actions/upload-artifact@v4

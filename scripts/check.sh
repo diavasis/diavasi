@@ -62,7 +62,8 @@ export DIAVASI_REQUIRE_DB=1
 # Workspace line coverage stays above 90% when the adapter tests run.
 # The transport benchmark (its harness and protocol), the end-to-end bench,
 # and the demo consumer are not exercised by `cargo test`, so they are left
-# out of this number.
+# out of this number. Files named tests.rs are left out too, matching
+# cargo-llvm-cov 0.9, so a local 0.6 report counts the same lines as CI.
 # diavasi-adapter-object is measured again on its own, on the line below.
 min_line_coverage=90
 min_object_line_coverage=80
@@ -92,7 +93,7 @@ echo "==> coverage"
 # llvm-cov "mismatched data" noise; its sources are already filename-ignored.
 cargo llvm-cov --workspace --all-features \
   --exclude-from-report diavasi-bench \
-  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer' \
+  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$' \
   --summary-only \
   --fail-under-lines "$min_line_coverage"
 # `report --package` still totals every crate in the merged data. Ignore the

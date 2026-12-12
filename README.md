@@ -522,7 +522,7 @@ C is [diavasi-c](https://github.com/diavasis/diavasi-c) 0.1.0. Zig is [diavasi-z
 ./scripts/check.sh
 ```
 
-The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 90% for the workspace and at or above 80% for `diavasi-adapter-object`. The transport harness, the end-to-end bench, and the demo consumer are excluded from that number.
+The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 90% for the workspace and at or above 80% for `diavasi-adapter-object`. The transport harness, the end-to-end bench, the demo consumer, and files named `tests.rs` are excluded from that number.
 
 `clients/scripts/compat.sh` starts a synthetic group, clones the client repositories at `v0.1.0`, and runs each SDK. CI runs that suite in the `sdks` job. `check`, `coverage`, and `deny` do not install those toolchains. Push the client repositories before that job can succeed.
 

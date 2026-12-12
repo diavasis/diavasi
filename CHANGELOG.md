@@ -11,7 +11,7 @@ Prepared. Not tagged.
 - Rates are a 60-slot ring sampled once a second. They are not durable. A restart returns zeros.
 - `rows_left` for Postgres is refreshed by the runtime, default 30 seconds and never below 10, with a 5 second statement timeout. A timeout keeps the previous value.
 - Schema is 5. A store from tagged 0.16.0 gains `started_ms`, `finished_ms`, and `scanned` on the current epoch and a `reconcile_epoch_history` table capped at 50. Migrated epochs have no times. A crash before the version write leaves schema 4. There is no downgrade. v0.16.0 refuses schema 5.
-- `scripts/check.sh` requires 90% workspace line coverage. `diavasi-adapter-object` stays at 80%.
+- `scripts/check.sh` requires 90% workspace line coverage. Benches, the demo consumer, and files named `tests.rs` are excluded, so a local cargo-llvm-cov 0.6 report matches CI. `diavasi-adapter-object` stays at 80%.
 
 ## 0.16.0 — Object and file references
 

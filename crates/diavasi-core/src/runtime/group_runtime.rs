@@ -1199,3 +1199,90 @@ pub(crate) fn map_join_result(
         Err(_) => Err(RuntimeError::TaskFailed),
     }
 }
+
+#[cfg(test)]
+mod rows_left_tests {
+    use super::{floor_like, rows_left_band, successor};
+    use crate::core::{
+        ConsumptionMode, GuaranteeProvenance, OrderingAtom, OrderingValue, RunMeta, RunOutcome,
+        SourceBoundary,
+    };
+    use crate::observe::Observe;
+
+    fn run(mode: ConsumptionMode, outcome: RunOutcome, boundary: SourceBoundary) -> RunMeta {
+        RunMeta {
+            run_id: "r".into(),
+            fingerprint: "f".into(),
+            mode,
+            provenance: GuaranteeProvenance::OperatorAsserted,
+            boundary,
+            outcome,
+            reconcile: None,
+        }
+    }
+
+    fn sealed(key: &OrderingValue) -> RunMeta {
+        run(
+            ConsumptionMode::Sealed,
+            RunOutcome::Active,
+            SourceBoundary::SealedMaxKey {
+                max_key_json: serde_json::to_string(key).unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn rows_left_band_follows_the_cursor_and_rejects_the_rest() {
+        assert!(
+            rows_left_band(
+                &run(
+                    ConsumptionMode::BestEffort,
+                    RunOutcome::Active,
+                    SourceBoundary::None
+                ),
+                &None,
+            )
+            .is_none()
+        );
+        let key = OrderingValue::single_u64(5);
+        let mut finished = sealed(&key);
+        finished.outcome = RunOutcome::Completed;
+        assert!(rows_left_band(&finished, &None).is_none());
+        assert!(
+            rows_left_band(
+                &run(
+                    ConsumptionMode::Sealed,
+                    RunOutcome::Active,
+                    SourceBoundary::SyntheticTotal { total_records: 4 }
+                ),
+                &None,
+            )
+            .is_none()
+        );
+        let (lo, hi) = rows_left_band(&sealed(&key), &None).unwrap();
+        assert_eq!(lo, OrderingValue::single_u64(0));
+        assert_eq!(hi, OrderingValue::single_u64(6));
+        let (lo, hi) = rows_left_band(&sealed(&key), &Some(OrderingValue::single_u64(2))).unwrap();
+        assert_eq!(lo, OrderingValue::single_u64(3));
+        assert_eq!(hi, OrderingValue::single_u64(6));
+        let signed = OrderingValue::new(vec![OrderingAtom::I64(7)]).unwrap();
+        let (lo, hi) = rows_left_band(&sealed(&signed), &None).unwrap();
+        assert_eq!(
+            lo,
+            OrderingValue::new(vec![OrderingAtom::I64(i64::MIN)]).unwrap()
+        );
+        assert_eq!(hi, OrderingValue::new(vec![OrderingAtom::I64(8)]).unwrap());
+        assert!(successor(&OrderingValue::single_u64(u64::MAX)).is_none());
+        assert!(
+            successor(&OrderingValue::new(vec![OrderingAtom::I64(i64::MAX)]).unwrap()).is_none()
+        );
+        let bytes = OrderingValue::new(vec![OrderingAtom::Bytes(b"a".to_vec())]).unwrap();
+        assert!(successor(&bytes).is_none());
+        assert!(floor_like(&bytes).is_none());
+        assert!(rows_left_band(&sealed(&bytes), &None).is_none());
+        assert!(rows_left_band(&sealed(&OrderingValue::single_u64(u64::MAX)), &None).is_none());
+        let observe = Observe::new();
+        super::note_replay(&observe, "g", "postgres", 3, 1);
+        super::note_replay(&observe, "g", "postgres", 1, 3);
+    }
+}
