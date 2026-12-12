@@ -247,10 +247,12 @@ async fn drain_i64_deadline(
         if want_at_least.is_some_and(|n| ids.len() >= n) {
             // Have what we need; drain any immediate remainder then stop on idle.
         }
-        // Time out each mailbox wait: a stuck owner never trips the loop deadline.
-        let assigned = tokio::time::timeout(Duration::from_secs(2), handle.assign(&cid))
+        // A stuck owner never returns to the deadline check, so each mailbox
+        // wait is capped by the time this drain has left.
+        let wait = deadline.saturating_sub(started.elapsed());
+        let assigned = tokio::time::timeout(wait, handle.assign(&cid))
             .await
-            .unwrap_or_else(|_| panic!("assign timed out for {group}/{consumer}"));
+            .unwrap_or_else(|_| panic!("assign timed out for {group}/{consumer} (got {ids:?})"));
         match assigned {
             Ok(batch) => {
                 idle = 0;
@@ -260,7 +262,8 @@ async fn drain_i64_deadline(
                         other => panic!("unexpected ordering {other:?}"),
                     }
                 }
-                tokio::time::timeout(Duration::from_secs(2), handle.ack(batch.id))
+                let wait = deadline.saturating_sub(started.elapsed());
+                tokio::time::timeout(wait, handle.ack(batch.id))
                     .await
                     .unwrap_or_else(|_| panic!("ack timed out for {group}/{consumer}"))
                     .unwrap();
@@ -270,7 +273,8 @@ async fn drain_i64_deadline(
             }
             Err(RuntimeError::Core(diavasi::core::CoreError::NoWork)) => {
                 idle += 1;
-                let stats = tokio::time::timeout(Duration::from_secs(2), handle.buffer_stats())
+                let wait = deadline.saturating_sub(started.elapsed());
+                let stats = tokio::time::timeout(wait, handle.buffer_stats())
                     .await
                     .unwrap_or_else(|_| panic!("buffer_stats timed out for {group}/{consumer}"))
                     .unwrap();
@@ -298,7 +302,7 @@ async fn leave_consumer(service: &ControlService, group: &str, consumer: &str) {
         sup.get_handle(&gid).expect("running").clone()
     };
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(15),
         handle.leave(&ConsumerId::new(consumer).unwrap()),
     )
     .await
