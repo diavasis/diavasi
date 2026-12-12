@@ -1,0 +1,68 @@
+<div class="page" hx-get="{{ self_href }}" hx-trigger="every 5s" hx-target="#content">
+{% include "console/meta.html" %}
+{% include "console/crumb.html" %}
+{% if has_mode || has_connection %}
+<p class="mb-1 mt-0 flex flex-wrap gap-1">
+{% if has_connection %}<span class="pill tone-neutral"><span class="value" data-field="{{ connection_field }}">{{ connection }}</span></span>{% endif %}
+{% if has_mode %}<span class="pill tone-accent"><span class="value" data-field="{{ mode_field }}">{{ mode }}</span></span>{% endif %}
+</p>
+{% endif %}
+<p class="mb-3 mt-0 text-xs text-muted">Key <span class="value font-mono" data-field="{{ contract_field }}">{{ contract }}</span>{% if has_run %} · run <span class="value font-mono" data-field="{{ run_field }}">{{ run_id }}</span>{% endif %}</p>
+{% include "console/tabs.html" %}
+<section class="mb-2.5 rounded-xl border border-line px-3.5 py-3">
+<h2 class="m-0 mb-2 text-[13px] font-medium">Progress through the source</h2>
+<div class="flex h-[18px] overflow-hidden rounded border border-line" role="img" aria-label="Progress">{% for cell in bar %}<span class="seg {{ cell }}"></span>{% endfor %}</div>
+<div class="mt-2 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+<div><span class="text-ok">■</span> Committed<br><span class="value font-mono" data-field="{{ acked_field }}">{{ acked }}</span></div>
+<div><span class="text-warn">■</span> In flight<br><span class="value tabular-nums" data-field="{{ inflight_field }}">{{ inflight }}</span></div>
+<div><span class="text-accent">■</span> Buffered<br><span class="value tabular-nums" data-field="{{ buffered_field }}">{{ buffered }}</span></div>
+<div><span class="text-muted">■</span> Not fetched<br>{% if has_rows_left %}<span class="value tabular-nums" data-field="{{ rows_left_field }}">{{ rows_left }}</span> <span class="text-faint">as of <span class="value when" data-ms="{{ rows_left_at }}" data-field="{{ rows_left_at_field }}">{{ rows_left_at }}</span></span>{% else %}<span class="text-faint">No sealed count</span>{% endif %}</div>
+</div>
+</section>
+<div class="mb-2.5 grid gap-2.5 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+<section class="rounded-xl border border-line px-3.5 py-3">
+<h2 class="m-0 mb-2 text-[13px] font-medium">Throughput</h2>
+<div class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+<span class="text-muted">Fetched</span><span class="text-right tabular-nums"><span class="value" data-field="{{ fetch5_field }}">{{ fetch5 }}</span>/s <span class="text-faint">5s</span> · <span class="value" data-field="{{ fetch60_field }}">{{ fetch60 }}</span>/s <span class="text-faint">60s</span></span>
+<span class="text-muted">Delivered</span><span class="text-right tabular-nums"><span class="value" data-field="{{ del5_field }}">{{ del5 }}</span>/s <span class="text-faint">5s</span> · <span class="value" data-field="{{ del60_field }}">{{ del60 }}</span>/s <span class="text-faint">60s</span></span>
+<span class="text-muted">Acked</span><span class="text-right tabular-nums"><span class="value" data-field="{{ ack5_field }}">{{ ack5 }}</span>/s <span class="text-faint">5s</span> · <span class="value" data-field="{{ ack60_field }}">{{ ack60 }}</span>/s <span class="text-faint">60s</span></span>
+{% if has_error %}
+<span class="text-muted">Last error</span><span class="text-right"><span class="value" data-field="{{ error_class_field }}">{{ error_class }}</span> <span class="value" data-field="{{ error_message_field }}">{{ error_message }}</span></span>
+{% endif %}
+</div>
+</section>
+<section class="rounded-xl border border-line px-3.5 py-3">
+{% if has_reconcile %}
+<h2 class="m-0 mb-2 text-[13px] font-medium">Reconcile</h2>
+<div class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+<span class="text-muted">Epoch</span><span class="text-right tabular-nums"><span class="value" data-field="{{ epoch_field }}">{{ epoch }}</span> <span class="value pill tone-neutral" data-field="{{ reconcile_state_field }}">{{ reconcile_state }}</span></span>
+<span class="text-muted">Rediscovered</span><span class="value text-right tabular-nums" data-field="{{ rediscovered_field }}">{{ rediscovered }}</span>
+<span class="text-muted">Late</span><span class="value text-right tabular-nums" data-field="{{ late_field }}">{{ late }}</span>
+</div>
+{% else %}
+<h2 class="m-0 mb-2 text-[13px] font-medium">Reconcile</h2>
+<p class="m-0 text-xs text-muted">This group is not reconciled.</p>
+{% endif %}
+{% if has_capabilities %}
+<h3 class="mb-2 mt-3 text-[13px] font-medium">Capabilities</h3>
+<div class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+<span class="text-muted">Best effort</span><span class="value text-right" data-field="{{ cap_best_field }}">{{ cap_best }}</span>
+<span class="text-muted">Monotonic</span><span class="value text-right" data-field="{{ cap_mono_field }}">{{ cap_mono }}</span>
+<span class="text-muted">Sealed</span><span class="value text-right" data-field="{{ cap_sealed_field }}">{{ cap_sealed }}</span>
+<span class="text-muted">Reconciled</span><span class="value text-right" data-field="{{ cap_rec_field }}">{{ cap_rec }}</span>
+</div>
+{% endif %}
+</section>
+</div>
+<section class="rounded-xl border border-line px-3.5 py-3">
+<h2 class="m-0 mb-2 text-[13px] font-medium">Commands</h2>
+<p class="m-0 mb-2 text-xs text-muted">Read-only here. Run these in a shell that has the token.</p>
+<p class="m-0 mb-1.5 flex flex-wrap items-center gap-2"><code class="cli rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{{ pause_cmd }}</code> <button type="button" class="copy rounded-md bg-neutral px-2 py-0.5 text-xs text-ink">Copy</button></p>
+<p class="m-0 mb-1.5 flex flex-wrap items-center gap-2"><code class="cli rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{{ resume_cmd }}</code> <button type="button" class="copy rounded-md bg-neutral px-2 py-0.5 text-xs text-ink">Copy</button></p>
+<p class="m-0 flex flex-wrap items-center gap-2"><code class="cli rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs">{{ drain_cmd }}</code> <button type="button" class="copy rounded-md bg-neutral px-2 py-0.5 text-xs text-ink">Copy</button></p>
+</section>
+<details class="mt-2.5">
+<summary class="cursor-pointer text-xs text-muted">Metrics</summary>
+<div class="mt-2">{% include "console/table.html" %}</div>
+</details>
+</div>

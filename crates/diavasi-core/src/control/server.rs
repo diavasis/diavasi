@@ -8,7 +8,7 @@ use crate::dataplane::{DataPlaneConfig, load_or_generate_pem, load_pem, serve_da
 use crate::store::{MASTER_KEY_ENV, RedbStore, StateStore, StoreError, StoreKey, open_secret};
 
 use super::auth::BearerTokenAuth;
-use super::routes::{AppState, router};
+use super::routes::{AppState, router_with};
 use super::service::ControlService;
 use super::tls_listener::TlsListener;
 
@@ -62,6 +62,9 @@ pub struct ServeConfig {
     /// interval writes at most once per interval; see
     /// [`GroupRuntimeConfig::checkpoint_interval`](crate::runtime::GroupRuntimeConfig::checkpoint_interval).
     pub checkpoint_interval: Duration,
+    /// Serve the read-only console on this process. Off unless `--console` is set.
+    /// A binary built without the `console` feature refuses to start when this is set.
+    pub console: bool,
 }
 
 impl ServeConfig {
@@ -87,6 +90,7 @@ impl ServeConfig {
             http_tls_key: None,
             source_factory: None,
             checkpoint_interval: Duration::ZERO,
+            console: false,
         }
     }
 }
@@ -242,6 +246,12 @@ pub async fn serve_on(
     listeners: Listeners,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
+    #[cfg(not(feature = "console"))]
+    if config.console {
+        return Err(ServeError::Config(
+            "the console flag requires the console feature".into(),
+        ));
+    }
     let store = open_store(&config.store_path)?;
     let (key, ephemeral) = resolve_store_key(config.store_key.clone(), store.as_ref())?;
     let (tls_cert_pem, tls_key_pem) = data_plane_tls(&config)?;
@@ -280,6 +290,16 @@ pub async fn serve_on(
         .await;
     service.resume_groups().await;
 
+    let rate_svc = Arc::clone(&service);
+    let rates = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            rate_svc.sample_rates().await;
+        }
+    });
+
     let supervise_svc = Arc::clone(&service);
     let supervise = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -306,7 +326,7 @@ pub async fn serve_on(
         service: Arc::clone(&service),
         auth: Arc::new(BearerTokenAuth::new(config.api_token)),
     };
-    let app = router(state);
+    let app = router_with(state, config.console);
     let scheme = if http_tls.is_some() { "https" } else { "http" };
     tracing::info!(control = %format!("{scheme}://{control_addr}"), data = %data_addr, "diavasi listening");
     let http = async move {
@@ -332,6 +352,8 @@ pub async fn serve_on(
         },
     };
 
+    rates.abort();
+    let _ = rates.await;
     supervise.abort();
     let _ = supervise.await;
     // `select!` may already have taken the data plane's result.

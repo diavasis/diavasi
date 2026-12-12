@@ -146,6 +146,31 @@ pub struct TickOutcome {
     pub quarantine: Vec<(Vec<OrderingValue>, u32)>,
 }
 
+/// Joined consumer, as the control plane reports it. Process-local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerActivity {
+    /// Consumer id.
+    pub id: ConsumerId,
+    /// Unix milliseconds when the consumer joined.
+    pub connected_since_ms: u64,
+    /// Records assigned to this consumer and not yet acked.
+    pub inflight_records: u64,
+    /// Records this consumer has acked in this process.
+    pub acked_total: u64,
+    /// Unix milliseconds of the last applied ack.
+    pub last_ack_ms: Option<u64>,
+    /// `(at_ms, cumulative acks)`, oldest first, for the ack rate.
+    pub ack_samples: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct ConsumerLive {
+    connected_since_ms: u64,
+    acked_total: u64,
+    last_ack_ms: Option<u64>,
+    samples: VecDeque<(u64, u64)>,
+}
+
 /// One consumer group's state and rules, without I/O.
 ///
 /// Fetch fills the buffer from the source, `assign_batch` moves records from
@@ -218,6 +243,10 @@ pub struct GroupEngine {
     /// Per-identity attempt notes, kept until ack or quarantine. Capped at
     /// `max_delivery_attempts`.
     attempt_history: HashMap<OrderingValue, VecDeque<AttemptNote>>,
+    /// Join time, acks, and ack samples. Not restored after a restart.
+    consumer_stats: HashMap<ConsumerId, ConsumerLive>,
+    /// When set, join and ack use this unix millisecond instead of the clock.
+    frozen_now_ms: Option<u64>,
 }
 
 impl GroupEngine {
@@ -257,7 +286,37 @@ impl GroupEngine {
             rng: StdRng::from_entropy(),
             retry_after_cap_ms: 0,
             attempt_history: HashMap::new(),
+            consumer_stats: HashMap::new(),
+            frozen_now_ms: None,
         })
+    }
+
+    /// Tests pin join and ack timestamps.
+    pub fn freeze_time(&mut self, now_ms: u64) {
+        self.frozen_now_ms = Some(now_ms);
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.frozen_now_ms
+            .unwrap_or_else(crate::samples::system_now_ms)
+    }
+
+    /// Joined consumers with in-flight and ack counters. Sorted by id.
+    pub fn consumer_activity(&self) -> Vec<ConsumerActivity> {
+        let mut rows: Vec<_> = self
+            .consumer_stats
+            .iter()
+            .map(|(id, live)| ConsumerActivity {
+                id: id.clone(),
+                connected_since_ms: live.connected_since_ms,
+                inflight_records: self.inflight.records_for(id) as u64,
+                acked_total: live.acked_total,
+                last_ack_ms: live.last_ack_ms,
+                ack_samples: live.samples.iter().copied().collect(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        rows
     }
 
     /// Mix `epoch` into new attempt ids as the high 32 bits. `epoch` 0 leaves
@@ -430,13 +489,25 @@ impl GroupEngine {
         if self.lifecycle == GroupLifecycle::Draining {
             return Err(CoreError::NotRunning(self.lifecycle));
         }
-        self.consumers.join(id)
+        self.consumers.join(id.clone())?;
+        let now = self.now_ms();
+        self.consumer_stats.insert(
+            id,
+            ConsumerLive {
+                connected_since_ms: now,
+                acked_total: 0,
+                last_ack_ms: None,
+                samples: VecDeque::new(),
+            },
+        );
+        Ok(())
     }
 
     /// Remove a consumer and return its batches in flight to the buffer.
     pub fn leave_consumer(&mut self, id: &ConsumerId) -> CoreResult<()> {
         self.ensure_dispatch()?;
         self.consumers.leave(id)?;
+        self.consumer_stats.remove(id);
         let returned = self.inflight.take_for_consumer(id);
         let (_, leftover) = self.requeue_assignments(returned);
         self.park(leftover);
@@ -792,6 +863,8 @@ impl GroupEngine {
             }
         }
         let assignment = self.inflight.take(batch_id).expect("checked");
+        let acked_now = assignment.records.len() as u64;
+        let consumer = assignment.consumer_id.clone();
         let mut forward = Vec::new();
         for record in assignment.records {
             self.delivery_attempts.remove(&record.ordering);
@@ -802,6 +875,17 @@ impl GroupEngine {
             }
         }
         self.commit.complete(forward);
+        if acked_now > 0 {
+            let now = self.now_ms();
+            if let Some(live) = self.consumer_stats.get_mut(&consumer) {
+                live.acked_total = live.acked_total.saturating_add(acked_now);
+                live.last_ack_ms = Some(now);
+                live.samples.push_back((now, live.acked_total));
+                while live.samples.len() > 16 {
+                    live.samples.pop_front();
+                }
+            }
+        }
         Ok(AckOutcome::Applied)
     }
 

@@ -82,10 +82,10 @@ fn schema_open_reopen_idempotent() {
     let path = dir.path().join("diavasi.redb");
     {
         let store = RedbStore::create(&path).unwrap();
-        assert_eq!(store.schema_version(), 4);
+        assert_eq!(store.schema_version(), 5);
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     assert!(store.list_groups().unwrap().is_empty());
 }
 
@@ -590,7 +590,7 @@ fn schema_version_too_new_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ),
         "{err:?}"
@@ -624,7 +624,7 @@ fn schema_version_too_old_is_rejected() {
             err,
             StoreError::SchemaVersion {
                 found: 0,
-                supported: 4
+                supported: 5
             }
         ),
         "{err:?}"
@@ -676,7 +676,7 @@ fn schema_v1_migrates_to_v2_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     let group = store
         .get_group(&GroupId::new("legacy-g").unwrap())
         .unwrap()
@@ -1073,6 +1073,9 @@ fn schema3_identity_quarantine_and_redrive() {
         quota_exhausted: false,
         source_missing: 0,
         snapshot_frontier: None,
+        started_ms: None,
+        finished_ms: None,
+        scanned: 0,
     };
     store.put_reconcile_epoch(&gid, &epoch).unwrap();
     assert_eq!(
@@ -1156,6 +1159,9 @@ fn reconcile_ledger_quota_stops_scheduling() {
                 quota_exhausted: false,
                 source_missing: 0,
                 snapshot_frontier: None,
+                started_ms: None,
+                finished_ms: None,
+                scanned: 0,
             },
         )
         .unwrap();
@@ -1866,7 +1872,7 @@ fn schema_v2_migrates_to_v3_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     let gid = GroupId::new("v2g").unwrap();
     let group = store.get_group(&gid).unwrap().unwrap();
     let run = group.run.expect("v2 run is kept");
@@ -1894,7 +1900,7 @@ fn schema_v2_migrates_to_v3_preserving_cursor() {
         txn.commit().unwrap();
     }
     let store = RedbStore::open(&path).unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     assert_eq!(
         store.load_checkpoint(&gid).unwrap(),
         Some(OrderingValue::single_u64(7))
@@ -2341,7 +2347,7 @@ fn v014_binary_migrates_and_fails_closed_on_schema_3() {
 
     let store = RedbStore::open(&v2_path).unwrap();
     let gid = GroupId::new("v2g").unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     assert_eq!(store.count_identity_ledger(&gid).unwrap(), 0);
     let group = store.get_group(&gid).unwrap().unwrap();
     let run = group.run.expect("v0.14 run meta");
@@ -2367,7 +2373,7 @@ fn v014_binary_migrates_and_fails_closed_on_schema_3() {
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        err.contains("schema version mismatch: found 4, supported 2"),
+        err.contains("schema version mismatch: found 5, supported 2"),
         "{err}"
     );
 }
@@ -2404,6 +2410,127 @@ fn v015_probe() -> std::path::PathBuf {
         bin
     })
     .clone()
+}
+
+fn v016_probe() -> std::path::PathBuf {
+    use std::process::Command;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src = std::env::temp_dir().join("diavasi-v0.16.0-src");
+        ensure_tag_worktree(workspace, &src, "v0.16.0");
+        let example = src.join("crates/diavasi-core/examples/v016_probe.rs");
+        std::fs::create_dir_all(example.parent().unwrap()).unwrap();
+        std::fs::write(&example, include_str!("../../tests/fixtures/v016_probe.rs")).unwrap();
+        let build = Command::new("cargo")
+            .args(["build", "-p", "diavasi-core", "--example", "v016_probe"])
+            .current_dir(&src)
+            .env("RUSTUP_TOOLCHAIN", "1.97.1")
+            .output()
+            .expect("cargo build v0.16 probe");
+        assert!(
+            build.status.success(),
+            "v0.16 probe build failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let bin = src.join("target/debug/examples/v016_probe");
+        assert!(bin.is_file(), "missing {}", bin.display());
+        bin
+    })
+    .clone()
+}
+
+fn run_v016(cmd: &str, path: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(v016_probe())
+        .arg(cmd)
+        .arg(path)
+        .output()
+        .expect("run v0.16 probe")
+}
+
+/// A store written by tag v0.16.0 migrates to schema 5. The epoch is seeded
+/// into history with its times absent. A crash before the version write leaves
+/// schema 4. The v0.16.0 binary refuses schema 5. A store that never
+/// reconciled gains the empty history table and nothing else.
+#[test]
+fn v016_binary_migrates_and_fails_closed_on_schema_5() {
+    use crate::store::arm_migration_crash;
+    let probe_dir = tempfile::tempdir().unwrap();
+    let path = probe_dir.path().join("from-v016.redb");
+    let wrote = run_v016("write", &path);
+    assert!(
+        wrote.status.success(),
+        "write\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
+    );
+    assert_eq!(v2_file_facts(&path).0, 4);
+
+    arm_migration_crash();
+    let interrupted = match RedbStore::open(&path) {
+        Err(err) => err,
+        Ok(_) => panic!("expected the migration to abort before commit"),
+    };
+    assert!(
+        matches!(interrupted, StoreError::SimulatedCrash(_)),
+        "{interrupted:?}"
+    );
+    assert_eq!(v2_file_facts(&path).0, 4);
+    let still = run_v016("open", &path);
+    assert!(
+        still.status.success(),
+        "v0.16 should still open the interrupted file\n{}",
+        String::from_utf8_lossy(&still.stderr)
+    );
+
+    let store = RedbStore::open(&path).unwrap();
+    let gid = GroupId::new("v16g").unwrap();
+    assert_eq!(store.schema_version(), 5);
+    let epoch = store.get_reconcile_epoch(&gid).unwrap().unwrap();
+    assert_eq!(epoch.epoch_id, 3);
+    assert!(epoch.started_ms.is_none());
+    let (history, _) = store.list_reconcile_history(&gid, None, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].epoch_id, 3);
+    assert!(history[0].started_ms.is_none());
+    assert_eq!(history[0].rediscovered, 2);
+    drop(store);
+
+    let plain_path = probe_dir.path().join("plain.redb");
+    let plain = run_v016("write-plain", &plain_path);
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_store = RedbStore::open(&plain_path).unwrap();
+    assert_eq!(plain_store.schema_version(), 5);
+    let gid = GroupId::new("v16g").unwrap();
+    assert!(plain_store.get_reconcile_epoch(&gid).unwrap().is_none());
+    assert!(
+        plain_store
+            .list_reconcile_history(&gid, None, 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    drop(plain_store);
+
+    let schema5 = probe_dir.path().join("schema5.redb");
+    drop(RedbStore::create(&schema5).unwrap());
+    let refused = run_v016("open", &schema5);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("schema version mismatch: found 5, supported 4"),
+        "{err}"
+    );
 }
 
 fn run_v015(cmd: &str, path: &std::path::Path) -> std::process::Output {
@@ -2459,7 +2586,7 @@ fn v015_binary_migrates_and_fails_closed_on_schema_4() {
 
     let store = RedbStore::open(&path).unwrap();
     let gid = GroupId::new("v15g").unwrap();
-    assert_eq!(store.schema_version(), 4);
+    assert_eq!(store.schema_version(), 5);
     assert_eq!(
         store.load_checkpoint(&gid).unwrap(),
         Some(OrderingValue::single_u64(4))
@@ -2497,7 +2624,7 @@ fn v015_binary_migrates_and_fails_closed_on_schema_4() {
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        err.contains("schema version mismatch: found 4, supported 3"),
+        err.contains("schema version mismatch: found 5, supported 3"),
         "{err}"
     );
 }
@@ -2903,4 +3030,124 @@ proptest! {
             &Some(OrderingValue::single_u64(total))
         );
     }
+}
+
+fn blank_epoch(id: u64) -> crate::core::ReconcileEpoch {
+    crate::core::ReconcileEpoch {
+        epoch_id: id,
+        window_hi: None,
+        window_lo: None,
+        continuation: None,
+        completed: false,
+        rediscovered: id,
+        late_beyond_window: 0,
+        bands: Vec::new(),
+        dropped_bands: 0,
+        ledger_rows: 0,
+        quota_exhausted: false,
+        source_missing: 0,
+        snapshot_frontier: None,
+        started_ms: None,
+        finished_ms: None,
+        scanned: 0,
+    }
+}
+
+#[test]
+fn epoch_history_is_capped_and_shares_the_epoch_transaction() {
+    use crate::store::arm_migration_crash;
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("hist").unwrap();
+    let mut epoch = blank_epoch(1);
+    epoch.scanned = 7;
+    store.put_reconcile_epoch(&gid, &epoch).unwrap();
+    let first = store.list_reconcile_history(&gid, None, 50).unwrap().0;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].started_ms.is_some());
+    let started = first[0].started_ms;
+    store.put_reconcile_epoch(&gid, &blank_epoch(1)).unwrap();
+    let again = store.get_reconcile_epoch(&gid).unwrap().unwrap();
+    assert_eq!(again.started_ms, started);
+    assert_eq!(again.scanned, 7);
+    assert_eq!(
+        store
+            .list_reconcile_history(&gid, None, 50)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+
+    arm_migration_crash();
+    let crashed = store
+        .put_reconcile_epoch(&gid, &blank_epoch(2))
+        .unwrap_err();
+    assert!(
+        matches!(crashed, StoreError::SimulatedCrash(_)),
+        "{crashed:?}"
+    );
+    assert_eq!(
+        store.get_reconcile_epoch(&gid).unwrap().unwrap().epoch_id,
+        1
+    );
+    assert_eq!(
+        store
+            .list_reconcile_history(&gid, None, 50)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+
+    for id in 2..=51 {
+        store.put_reconcile_epoch(&gid, &blank_epoch(id)).unwrap();
+    }
+    let (history, _) = store.list_reconcile_history(&gid, None, 100).unwrap();
+    assert_eq!(history.len(), 50);
+    assert_eq!(history[0].epoch_id, 2);
+    assert_eq!(history.last().unwrap().epoch_id, 51);
+}
+
+#[test]
+fn quarantine_count_does_not_decode_and_pages_opaque_keys() {
+    use crate::core::{OrderingAtom, QuarantineEntry, QuarantineReason};
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("q").unwrap();
+    let nul = OrderingValue::new(vec![OrderingAtom::Bytes(b"a\0b".to_vec())]).unwrap();
+    let other = OrderingValue::single_u64(2);
+    for identity in [nul.clone(), other] {
+        store
+            .put_quarantine(
+                &gid,
+                &QuarantineEntry {
+                    identity,
+                    reason: QuarantineReason::PoisonNack,
+                    attempts: 1,
+                    quarantined_at_ms: 1,
+                    note: None,
+                    history: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(store.count_quarantine(&gid).unwrap(), 2);
+    assert_eq!(store.list_quarantine(&gid).unwrap().len(), 2);
+    let (page, next) = store.list_quarantine_page(&gid, None, Some(1)).unwrap();
+    assert_eq!(page.len(), 1);
+    let next = next.expect("another row");
+    assert!(next.contains('\0') || page[0].identity == nul || next.len() > 1);
+    let (rest, done) = store
+        .list_quarantine_page(&gid, Some(&next), Some(1))
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert!(done.is_none());
+    let (all, no_cursor) = store.list_quarantine_page(&gid, None, None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(no_cursor.is_none());
+
+    store
+        .insert_quarantine_raw(&format!("{}\0corrupt", gid.as_str()), b"not-json")
+        .unwrap();
+    assert_eq!(store.count_quarantine(&gid).unwrap(), 3);
+    assert!(store.list_quarantine_page(&gid, None, Some(10)).is_err());
 }

@@ -1,8 +1,21 @@
 # Changelog
 
-## 0.16.0 — Object and file references
+## 0.17.0 — Read-only web console
 
 Prepared. Not tagged.
+
+- `diavasi serve --console` serves an HTML console on the control-plane listener. The `console` feature is on by default in the `diavasi` binary and off by default in the library. The flag is off unless set. A binary built without the feature exits naming the feature. See [ADR 0017](docs/adr/0017-read-only-web-console.md).
+- The console is GET only. The shell is public and holds no group names. Fragments use the same bearer token as `/v1`. The token stays in page memory.
+- `GET /v1/groups/summary` pages operator rows. `GET /v1/groups` stays a JSON array. Consumer ids stay a string list, with a `details` array added. Diagnostics add rates, a redacted last error, and `rows_left` for a sealed finite run. `GET /v1/status` adds `uptime_secs` and `store_bytes`.
+- Quarantine accepts `after` and `limit`. Omitting `limit` still returns the full list and is deprecated. `GET /v1/groups/{id}/reconcile/history` and `GET /v1/groups/{id}/redrive` and `GET /v1/groups/{id}/metrics` are new. `diavasi group quarantine` pages with `--after` and `--limit` (default 50).
+- Rates are a 60-slot ring sampled once a second. They are not durable. A restart returns zeros.
+- `rows_left` for Postgres is refreshed by the runtime, default 30 seconds and never below 10, with a 5 second statement timeout. A timeout keeps the previous value.
+- Schema is 5. A store from tagged 0.16.0 gains `started_ms`, `finished_ms`, and `scanned` on the current epoch and a `reconcile_epoch_history` table capped at 50. Migrated epochs have no times. A crash before the version write leaves schema 4. There is no downgrade. v0.16.0 refuses schema 5.
+- `scripts/check.sh` requires 90% workspace line coverage. Benches, the demo consumer, and files named `tests.rs` are excluded, so a local cargo-llvm-cov 0.6 report matches CI. `diavasi-adapter-object` stays at 80%.
+
+## 0.16.0 — Object and file references
+
+Tagged as v0.16.0.
 
 - Connection kinds `s3` and `file` (`diavasi-adapter-object`). The payload is a `diavasi.object.v1` reference envelope. The server does not download object bodies.
 - Discovery modes: S3 `list`, `manifest`, and `relist`; files `walk`, `manifest`, and `rewalk`. `inventory` is rejected. Lexicographic order is not arrival order: monotonic mode requires `ordering: producer_monotonic` and is reported as operator-asserted. Directory buckets cannot use monotonic mode.

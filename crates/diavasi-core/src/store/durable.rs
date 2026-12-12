@@ -790,6 +790,9 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.continuation = None;
             epoch.completed = false;
             epoch.rediscovered = 0;
+            epoch.scanned = 0;
+            epoch.started_ms = None;
+            epoch.finished_ms = None;
             self.store.put_reconcile_epoch(&gid, &epoch)?;
             (lo_ov, hi_ov)
         };
@@ -822,6 +825,9 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.continuation = None;
             epoch.completed = false;
             epoch.rediscovered = 0;
+            epoch.scanned = 0;
+            epoch.started_ms = None;
+            epoch.finished_ms = None;
             epoch.bands.clear();
             self.store.put_reconcile_epoch(&gid, &epoch)?;
             None
@@ -847,6 +853,7 @@ impl<S: StateStore> DurableGroup<S> {
     /// A store error, or [`CoreError`](crate::core::CoreError) from the engine
     /// when the group is not running.
     pub fn apply_reconcile_page(&mut self, page: ReconcileScanPage) -> StoreResult<(usize, u64)> {
+        let scanned_now = page.records.len() as u64;
         let gid = self.group_id().clone();
         let mut epoch = self.store.get_reconcile_epoch(&gid)?.unwrap_or_default();
         if epoch.ledger_rows == 0 {
@@ -918,6 +925,7 @@ impl<S: StateStore> DurableGroup<S> {
         check_crash(&self.crash, CrashPoint::AfterLedgerSchedule)?;
         let accepted = self.engine.ingest_rediscovery(records)?;
         epoch.rediscovered = epoch.rediscovered.saturating_add(accepted as u64);
+        epoch.scanned = epoch.scanned.saturating_add(scanned_now);
         let scan_hi = if page.window_complete && !snapshot {
             window_hi
         } else {

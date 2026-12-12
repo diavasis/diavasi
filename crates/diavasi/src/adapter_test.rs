@@ -319,6 +319,7 @@ async fn consume(test: &AdapterTest, prepared: &Prepared) -> Result<Report, Stri
         tls_key: None,
         source_factory: Some(Arc::new(RoutingFactory::installed())),
         checkpoint_interval: std::time::Duration::ZERO,
+        console: false,
         tls_san: Vec::new(),
         http_tls_cert: None,
         http_tls_key: None,
@@ -677,5 +678,21 @@ mod tests {
         }
         let object = format!("dt_sy_{}", std::process::id());
         run_or_skip("scylla", sample(AdapterKind::Scylla, &object)).await;
+    }
+
+    #[test]
+    fn unreachable_backend_matches_connection_failures() {
+        for message in [
+            "connection refused",
+            "server selection timeout",
+            "failed to perform initial cluster metadata fetch",
+            "no available servers",
+            "timed out",
+            "os error 61",
+            "os error 111",
+        ] {
+            assert!(unreachable_backend(message), "{message}");
+        }
+        assert!(!unreachable_backend("syntax error"));
     }
 }

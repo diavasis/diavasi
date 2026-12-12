@@ -22,3 +22,7 @@ lcov.info
 /coverage/
 /*.profraw
 default_*.profraw
+dataplane-ca.crt
+dataplane.crt
+dataplane.key
+/diavasi-data/

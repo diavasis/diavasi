@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true}'>
+<title>Diavasi</title>
+<link rel="stylesheet" href="/console/assets/console.css">
+</head>
+<body class="m-0 bg-white font-sans text-[13px] leading-snug text-ink antialiased" data-path="{{ path }}">
+<div class="mx-auto max-w-[1100px] px-4">
+<header class="sticky top-0 z-10 bg-white pt-5">
+<nav class="flex flex-wrap items-center gap-1 border-b border-line pb-2">
+<span class="mr-2 font-medium">diavasi</span>
+<a data-nav="overview" class="rounded-md px-2.5 py-1 text-muted no-underline" href="/console/overview" hx-get="/console/fragments/overview" hx-target="#content" hx-push-url="/console/overview">Overview</a>
+<a data-nav="groups" class="rounded-md px-2.5 py-1 text-muted no-underline" href="/console/groups" hx-get="/console/fragments/groups" hx-target="#content" hx-push-url="/console/groups">Groups</a>
+<a data-nav="connections" class="rounded-md px-2.5 py-1 text-muted no-underline" href="/console/connections" hx-get="/console/fragments/connections" hx-target="#content" hx-push-url="/console/connections">Connections</a>
+<span class="flex-1"></span>
+<div id="meta" class="text-xs text-muted tabular-nums"></div>
+<label class="ml-2.5 flex items-center gap-1 text-xs text-muted">Refresh
+<input id="interval" class="h-6 w-12 rounded-md border border-line bg-white px-1 text-xs text-ink tabular-nums" type="number" min="1" value="5" aria-label="Refresh interval in seconds"> s</label>
+<label class="flex items-center gap-1 text-xs text-muted"><input id="pause" type="checkbox"> Pause</label>
+</nav>
+<form id="token-form" class="my-3 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2">
+<label class="text-xs text-muted" for="token">API token</label>
+<input id="token" class="h-7 w-64 max-w-full rounded-md border border-line bg-white px-2 text-[13px]" type="password" autocomplete="off">
+<button class="h-7 rounded-md bg-ghost px-2.5 text-[13px] text-ink" type="submit">Open</button>
+<span class="text-xs text-faint">Read-only. The token stays in this tab.</span>
+</form>
+</header>
+<main id="content" class="pb-12"></main>
+</div>
+<div id="console-errors" hidden></div>
+<script src="/console/assets/htmx.min.js"></script>
+<script src="/console/assets/console.js"></script>
+</body>
+</html>

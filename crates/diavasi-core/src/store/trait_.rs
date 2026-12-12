@@ -110,10 +110,76 @@ pub trait StateStore: Send + Sync {
         Ok(None)
     }
 
+    /// Epoch summaries, oldest first. `after` is the opaque epoch key from the
+    /// previous page. The default has no history.
+    fn list_reconcile_history(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<(Vec<crate::core::ReconcileEpochSummary>, Option<String>)> {
+        let _ = (group_id, after, limit);
+        Ok((Vec::new(), None))
+    }
+
     /// Upsert a quarantine row.
     fn put_quarantine(&self, group_id: &GroupId, entry: &QuarantineEntry) -> StoreResult<()> {
         let _ = (group_id, entry);
         Ok(())
+    }
+
+    /// Quarantine rows in identity order, without decoding when the store can
+    /// count keys. The default decodes the list.
+    fn count_quarantine(&self, group_id: &GroupId) -> StoreResult<u64> {
+        Ok(self.list_quarantine(group_id)?.len() as u64)
+    }
+
+    /// A page of quarantine rows. `after` is the opaque order key, exclusive.
+    /// `limit == None` returns every row and no cursor, which is the v0.16 list.
+    fn list_quarantine_page(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> StoreResult<(Vec<QuarantineEntry>, Option<String>)> {
+        let all = self.list_quarantine(group_id)?;
+        let mut passed = after.is_none();
+        let mut chosen = Vec::new();
+        for entry in all {
+            let cursor = crate::core::identity_row_key(&entry.identity);
+            if !passed {
+                if after == Some(cursor.as_str()) {
+                    passed = true;
+                }
+                continue;
+            }
+            chosen.push((cursor, entry));
+            if limit.is_some_and(|limit| chosen.len() > limit) {
+                break;
+            }
+        }
+        let Some(limit) = limit else {
+            return Ok((chosen.into_iter().map(|(_, row)| row).collect(), None));
+        };
+        let more = chosen.len() > limit;
+        chosen.truncate(limit);
+        let next = if more {
+            chosen.last().map(|(cursor, _)| cursor.clone())
+        } else {
+            None
+        };
+        Ok((chosen.into_iter().map(|(_, row)| row).collect(), next))
+    }
+
+    /// Redrive audit rows in time order. `after` is the opaque key suffix.
+    fn list_redrive_audit(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<(Vec<crate::core::RedriveAuditEntry>, Option<String>)> {
+        let _ = (group_id, after, limit);
+        Ok((Vec::new(), None))
     }
 
     /// Remove a quarantine row (after redrive resolution).
@@ -260,5 +326,337 @@ pub trait StateStore: Send + Sync {
     ) -> StoreResult<()> {
         let _ = (group_id, identity);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::core::{
+        GroupConfig, GroupId, GroupLifecycle, IdentityLedgerEntry, IdentityLedgerState,
+        LogicalCursor, OrderingValue, QuarantineEntry, QuarantineReason, ReconcileEpoch,
+        RedriveAuditEntry, RedrivePending, identity_row_key,
+    };
+    use crate::store::error::StoreError;
+    use crate::store::types::{ConnectionRecord, GroupRecord};
+
+    fn group() -> GroupRecord {
+        GroupRecord {
+            config: GroupConfig {
+                group_id: GroupId::new("g").unwrap(),
+                total_records: 1,
+                payload_size: 1,
+                max_buffer_records: 1,
+                max_buffer_bytes: 1,
+                batch_max_records: 1,
+                batch_timeout: Duration::from_millis(100),
+            },
+            lifecycle: GroupLifecycle::Stopped,
+            next_batch_id: 1,
+            ordering_contract: "synthetic-u64".into(),
+            connection_id: None,
+            source_spec: None,
+            run: None,
+        }
+    }
+
+    fn key(n: u64) -> OrderingValue {
+        OrderingValue::single_u64(n)
+    }
+
+    fn quarantine(n: u64) -> QuarantineEntry {
+        QuarantineEntry {
+            identity: key(n),
+            reason: QuarantineReason::PoisonNack,
+            attempts: 1,
+            quarantined_at_ms: n,
+            note: None,
+            history: Vec::new(),
+        }
+    }
+
+    fn ledger(n: u64) -> IdentityLedgerEntry {
+        IdentityLedgerEntry {
+            identity: key(n),
+            first_seen_epoch: 1,
+            last_seen_epoch: 1,
+            state: IdentityLedgerState::Scheduled,
+            attempts: 0,
+        }
+    }
+
+    struct Defaults;
+
+    impl StateStore for Defaults {
+        fn schema_version(&self) -> u32 {
+            5
+        }
+        fn put_connection(&self, _: &ConnectionRecord) -> StoreResult<()> {
+            Ok(())
+        }
+        fn get_connection(&self, _: &str) -> StoreResult<Option<ConnectionRecord>> {
+            Ok(None)
+        }
+        fn list_connections(&self) -> StoreResult<Vec<ConnectionRecord>> {
+            Ok(Vec::new())
+        }
+        fn delete_connection(&self, _: &str) -> StoreResult<()> {
+            Ok(())
+        }
+        fn put_group(&self, _: &GroupRecord) -> StoreResult<()> {
+            Ok(())
+        }
+        fn insert_group(&self, _: &GroupRecord, _: &LogicalCursor) -> StoreResult<()> {
+            Ok(())
+        }
+        fn get_group(&self, _: &GroupId) -> StoreResult<Option<GroupRecord>> {
+            Ok(None)
+        }
+        fn list_groups(&self) -> StoreResult<Vec<GroupRecord>> {
+            Ok(Vec::new())
+        }
+        fn delete_group(&self, _: &GroupId) -> StoreResult<()> {
+            Ok(())
+        }
+        fn load_checkpoint(&self, _: &GroupId) -> StoreResult<LogicalCursor> {
+            Ok(Some(key(9)))
+        }
+        fn commit_checkpoint(&self, _: &GroupId, _: &LogicalCursor) -> StoreResult<()> {
+            Ok(())
+        }
+        fn commit_progress(
+            &self,
+            _: &GroupRecord,
+            _: &LogicalCursor,
+            _: &LogicalCursor,
+        ) -> StoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct Rich {
+        commits: AtomicU32,
+    }
+
+    impl StateStore for Rich {
+        fn schema_version(&self) -> u32 {
+            5
+        }
+        fn put_connection(&self, _: &ConnectionRecord) -> StoreResult<()> {
+            Ok(())
+        }
+        fn get_connection(&self, _: &str) -> StoreResult<Option<ConnectionRecord>> {
+            Ok(None)
+        }
+        fn list_connections(&self) -> StoreResult<Vec<ConnectionRecord>> {
+            Ok(Vec::new())
+        }
+        fn delete_connection(&self, _: &str) -> StoreResult<()> {
+            Ok(())
+        }
+        fn put_group(&self, _: &GroupRecord) -> StoreResult<()> {
+            Ok(())
+        }
+        fn insert_group(&self, _: &GroupRecord, _: &LogicalCursor) -> StoreResult<()> {
+            Ok(())
+        }
+        fn get_group(&self, _: &GroupId) -> StoreResult<Option<GroupRecord>> {
+            Ok(None)
+        }
+        fn list_groups(&self) -> StoreResult<Vec<GroupRecord>> {
+            Ok(Vec::new())
+        }
+        fn delete_group(&self, _: &GroupId) -> StoreResult<()> {
+            Ok(())
+        }
+        fn load_checkpoint(&self, _: &GroupId) -> StoreResult<LogicalCursor> {
+            Ok(None)
+        }
+        fn commit_checkpoint(&self, _: &GroupId, _: &LogicalCursor) -> StoreResult<()> {
+            Ok(())
+        }
+        fn commit_progress(
+            &self,
+            _: &GroupRecord,
+            _: &LogicalCursor,
+            _: &LogicalCursor,
+        ) -> StoreResult<()> {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn list_quarantine(&self, _: &GroupId) -> StoreResult<Vec<QuarantineEntry>> {
+            Ok(vec![quarantine(1), quarantine(2), quarantine(3)])
+        }
+        fn list_identity_ledger(&self, _: &GroupId) -> StoreResult<Vec<IdentityLedgerEntry>> {
+            Ok(vec![ledger(1), ledger(2), ledger(3)])
+        }
+    }
+
+    #[test]
+    fn default_methods_are_empty_and_the_paging_defaults_filter() {
+        let bare = Defaults;
+        let gid = GroupId::new("g").unwrap();
+        assert_eq!(bare.load_discovery_frontier(&gid).unwrap(), Some(key(9)));
+        let record = group();
+        let boom = || Err(StoreError::GroupNotFound("g".into()));
+        assert!(
+            bare.commit_progress_with_hook(&record, &None, &None, &boom)
+                .is_err()
+        );
+        bare.commit_progress_with_hook(&record, &None, &None, &|| Ok(()))
+            .unwrap();
+        bare.put_identity_ledger(&gid, &ledger(1)).unwrap();
+        assert!(bare.get_identity_ledger(&gid, &key(1)).unwrap().is_none());
+        assert_eq!(bare.count_identity_ledger(&gid).unwrap(), 0);
+        bare.put_reconcile_epoch(&gid, &ReconcileEpoch::default())
+            .unwrap();
+        assert!(bare.get_reconcile_epoch(&gid).unwrap().is_none());
+        assert!(
+            bare.list_reconcile_history(&gid, None, 10)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        bare.put_quarantine(&gid, &quarantine(1)).unwrap();
+        assert_eq!(bare.count_quarantine(&gid).unwrap(), 0);
+        let (rows, next) = bare.list_quarantine_page(&gid, None, None).unwrap();
+        assert!(rows.is_empty() && next.is_none());
+        assert!(
+            bare.list_redrive_audit(&gid, None, 10)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        bare.delete_quarantine(&gid, &key(1)).unwrap();
+        assert!(bare.list_identity_ledger(&gid).unwrap().is_empty());
+        assert!(
+            bare.list_identity_ledger_span(&gid, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        bare.delete_identity_ledger(&gid, &key(1)).unwrap();
+        assert_eq!(bare.load_lease_epoch(&gid).unwrap(), 0);
+        bare.store_lease_epoch(&gid, 3).unwrap();
+        bare.put_identity_ledger_batch(&gid, &[ledger(1)]).unwrap();
+        bare.commit_progress_and_ledger(&record, &None, &None, &[ledger(1)], &|| Ok(()))
+            .unwrap();
+        bare.commit_quarantine_progress(
+            &record,
+            &None,
+            &None,
+            &[quarantine(1)],
+            &[ledger(1)],
+            &|| Ok(()),
+        )
+        .unwrap();
+        bare.put_redrive_audit(
+            &gid,
+            &RedriveAuditEntry {
+                identity: key(1),
+                at_ms: 1,
+                previous_reason: "poison_nack".into(),
+                actor: "api".into(),
+                result: "scheduled".into(),
+            },
+        )
+        .unwrap();
+        bare.put_redrive_pending(
+            &gid,
+            &RedrivePending {
+                identity: key(1),
+                actor: "api".into(),
+                at_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(bare.list_redrive_pending(&gid).unwrap().is_empty());
+        bare.delete_redrive_pending(&gid, &key(1)).unwrap();
+        touch_required(&bare);
+
+        let rich = Rich {
+            commits: AtomicU32::new(0),
+        };
+        assert!(
+            rich.commit_progress_with_hook(&record, &None, &None, &boom)
+                .is_err()
+        );
+        assert_eq!(rich.commits.load(Ordering::Relaxed), 0);
+        rich.commit_progress_and_ledger(&record, &None, &None, &[ledger(1), ledger(2)], &|| Ok(()))
+            .unwrap();
+        rich.commit_quarantine_progress(
+            &record,
+            &None,
+            &None,
+            &[quarantine(1), quarantine(2)],
+            &[ledger(1)],
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(rich.commits.load(Ordering::Relaxed), 2);
+        assert_eq!(rich.count_quarantine(&gid).unwrap(), 3);
+        let (all, next) = rich.list_quarantine_page(&gid, None, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(next.is_none());
+        let after = identity_row_key(&key(1));
+        let (page, next) = rich
+            .list_quarantine_page(&gid, Some(after.as_str()), Some(1))
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].identity, key(2));
+        assert_eq!(next.as_deref(), Some(identity_row_key(&key(2)).as_str()));
+        let (none, next) = rich
+            .list_quarantine_page(&gid, Some("missing"), Some(10))
+            .unwrap();
+        assert!(none.is_empty() && next.is_none());
+        let (page, next) = rich.list_quarantine_page(&gid, None, Some(10)).unwrap();
+        assert_eq!(page.len(), 3);
+        assert!(next.is_none());
+        let span = rich
+            .list_identity_ledger_span(&gid, Some(&key(1)), Some(&key(2)))
+            .unwrap();
+        assert_eq!(span.len(), 1);
+        assert_eq!(span[0].identity, key(2));
+        assert_eq!(
+            rich.list_identity_ledger_span(&gid, None, None)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            rich.list_identity_ledger_span(&gid, None, Some(&key(0)))
+                .unwrap()
+                .is_empty()
+        );
+        touch_required(&rich);
+    }
+
+    fn touch_required(store: &impl StateStore) {
+        let gid = GroupId::new("g").unwrap();
+        let record = group();
+        let conn = ConnectionRecord {
+            id: "c".into(),
+            kind: "test".into(),
+            config_json: serde_json::json!({}),
+            sealed_secret: crate::store::types::SealedSecret {
+                nonce: Vec::new(),
+                ciphertext: Vec::new(),
+            },
+        };
+        assert_eq!(store.schema_version(), 5);
+        store.put_connection(&conn).unwrap();
+        assert!(store.get_connection("c").unwrap().is_none());
+        assert!(store.list_connections().unwrap().is_empty());
+        store.delete_connection("c").unwrap();
+        store.put_group(&record).unwrap();
+        store.insert_group(&record, &None).unwrap();
+        assert!(store.get_group(&gid).unwrap().is_none());
+        assert!(store.list_groups().unwrap().is_empty());
+        store.delete_group(&gid).unwrap();
+        let _ = store.load_checkpoint(&gid).unwrap();
+        store.commit_checkpoint(&gid, &None).unwrap();
+        store.commit_progress(&record, &None, &None).unwrap();
     }
 }

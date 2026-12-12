@@ -59,10 +59,14 @@ fi
 # Database tests fail instead of skipping when a URL is missing or a backend is down.
 export DIAVASI_REQUIRE_DB=1
 
-# Library line coverage stays near 88% when the Postgres adapter tests run.
-# The transport benchmark (its harness and protocol) and the end-to-end bench
-# are not exercised by `cargo test`, so they are left out of this number.
-min_line_coverage=80
+# Workspace line coverage stays above 90% when the adapter tests run.
+# The transport benchmark (its harness and protocol), the end-to-end bench,
+# and the demo consumer are not exercised by `cargo test`, so they are left
+# out of this number. Files named tests.rs are left out too, matching
+# cargo-llvm-cov 0.9, so a local 0.6 report counts the same lines as CI.
+# diavasi-adapter-object is measured again on its own, on the line below.
+min_line_coverage=90
+min_object_line_coverage=80
 
 echo "==> fmt"
 cargo fmt --check
@@ -76,6 +80,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace \
 
 echo "==> test"
 cargo test --all --all-features
+# The console feature is on in the line above. This is the build without it:
+# `/console` must be absent when askama is not compiled in.
+cargo test -p diavasi-core --lib console_is_absent_without_the_feature
 
 echo "==> deny"
 cargo deny check
@@ -86,11 +93,11 @@ echo "==> coverage"
 # llvm-cov "mismatched data" noise; its sources are already filename-ignored.
 cargo llvm-cov --workspace --all-features \
   --exclude-from-report diavasi-bench \
-  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench' \
+  --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$' \
   --summary-only \
   --fail-under-lines "$min_line_coverage"
 # `report --package` still totals every crate in the merged data. Ignore the
 # other workspace paths so this floor is diavasi-adapter-object only.
 cargo llvm-cov report \
   --ignore-filename-regex 'diavasi-core/|diavasi/src|diavasi-adapter-mongodb/|diavasi-adapter-postgres/|diavasi-adapter-redis/|diavasi-adapter-scylla/|diavasi-bench/' \
-  --fail-under-lines "$min_line_coverage"
+  --fail-under-lines "$min_object_line_coverage"

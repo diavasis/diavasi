@@ -522,7 +522,7 @@ C is [diavasi-c](https://github.com/diavasis/diavasi-c) 0.1.0. Zig is [diavasi-z
 ./scripts/check.sh
 ```
 
-The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 80% for the workspace and for `diavasi-adapter-object`. The transport harness and the end-to-end bench are excluded from that number.
+The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 90% for the workspace and at or above 80% for `diavasi-adapter-object`. The transport harness, the end-to-end bench, the demo consumer, and files named `tests.rs` are excluded from that number.
 
 `clients/scripts/compat.sh` starts a synthetic group, clones the client repositories at `v0.1.0`, and runs each SDK. CI runs that suite in the `sdks` job. `check`, `coverage`, and `deny` do not install those toolchains. Push the client repositories before that job can succeed.
 
@@ -570,8 +570,8 @@ Stage tutorials and reviews live under [docs/](docs/).
 | v0.14.0 | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
 | v0.15.0 | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
 | v0.15.1 | Not released. The schema 4 migration from tag v0.15.0 is the v0.16.0 upgrade | Not tagged |
-| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Prepared |
-| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine | Planned |
+| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Shipped |
+| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Prepared |
 | v0.18.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases. Console shows adapter capabilities | Planned |
 | v0.19.0 | Partitioned consumption: parallel readers over key ranges and manifest ranges. Console shows the partition plan, progress per partition, and skew | Planned |
 | v0.20.0 | Analytical snapshots: Iceberg file references, sealed DuckDB, and warehouse snapshot reads through ODBC. Console shows snapshot boundaries and lineage | Planned |

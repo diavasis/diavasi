@@ -1,0 +1,295 @@
+# Console demo for a video or a talk.
+#
+#   docker compose -f deploy/console/compose.yaml up --build
+#
+# Open http://127.0.0.1:7700/console and paste the API token (demo-token,
+# or whatever DIAVASI_API_TOKEN is set to). The first start compiles the
+# server image and waits for ScyllaDB. Groups match the v0.17 overview
+# mockup: a failed Redis group, a sealed Postgres export waiting for a
+# consumer, live Postgres / Redis / Scylla groups, a finished MongoDB
+# backfill, and one stopped synthetic group.
+#
+# `docker compose -f deploy/console/compose.yaml down -v` drops the data
+# and the console store so the next start seeds again.
+
+name: diavasi-console
+
+x-image: &image
+  build:
+    context: ../..
+    dockerfile: deploy/console/Dockerfile
+  image: diavasi-console:local
+
+x-consumer: &consumer
+  <<: *image
+  depends_on:
+    seed:
+      condition: service_completed_successfully
+  volumes:
+    - console-diavasi:/var/lib/diavasi:ro
+  restart: unless-stopped
+  entrypoint: ["demo-consumer"]
+  environment: &consumer-env
+    DIAVASI_DATA_ADDR: diavasi:7710
+    DIAVASI_CA: /var/lib/diavasi/dataplane-ca.crt
+    DIAVASI_TOKEN: ${DIAVASI_API_TOKEN:-demo-token}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: diavasi
+      POSTGRES_PASSWORD: diavasi
+      POSTGRES_DB: diavasi
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - console-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U diavasi"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mongodb:
+    image: mongo:7
+    volumes:
+      - ./mongo/init.js:/docker-entrypoint-initdb.d/init.js:ro
+      - console-mongo:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis-seed:
+    image: redis:7-alpine
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+    volumes:
+      - ./redis/seed.sh:/seed.sh:ro
+    entrypoint: ["sh", "/seed.sh"]
+    restart: "no"
+
+  scylla:
+    image: scylladb/scylla:2026.1
+    command: ["--smp", "1", "--memory", "1G", "--overprovisioned", "1"]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT now() FROM system.local'"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 30s
+
+  scylla-init:
+    image: scylladb/scylla:2026.1
+    depends_on:
+      scylla:
+        condition: service_healthy
+    environment:
+      SCYLLA_HOST: scylla
+    volumes:
+      - ./scylla/seed.sh:/seed.sh:ro
+    entrypoint: ["bash", "/seed.sh"]
+    restart: "no"
+
+  diavasi:
+    <<: *image
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      redis-seed:
+        condition: service_completed_successfully
+      scylla-init:
+        condition: service_completed_successfully
+    environment:
+      DIAVASI_API_TOKEN: ${DIAVASI_API_TOKEN:-demo-token}
+      DIAVASI_STORE_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    command:
+      - diavasi
+      - serve
+      - --bind
+      - 0.0.0.0:7700
+      - --data-bind
+      - 0.0.0.0:7710
+      - --store
+      - /var/lib/diavasi/meta.redb
+      - --token
+      - ${DIAVASI_API_TOKEN:-demo-token}
+      - --store-key
+      - "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      - --console
+      - --tls-san
+      - diavasi
+    ports:
+      - "127.0.0.1:7700:7700"
+      - "127.0.0.1:7710:7710"
+    volumes:
+      - console-diavasi:/var/lib/diavasi
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7700/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  seed:
+    <<: *image
+    depends_on:
+      diavasi:
+        condition: service_healthy
+    environment:
+      DIAVASI_URL: http://diavasi:7700
+      DIAVASI_API_TOKEN: ${DIAVASI_API_TOKEN:-demo-token}
+      DIAVASI_DATA_ADDR: diavasi:7710
+      DIAVASI_CA: /var/lib/diavasi/dataplane-ca.crt
+      REDIS_HOST: redis
+    volumes:
+      - console-diavasi:/var/lib/diavasi:ro
+    entrypoint: ["sh", "/seed.sh"]
+    restart: "no"
+
+  orders-search-a:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-search
+      DIAVASI_CONSUMER: indexer-a
+      DIAVASI_ACK_DELAY_MS: "25"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+  orders-search-b:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-search
+      DIAVASI_CONSUMER: indexer-b
+      DIAVASI_ACK_DELAY_MS: "25"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+  orders-search-c:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-search
+      DIAVASI_CONSUMER: indexer-c
+      DIAVASI_ACK_DELAY_MS: "25"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+  orders-search-d:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-search
+      DIAVASI_CONSUMER: indexer-d
+      DIAVASI_ACK_DELAY_MS: "25"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+      DIAVASI_POISON_COUNT: "1"
+
+  orders-crm-a:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-crm
+      DIAVASI_CONSUMER: crm-a
+      DIAVASI_ACK_DELAY_MS: "40"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+  orders-crm-b:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: orders-crm
+      DIAVASI_CONSUMER: crm-b
+      DIAVASI_ACK_DELAY_MS: "40"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+
+  events-audit-1:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: events-audit
+      DIAVASI_CONSUMER: audit-1
+      DIAVASI_ACK_DELAY_MS: "30"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+
+  readings-1:
+    <<: *consumer
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: readings
+      DIAVASI_CONSUMER: scylla-1
+      DIAVASI_ACK_DELAY_MS: "400"
+      DIAVASI_MAX_IN_FLIGHT: "2"
+
+  users-backfill-1:
+    <<: *consumer
+    restart: "no"
+    environment:
+      <<: *consumer-env
+      DIAVASI_GROUP: users-backfill
+      DIAVASI_CONSUMER: backfill-1
+      DIAVASI_ACK_DELAY_MS: "0"
+      DIAVASI_MAX_IN_FLIGHT: "4"
+      DIAVASI_EXIT_WHEN_IDLE_SECS: "3"
+
+  crm-writer:
+    image: postgres:16-alpine
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    environment:
+      PGPASSWORD: diavasi
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          psql -h postgres -U diavasi -d diavasi -c "INSERT INTO app.crm (id, name) SELECT COALESCE(MAX(id),0)+1, 'contact-live' FROM app.crm;"
+          sleep 0.4
+        done
+    restart: unless-stopped
+
+  events-writer:
+    image: redis:7-alpine
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          redis-cli -h redis XADD events '*' kind audit body live >/dev/null
+          sleep 0.2
+        done
+    restart: unless-stopped
+
+  readings-writer:
+    image: scylladb/scylla:2026.1
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        n=4001
+        {
+          echo "USE app;"
+          while true; do
+            echo "INSERT INTO readings (bucket, id, body) VALUES (0, $$n, 'reading-live');"
+            n=$$((n + 1))
+          done
+        } | cqlsh scylla
+    restart: unless-stopped
+
+volumes:
+  console-postgres:
+  console-mongo:
+  console-diavasi:

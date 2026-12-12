@@ -1,0 +1,11 @@
+<div class="page" hx-get="{{ self_href }}" hx-trigger="every 5s" hx-target="#content">
+{% include "console/meta.html" %}
+<form id="group-filter" class="mb-2 flex flex-wrap items-center gap-2" action="/console/groups" method="get">
+<input class="h-[30px] w-56 max-w-full rounded-md border border-line bg-white px-2 text-[13px]" name="q" value="{{ filter }}" placeholder="Filter groups" aria-label="Filter groups">
+<a class="pill no-underline {% if attention %}tone-neutral{% else %}tone-neutral ring-1 ring-line-strong{% endif %}" href="/console/groups{% if filter_qs != "" %}?{{ filter_qs }}{% endif %}" hx-get="/console/fragments/groups{% if filter_qs != "" %}?{{ filter_qs }}{% endif %}" hx-target="#content" hx-push-url="/console/groups{% if filter_qs != "" %}?{{ filter_qs }}{% endif %}">All</a>
+<a class="pill tone-danger no-underline {% if attention %}ring-1 ring-line-strong{% endif %}" href="/console/groups?attention=1{% if filter_qs != "" %}&amp;{{ filter_qs }}{% endif %}" hx-get="/console/fragments/groups?attention=1{% if filter_qs != "" %}&amp;{{ filter_qs }}{% endif %}" hx-target="#content" hx-push-url="/console/groups?attention=1{% if filter_qs != "" %}&amp;{{ filter_qs }}{% endif %}">Needs attention</a>
+<span class="flex-1"></span>
+<span class="text-xs text-muted">Sorted by attention, then name</span>
+</form>
+{% include "console/table.html" %}
+</div>

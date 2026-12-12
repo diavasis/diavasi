@@ -1,0 +1,79 @@
+/* Operator console styles. Compiled with the Tailwind standalone CLI:
+   tailwindcss -i crates/diavasi-core/ui/console.css -o crates/diavasi-core/assets/console/console.css --minify
+   The server does not run Node. */
+@import "tailwindcss";
+@source "../templates/console";
+@source "../src/control/console.rs";
+@source "../assets/console/console.js";
+
+@theme {
+  --color-ink: #1f1f1e;
+  --color-muted: #5f5e5a;
+  --color-faint: #8a8984;
+  --color-accent: #1d5fbf;
+  --color-ok: #2f6b1f;
+  --color-warn: #8a5a00;
+  --color-danger: #a32d2d;
+  --color-ok-bg: #e7f3df;
+  --color-warn-bg: #fbf0d9;
+  --color-danger-bg: #fbe5e5;
+  --color-accent-bg: #e6effb;
+  --color-neutral: #f1f0ec;
+  --color-surface: #f7f6f3;
+  --color-line: #e2e0da;
+  --color-line-strong: #c9c7c0;
+  --color-fill: #3b7ddd;
+  --color-fill-ok: #5a9e3a;
+  --color-fill-warn: #d9a21b;
+  --color-ghost: #e9e8e3;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-md: 6px;
+}
+
+@layer base {
+  [hidden] {
+    display: none !important;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
+.pill {
+  display: inline-block;
+  border-radius: 6px;
+  padding: 1px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.tone-ok { background: var(--color-ok-bg); color: var(--color-ok); }
+.tone-warn { background: var(--color-warn-bg); color: var(--color-warn); }
+.tone-danger { background: var(--color-danger-bg); color: var(--color-danger); }
+.tone-neutral { background: var(--color-neutral); color: var(--color-muted); }
+.tone-accent { background: var(--color-accent-bg); color: var(--color-accent); }
+
+.seg { flex: 1 1 0; min-width: 0; }
+.seg.committed { background: var(--color-fill-ok); }
+.seg.inflight { background: var(--color-fill-warn); }
+.seg.buffered { background: var(--color-fill); }
+.seg.waiting { background: var(--color-neutral); }
+.seg.empty { background: transparent; }
+
+.tab-on,
+body[data-path="/console"] a[data-nav="overview"],
+body[data-path="/console/overview"] a[data-nav="overview"],
+body[data-path^="/console/groups"] a[data-nav="groups"],
+body[data-path^="/console/connections"] a[data-nav="connections"] {
+  background: var(--color-ghost);
+  color: var(--color-ink);
+}
+
+.htmx-request { opacity: 0.72; }
+#console-errors { display: none; }
+.copy[data-copied="1"] { color: var(--color-ok); }
+
+@media (prefers-reduced-motion: reduce) {
+  .htmx-request { opacity: 1; }
+}

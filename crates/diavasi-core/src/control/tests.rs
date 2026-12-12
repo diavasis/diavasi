@@ -730,6 +730,7 @@ async fn regress_b06_missing_tls_files_are_an_error() {
             tls_key: Some(key.clone()),
             source_factory: None,
             checkpoint_interval: std::time::Duration::ZERO,
+            console: false,
             tls_san: Vec::new(),
             http_tls_cert: None,
             http_tls_key: None,
@@ -783,6 +784,7 @@ async fn regress_b11_store_with_secrets_rejects_a_wrong_key() {
                 tls_key: None,
                 source_factory: None,
                 checkpoint_interval: std::time::Duration::ZERO,
+                console: false,
                 tls_san: Vec::new(),
                 http_tls_cert: None,
                 http_tls_key: None,
@@ -819,6 +821,7 @@ async fn regress_g01_shutdown_keeps_groups_and_boot_resumes_them() {
         tls_san: Vec::new(),
         http_tls_cert: None,
         http_tls_key: None,
+        console: false,
     };
     let bind = || {
         Listeners::bind(
@@ -1269,4 +1272,51 @@ async fn quarantine_list_redrive_and_reconcile_routes() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn summary_is_computed_once_per_second() {
+    let (_dir, state) = test_state("tok");
+    state
+        .service
+        .create_group(synthetic_group("g", 2, 8, 1))
+        .await
+        .unwrap();
+    state.service.set_now_ms(5_000);
+    let first = state
+        .service
+        .group_summary(None, Some(50), None, false)
+        .await
+        .unwrap();
+    let second = state
+        .service
+        .group_summary(None, Some(50), None, false)
+        .await
+        .unwrap();
+    assert_eq!(state.service.summary_fills(), 1);
+    assert_eq!(first.total, second.total);
+    state.service.set_now_ms(6_000);
+    let _ = state
+        .service
+        .group_summary(None, Some(50), None, false)
+        .await
+        .unwrap();
+    assert_eq!(state.service.summary_fills(), 2);
+}
+
+#[cfg(not(feature = "console"))]
+#[tokio::test]
+async fn console_is_absent_without_the_feature() {
+    let (_dir, state) = test_state("tok");
+    let app = crate::control::router_with(state, true);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/console")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
