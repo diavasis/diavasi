@@ -379,18 +379,18 @@ jobs:
           curl -fsS -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
             -d '{"group_id":"orders","total_records":20,"payload_size":8,"max_buffer_records":64,"max_buffer_bytes":1048576,"batch_max_records":4,"batch_timeout_ms":30000,"ordering_contract":"synthetic-u64"}' \
             http://127.0.0.1:7799/v1/groups
-          geckodriver --port 4444 > /tmp/geckodriver.log 2>&1 &
+          MOZ_HEADLESS=1 geckodriver --allow-system-access --port 4444 > /tmp/geckodriver.log 2>&1 &
           driver_pid=$!
           for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
           curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/geckodriver.log; exit 1; }
-          DIAVASI_BROWSER=firefox DIAVASI_SCREENSHOT=docs/screenshots/console-firefox.png python3 scripts/console-browser.py
+          DIAVASI_BROWSER=firefox DIAVASI_SCREENSHOT=docs/screenshots/console-firefox.png python3 scripts/console-browser.py || { cat /tmp/geckodriver.log; exit 1; }
           kill "$driver_pid" || true
           wait "$driver_pid" || true
           chromedriver --port 4444 > /tmp/chromedriver.log 2>&1 &
           driver_pid=$!
           for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
           curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/chromedriver.log; exit 1; }
-          DIAVASI_BROWSER=chrome DIAVASI_SCREENSHOT=docs/screenshots/console-chrome.png python3 scripts/console-browser.py
+          DIAVASI_BROWSER=chrome DIAVASI_SCREENSHOT=docs/screenshots/console-chrome.png python3 scripts/console-browser.py || { cat /tmp/chromedriver.log; exit 1; }
           kill "$driver_pid" || true
       - uses: actions/upload-artifact@v4
         if: always()

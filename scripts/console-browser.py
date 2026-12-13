@@ -37,12 +37,24 @@ def call(method, path, body=None, session=None):
     return json.loads(raw)
 
 
+def capabilities():
+    always = {"browserName": BROWSER}
+    if BROWSER == "firefox":
+        always["moz:firefoxOptions"] = {"args": ["-headless"]}
+    elif BROWSER == "chrome":
+        always["goog:chromeOptions"] = {
+            "args": [
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ]
+        }
+    return {"capabilities": {"alwaysMatch": always}}
+
+
 def main():
-    created = call(
-        "POST",
-        "/session",
-        {"capabilities": {"alwaysMatch": {"browserName": BROWSER}}},
-    )
+    created = call("POST", "/session", capabilities())
     sid = created["value"]["sessionId"]
     prefix = f"/session/{sid}"
     try:
