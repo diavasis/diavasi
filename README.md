@@ -189,6 +189,10 @@ diavasi tui
 
 `j` and `k` move between groups. `s` starts the selected group, `p` pauses it, `d` drains it, `r` refreshes, and `q` quits. Pane by pane: [docs/observability.md](docs/observability.md).
 
+`diavasi serve --console` serves a read-only view of the same groups in a browser at `/console`. Walkthrough: [docs/tutorials/stage-17-web-console.md](docs/tutorials/stage-17-web-console.md).
+
+![Console overview. Five of eight groups are running, checkpoint lag is 216, and three records are quarantined. docs-index has failed, invoices-export is waiting for a consumer, and readings is running on scylla-app.](docs/screenshots/diavasi-Screenshot-ui-overview.png)
+
 ### One Compose command
 
 Docker can start the server and one consumer together. The server creates the synthetic group `demo`. The Python container prints `record_ids 1 2 3 4 5 6 7 8` and exits. Compose then stops the server. The first build compiles the server and takes a few minutes.
@@ -552,24 +556,6 @@ Stage tutorials and reviews live under [docs/](docs/).
 
 | Release/Stage | Focus | Status |
 | --- | --- | --- |
-| v0.0.0 | Workspace/CI + data-plane transport bake-off | Done |
-| v0.1.0 | In-memory consumer-group domain | Done |
-| v0.2.0 | Durable metadata store (redb) | Done |
-| v0.3.0 | Supervised per-group Tokio runtime | Done |
-| v0.4.0 | HTTP control plane + CLI | Done |
-| v0.5.0 | Protocol v1 data plane (TLS gRPC, auth, backpressure) | Done |
-| v0.5.0/Demo | Livebook: server, synthetic group, Python and Elixir clients ([notebook](https://github.com/diavasis/diavasi-elixir/blob/main/notebooks/demo.livemd)) | Done |
-| v0.6.0 | PostgreSQL adapter. After it lands, Docker Compose replaces the synthetic source | Done |
-| v0.7.0 | End-to-end Postgres benchmarks / resource model | Done |
-| v0.8.0 | MongoDB adapter. Object `_id` or a declared sort; resume is a `find` keyset | Done |
-| v0.9.0 | Redis adapter. Stream id order; resume is `XGROUP SETID` plus `XREADGROUP` | Done |
-| v0.10.0 | ScyllaDB adapter. One partition in clustering order, or an explicit token scan. Resume is the logical key | Done |
-| v0.11.0 | Thin SDKs (Elixir, Rust, Python, Go, JavaScript, Java, C#, C) | Done |
-| v0.12.0 | Metrics, soak, operator diagnostics, and a ratatui client of the HTTP API (`diavasi tui`) | Done |
-| v0.13.0 | One `diavasi` executable for the server and the admin commands. Library crate `diavasi-core`. Install from GitHub Releases, Homebrew, mise, asdf, and `ghcr.io/diavasis/diavasi` | Done |
-| v0.14.0 | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
-| v0.15.0 | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
-| v0.15.1 | Not released. The schema 4 migration from tag v0.15.0 is the v0.16.0 upgrade | Not tagged |
 | v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Shipped |
 | v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Prepared |
 | v0.18.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases. Console shows adapter capabilities | Planned |

@@ -126,6 +126,7 @@ impl OperatorBook {
     }
 
     /// How many samples this group holds. Tests check the cap.
+    #[cfg(test)]
     pub fn len(&self, group: &str) -> usize {
         self.rings.get(group).map(|ring| ring.len()).unwrap_or(0)
     }
@@ -217,40 +218,90 @@ pub fn source_error_class(err: &SourceError) -> &'static str {
     }
 }
 
-/// Strip URL userinfo and `password=` / `secret=` values, then cap the length.
+/// Strip URL userinfo and credential assignments, then cap the length.
 ///
 /// `postgres://user:pass@host/db` becomes `postgres://***@host/db`.
-/// Text after `password=` or `secret=` up to the next whitespace becomes `***`.
+/// A key from the credential list, followed by `=` or `:`, has its value
+/// replaced with `***`. A quoted value includes the spaces inside the quotes.
+/// `Bearer <token>` becomes `Bearer ***`.
 pub fn redact_message(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::new();
-    let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        if starts_with(&chars[i..], "password=") {
-            out.push_str("password=***");
-            i += "password=".len();
-            while i < chars.len() && !chars[i].is_whitespace() {
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary && bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+            out.push_str("Bearer ***");
+            i += 7;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
             continue;
         }
-        if starts_with(&chars[i..], "secret=") {
-            out.push_str("secret=***");
-            i += "secret=".len();
-            while i < chars.len() && !chars[i].is_whitespace() {
-                i += 1;
+        if boundary {
+            if let Some((key, end)) = credential_assignment(bytes, i) {
+                out.push_str(key);
+                out.push_str("=***");
+                i = end;
+                continue;
             }
-            continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     cap_chars(&redact_userinfo(&out), ERROR_MESSAGE_CAP)
 }
 
-fn starts_with(chars: &[char], prefix: &str) -> bool {
-    let got: String = chars.iter().take(prefix.chars().count()).collect();
-    got.eq_ignore_ascii_case(prefix)
+/// A credential key at `i`, and the index just past its value.
+fn credential_assignment(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    const KEYS: &[&str] = &[
+        "secret_key",
+        "access_key",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "pgpassword",
+        "authorization",
+        "secret",
+        "token",
+        "pwd",
+    ];
+    for key in KEYS {
+        if bytes.len() - i < key.len()
+            || !bytes[i..i + key.len()].eq_ignore_ascii_case(key.as_bytes())
+        {
+            continue;
+        }
+        let mut j = i + key.len();
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        if j >= bytes.len() || (bytes[j] != b'=' && bytes[j] != b':') {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+            let quote = bytes[j];
+            j += 1;
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            if j < bytes.len() {
+                j += 1;
+            }
+        } else {
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        return Some((*key, j));
+    }
+    None
 }
 
 fn redact_userinfo(input: &str) -> String {
@@ -346,6 +397,18 @@ mod tests {
         let secret = redact_message("password=hunter2 next");
         assert!(!secret.contains("hunter2"), "{secret}");
         assert!(secret.contains("password=***"), "{secret}");
+        for (raw, leaked) in [
+            ("password='a b'", "a b"),
+            ("password: x", "x"),
+            ("token=abc", "abc"),
+            ("api_key=abc", "abc"),
+            ("pwd=abc", "abc"),
+            ("PGPASSWORD=abc", "abc"),
+            ("Bearer hunter2", "hunter2"),
+        ] {
+            let redacted = redact_message(raw);
+            assert!(!redacted.contains(leaked), "{raw} -> {redacted}");
+        }
         let token = redact_message("secret=abc def");
         assert!(!token.contains("abc"), "{token}");
         let long = format!("{}é{}", "a".repeat(199), "b".repeat(20));

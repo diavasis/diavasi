@@ -115,6 +115,7 @@ pub struct OpenedGroup<S: StateStore> {
     id: GroupId,
     durable: DurableGroup<S>,
     source: Option<Box<dyn RecordSource>>,
+    count_source: Option<Box<dyn RecordSource>>,
     adapter: String,
     failures: u32,
     recovery: bool,
@@ -149,14 +150,34 @@ impl<S: StateStore + 'static> StartPlan<S> {
                 &self.observe,
             )
             .await?;
-            Ok::<_, RuntimeError>((durable, adapter, source))
+            let count_source = if source.as_ref().is_some_and(|src| src.supports_count_bands()) {
+                match open_source(
+                    self.store.as_ref(),
+                    self.factory.as_ref(),
+                    self.key.as_ref(),
+                    &self.id,
+                    &self.observe,
+                )
+                .await
+                {
+                    Ok((_, source)) => source,
+                    Err(err) => {
+                        tracing::warn!(group_id = %self.id, error = %err, "rows-left source did not open");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Ok::<_, RuntimeError>((durable, adapter, source, count_source))
         }
         .await;
         match opened {
-            Ok((durable, adapter, source)) => Ok(OpenedGroup {
+            Ok((durable, adapter, source, count_source)) => Ok(OpenedGroup {
                 id: self.id,
                 durable,
                 source,
+                count_source,
                 adapter,
                 failures: self.failures,
                 recovery: self.recovery,
@@ -369,6 +390,7 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
                     opened.durable,
                     self.runtime_config.clone(),
                     opened.source,
+                    opened.count_source,
                     self.observe.clone(),
                     opened.adapter,
                 );
@@ -559,10 +581,12 @@ impl<S: StateStore + 'static> GroupSupervisor<S> {
         let mut durable = DurableGroup::open(Arc::clone(&self.store), id)?;
         durable.set_crash_hook(Arc::clone(&self.crash));
         let adapter = adapter_label(self.store.as_ref(), id)?;
+        let count_source = None;
         let spawned = spawn_group_runtime(
             durable,
             self.runtime_config.clone(),
             source,
+            count_source,
             self.observe.clone(),
             adapter,
         );

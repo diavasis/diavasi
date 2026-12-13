@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ordering::{LogicalCursor, OrderingValue};
+use super::ordering::{LogicalCursor, OrderingAtom, OrderingValue};
 
 /// One prepared reconcile page: the window to scan and the bands to recount.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,6 +541,38 @@ pub fn parse_identity_row_key(key: &str) -> Option<OrderingValue> {
 /// Decode a ledger key. Returns `None` when `key` is not an ordering value.
 pub fn parse_identity_key(key: &str) -> Option<OrderingValue> {
     serde_json::from_str(key).ok()
+}
+
+/// `sealed_max_key` as stored on a run boundary.
+///
+/// A JSON number becomes one `I64` atom when it fits, otherwise one `U64`.
+/// An `OrderingValue` array is stored in canonical JSON. A string is accepted
+/// only when it is already that JSON.
+pub fn canonical_boundary_key(value: &serde_json::Value) -> Option<String> {
+    let parsed = match value {
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(n) => OrderingValue::new(vec![OrderingAtom::I64(n)]).ok()?,
+            None => OrderingValue::single_u64(number.as_u64()?),
+        },
+        serde_json::Value::Array(_) => serde_json::from_value(value.clone()).ok()?,
+        serde_json::Value::String(text) => parse_boundary_key(text)?,
+        _ => return None,
+    };
+    serde_json::to_string(&parsed).ok()
+}
+
+/// Parse a stored boundary: `OrderingValue` JSON, or a bare integer such as `"42"`.
+pub fn parse_boundary_key(raw: &str) -> Option<OrderingValue> {
+    if let Some(value) = parse_identity_key(raw) {
+        return Some(value);
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return OrderingValue::new(vec![OrderingAtom::I64(n)]).ok();
+    }
+    if let Ok(n) = raw.parse::<u64>() {
+        return Some(OrderingValue::single_u64(n));
+    }
+    None
 }
 
 /// Base retry delay in milliseconds, before the engine adds jitter.

@@ -163,6 +163,10 @@ impl PostgresSource {
 }
 
 impl RecordSource for PostgresSource {
+    fn supports_count_bands(&self) -> bool {
+        true
+    }
+
     fn fetch_after<'a>(
         &'a mut self,
         cursor: &'a LogicalCursor,
@@ -231,6 +235,10 @@ impl RecordSource for PostgresSource {
         bands: &'a [(diavasi::core::OrderingValue, diavasi::core::OrderingValue)],
     ) -> BoxFuture<'a, Result<Vec<u64>, SourceError>> {
         Box::pin(async move {
+            let _ = self
+                .client
+                .execute("SET statement_timeout = '5s'", &[])
+                .await;
             let mut counts = Vec::with_capacity(bands.len());
             for (lo, hi) in bands {
                 counts.push(

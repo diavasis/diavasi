@@ -427,6 +427,12 @@ pub trait RecordSource: Send {
         })
     }
 
+    /// Whether [`Self::count_bands`] can answer a non-empty band list.
+    /// The runtime does not ask a source that returns false.
+    fn supports_count_bands(&self) -> bool {
+        false
+    }
+
     /// Count rows in each half-open band. Empty input returns an empty vec.
     fn count_bands<'a>(
         &'a mut self,
@@ -445,6 +451,10 @@ pub trait RecordSource: Send {
 }
 
 impl RecordSource for SyntheticSource {
+    fn supports_count_bands(&self) -> bool {
+        true
+    }
+
     fn fetch_after<'a>(
         &'a mut self,
         cursor: &'a LogicalCursor,

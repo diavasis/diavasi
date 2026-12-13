@@ -11,10 +11,12 @@
 <table class="w-full table-fixed border-collapse">
 <thead>
 <tr>
-<th class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Identity</th>
-<th class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Reason</th>
-<th class="border-b border-line-strong px-1 py-1.5 text-right text-xs font-medium text-muted tabular-nums">Attempts</th>
-<th class="w-[28%] border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">History</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Identity</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Reason</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-right text-xs font-medium text-muted tabular-nums">Attempts</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Quarantined</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">Note</th>
+<th scope="col" class="w-[28%] border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted">History</th>
 </tr>
 </thead>
 <tbody>
@@ -23,6 +25,8 @@
 <td class="overflow-hidden text-ellipsis whitespace-nowrap border-b border-line px-1 py-[7px] align-top"><span class="value font-mono text-xs" data-field="{{ row.identity_field }}">{{ row.identity }}</span></td>
 <td class="border-b border-line px-1 py-[7px] align-top"><span class="value pill {{ row.reason_tone }}" data-field="{{ row.reason_field }}">{{ row.reason }}</span></td>
 <td class="border-b border-line px-1 py-[7px] text-right align-top tabular-nums"><span class="value" data-field="{{ row.attempts_field }}">{{ row.attempts }}</span></td>
+<td class="border-b border-line px-1 py-[7px] align-top"><span class="value when text-xs" data-ms="{{ row.quarantined_at }}" data-field="{{ row.quarantined_field }}">{{ row.quarantined_at }}</span></td>
+<td class="border-b border-line px-1 py-[7px] align-top"><span class="value text-xs" data-field="{{ row.note_field }}">{{ row.note }}</span></td>
 <td class="border-b border-line px-1 py-[7px] align-top whitespace-normal">
 {% if row.has_history %}
 <table class="w-full border-collapse">

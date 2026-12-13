@@ -110,15 +110,16 @@ pub trait StateStore: Send + Sync {
         Ok(None)
     }
 
-    /// Epoch summaries, oldest first. `after` is the opaque epoch key from the
-    /// previous page. The default has no history.
+    /// Epoch summaries. `after` is an exclusive cursor. `newest_first` reads
+    /// the high end of the range. The default has no history.
     fn list_reconcile_history(
         &self,
         group_id: &GroupId,
         after: Option<&str>,
         limit: usize,
+        newest_first: bool,
     ) -> StoreResult<(Vec<crate::core::ReconcileEpochSummary>, Option<String>)> {
-        let _ = (group_id, after, limit);
+        let _ = (group_id, after, limit, newest_first);
         Ok((Vec::new(), None))
     }
 
@@ -128,8 +129,8 @@ pub trait StateStore: Send + Sync {
         Ok(())
     }
 
-    /// Quarantine rows in identity order, without decoding when the store can
-    /// count keys. The default decodes the list.
+    /// Number of quarantine rows. Count the keys. Do not decode them.
+    /// The default counts the full list.
     fn count_quarantine(&self, group_id: &GroupId) -> StoreResult<u64> {
         Ok(self.list_quarantine(group_id)?.len() as u64)
     }
@@ -143,14 +144,10 @@ pub trait StateStore: Send + Sync {
         limit: Option<usize>,
     ) -> StoreResult<(Vec<QuarantineEntry>, Option<String>)> {
         let all = self.list_quarantine(group_id)?;
-        let mut passed = after.is_none();
         let mut chosen = Vec::new();
         for entry in all {
             let cursor = crate::core::identity_row_key(&entry.identity);
-            if !passed {
-                if after == Some(cursor.as_str()) {
-                    passed = true;
-                }
+            if after.is_some_and(|cursor_after| cursor.as_str() <= cursor_after) {
                 continue;
             }
             chosen.push((cursor, entry));
@@ -171,14 +168,16 @@ pub trait StateStore: Send + Sync {
         Ok((chosen.into_iter().map(|(_, row)| row).collect(), next))
     }
 
-    /// Redrive audit rows in time order. `after` is the opaque key suffix.
+    /// Redrive audit rows. `after` is an exclusive cursor. `newest_first`
+    /// reads the high end of the range.
     fn list_redrive_audit(
         &self,
         group_id: &GroupId,
         after: Option<&str>,
         limit: usize,
+        newest_first: bool,
     ) -> StoreResult<(Vec<crate::core::RedriveAuditEntry>, Option<String>)> {
-        let _ = (group_id, after, limit);
+        let _ = (group_id, after, limit, newest_first);
         Ok((Vec::new(), None))
     }
 
@@ -515,7 +514,7 @@ mod tests {
             .unwrap();
         assert!(bare.get_reconcile_epoch(&gid).unwrap().is_none());
         assert!(
-            bare.list_reconcile_history(&gid, None, 10)
+            bare.list_reconcile_history(&gid, None, 10, false)
                 .unwrap()
                 .0
                 .is_empty()
@@ -525,7 +524,7 @@ mod tests {
         let (rows, next) = bare.list_quarantine_page(&gid, None, None).unwrap();
         assert!(rows.is_empty() && next.is_none());
         assert!(
-            bare.list_redrive_audit(&gid, None, 10)
+            bare.list_redrive_audit(&gid, None, 10, false)
                 .unwrap()
                 .0
                 .is_empty()

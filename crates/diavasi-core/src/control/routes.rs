@@ -45,7 +45,7 @@ pub fn router_with(state: AppState, console: bool) -> Router {
             get(get_connection).delete(delete_connection),
         )
         .route("/v1/groups", get(list_groups).post(create_group))
-        .route("/v1/groups/summary", get(group_summary))
+        .route("/v1/summary/groups", get(group_summary))
         .route("/v1/groups/{id}", get(get_group).delete(delete_group))
         .route("/v1/groups/{id}/start", post(start_group))
         .route("/v1/groups/{id}/pause", post(pause_group))
@@ -79,7 +79,7 @@ pub fn router_with(state: AppState, console: bool) -> Router {
     let mount_console = false;
     #[cfg(feature = "console")]
     if mount_console {
-        app = app.merge(super::console::routes());
+        app = app.merge(super::console::routes(Arc::clone(&state.auth)));
     }
     if !mount_console {
         app = app
@@ -227,6 +227,8 @@ async fn diagnostics(
 struct PageQuery {
     after: Option<String>,
     limit: Option<usize>,
+    /// `asc` opts out of newest-first. Anything else, including absent, is newest first.
+    order: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -287,6 +289,7 @@ async fn reconcile_history(
         &id,
         query.after.as_deref(),
         query.limit,
+        query.order.as_deref() != Some("asc"),
     )?))
 }
 
@@ -299,6 +302,7 @@ async fn redrive_audit(
         &id,
         query.after.as_deref(),
         query.limit,
+        query.order.as_deref() != Some("asc"),
     )?))
 }
 

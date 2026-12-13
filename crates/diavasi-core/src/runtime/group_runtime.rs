@@ -92,11 +92,6 @@ enum FetchRequest {
     },
     /// Load specific identities, including keys outside the lookback window.
     Exact { keys: Vec<OrderingValue> },
-    /// Count rows from the committed cursor to a sealed max key. Not a fetch.
-    RowsLeft {
-        lo: OrderingValue,
-        hi: OrderingValue,
-    },
 }
 
 fn begin_reconcile<S: StateStore>(
@@ -169,6 +164,7 @@ pub fn spawn_group_runtime<S>(
     mut durable: DurableGroup<S>,
     config: GroupRuntimeConfig,
     source: Option<Box<dyn RecordSource>>,
+    count_source: Option<Box<dyn RecordSource>>,
     observe: Observe,
     adapter: String,
 ) -> SpawnedGroup
@@ -177,6 +173,7 @@ where
 {
     let group_id = durable.group_id().clone();
     let group_label = group_id.as_str().to_string();
+    observe.register_group(&group_label, &adapter);
     let (tx, mut rx) = mpsc::channel::<RuntimeCommand>(config.command_capacity);
     let handle = GroupHandle::new(group_id.clone(), tx.clone());
 
@@ -192,10 +189,17 @@ where
         .map(|period| spawn_ticker(tx.clone(), period, || RuntimeCommand::ReconcileTick));
     let (fetch_requests, fetch_task) = match source {
         Some(source) => {
-            let (requests, task) = spawn_fetcher(source, tx, group_label.clone());
+            let (requests, task) = spawn_fetcher(source, tx.clone(), group_label.clone());
             (Some(requests), Some(task))
         }
         None => (None, None),
+    };
+    let (count_tx, count_task) = match count_source {
+        Some(source) if source.supports_count_bands() => {
+            let (requests, task) = spawn_rows_left(source, tx.clone(), group_label.clone());
+            (Some(requests), Some(task))
+        }
+        _ => (None, None),
     };
 
     let mut pacing = FetchPacing::new(&config);
@@ -659,25 +663,14 @@ where
                                 Some(count),
                             );
                         }
-                        Some(Err(err)) => {
-                            observe.note_source_error(
+                        Some(Err(SourceError::Contract(_))) => {
+                            observe.set_rows_left(
                                 &group_label,
-                                &adapter,
-                                &err,
                                 crate::samples::system_now_ms(),
+                                None,
                             );
                         }
-                        None => {
-                            observe.note_source_error(
-                                &group_label,
-                                &adapter,
-                                &SourceError::Transient(
-                                    "rows_left count exceeded 5s and kept the previous value"
-                                        .into(),
-                                ),
-                                crate::samples::system_now_ms(),
-                            );
-                        }
+                        Some(Err(_)) | None => {}
                     },
                     RuntimeCommand::LiveSnapshot { reply } => {
                         let eng = durable.engine();
@@ -843,12 +836,11 @@ where
                             before,
                             durable.engine().inflight_records(),
                         );
-                        if !fetch_in_flight
-                            && last_rows_left.elapsed() >= rows_left_interval
-                            && let Some(requests) = &fetch_requests
+                        if last_rows_left.elapsed() >= rows_left_interval
+                            && let Some(requests) = &count_tx
                             && let Some((lo, hi)) =
                                 rows_left_band(durable.run(), durable.engine().committed_cursor())
-                            && requests.try_send(FetchRequest::RowsLeft { lo, hi }).is_ok()
+                            && requests.try_send((lo, hi)).is_ok()
                         {
                             last_rows_left = Instant::now();
                         }
@@ -895,6 +887,7 @@ where
             Some(timeout_tick),
             reconcile_tick,
             fetch_task,
+            count_task,
         ]
         .into_iter()
         .flatten()
@@ -1098,25 +1091,36 @@ fn spawn_fetcher(
                         break;
                     }
                 }
-                FetchRequest::RowsLeft { lo, hi } => {
-                    let counted = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        source.count_bands(&[(lo, hi)]),
-                    )
+            }
+        }
+    });
+    (requests, task)
+}
+
+/// Count on a second source so a slow `count_bands` never sits ahead of `Next`.
+fn spawn_rows_left(
+    mut source: Box<dyn RecordSource>,
+    owner: mpsc::Sender<RuntimeCommand>,
+    group_label: String,
+) -> (mpsc::Sender<(OrderingValue, OrderingValue)>, JoinHandle<()>) {
+    let (requests, mut incoming) = mpsc::channel::<(OrderingValue, OrderingValue)>(1);
+    let task = tokio::spawn(async move {
+        while let Some((lo, hi)) = incoming.recv().await {
+            let counted =
+                tokio::time::timeout(Duration::from_secs(5), source.count_bands(&[(lo, hi)]))
+                    .instrument(tracing::debug_span!("group_rows_left", group_id = %group_label))
                     .await;
-                    let result = match counted {
-                        Ok(Ok(counts)) => Some(Ok(counts.first().copied().unwrap_or(0))),
-                        Ok(Err(err)) => Some(Err(err)),
-                        Err(_elapsed) => None,
-                    };
-                    if owner
-                        .send(RuntimeCommand::RowsLeftFetched { result })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            let result = match counted {
+                Ok(Ok(counts)) => Some(Ok(counts.first().copied().unwrap_or(0))),
+                Ok(Err(err)) => Some(Err(err)),
+                Err(_elapsed) => None,
+            };
+            if owner
+                .send(RuntimeCommand::RowsLeftFetched { result })
+                .await
+                .is_err()
+            {
+                break;
             }
         }
     });
@@ -1127,14 +1131,14 @@ fn rows_left_band(
     run: &crate::core::RunMeta,
     cursor: &crate::core::LogicalCursor,
 ) -> Option<(OrderingValue, OrderingValue)> {
-    use crate::core::{ConsumptionMode, RunOutcome, SourceBoundary, parse_identity_key};
+    use crate::core::{ConsumptionMode, RunOutcome, SourceBoundary};
     if run.mode != ConsumptionMode::Sealed || run.outcome != RunOutcome::Active {
         return None;
     }
     let SourceBoundary::SealedMaxKey { max_key_json } = &run.boundary else {
         return None;
     };
-    let end = parse_identity_key(max_key_json)?;
+    let end = crate::core::parse_boundary_key(max_key_json)?;
     let hi = successor(&end)?;
     let lo = match cursor {
         None => floor_like(&end)?,

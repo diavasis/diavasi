@@ -12,9 +12,9 @@ readme = "../../README.md"
 name = "diavasi"
 path = "src/main.rs"
 
-[[bin]]
+[[example]]
 name = "demo-consumer"
-path = "src/bin/demo_consumer.rs"
+path = "examples/demo_consumer.rs"
 
 [features]
 default = ["console"]

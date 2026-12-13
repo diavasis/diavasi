@@ -22,9 +22,9 @@ pub use crash::{CrashAction, CrashHook, CrashPoint, no_crash};
 pub use crypto::{MASTER_KEY_ENV, StoreKey, open_secret, seal_secret};
 pub use durable::DurableGroup;
 pub use error::{StoreError, StoreResult};
-#[cfg(test)]
-pub(crate) use redb::arm_migration_crash;
 pub use redb::{BackupSummary, RedbStore};
+#[cfg(test)]
+pub(crate) use redb::{arm_epoch_crash, arm_migration_crash, take_page_decodes};
 pub use trait_::StateStore;
 pub use types::{ConnectionRecord, GroupRecord, SealedSecret};
 

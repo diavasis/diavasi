@@ -791,7 +791,7 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.completed = false;
             epoch.rediscovered = 0;
             epoch.scanned = 0;
-            epoch.started_ms = None;
+            epoch.started_ms = Some(crate::samples::system_now_ms());
             epoch.finished_ms = None;
             self.store.put_reconcile_epoch(&gid, &epoch)?;
             (lo_ov, hi_ov)
@@ -826,7 +826,7 @@ impl<S: StateStore> DurableGroup<S> {
             epoch.completed = false;
             epoch.rediscovered = 0;
             epoch.scanned = 0;
-            epoch.started_ms = None;
+            epoch.started_ms = Some(crate::samples::system_now_ms());
             epoch.finished_ms = None;
             epoch.bands.clear();
             self.store.put_reconcile_epoch(&gid, &epoch)?;
@@ -1011,6 +1011,9 @@ impl<S: StateStore> DurableGroup<S> {
         } else {
             epoch.continuation = None;
             epoch.completed = true;
+            if epoch.finished_ms.is_none() {
+                epoch.finished_ms = Some(crate::samples::system_now_ms());
+            }
         }
         if epoch.completed {
             if snapshot {

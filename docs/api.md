@@ -72,7 +72,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/connectio
 | --- | --- |
 | `POST /v1/groups` | The group, stopped. For an adapter group the source is checked first. |
 | `GET /v1/groups` | Every group, sorted by id. The body stays a JSON array. |
-| `GET /v1/groups/summary` | One page of operator rows. Query: `after`, `limit` (default 50, max 100), `q` (group id substring), `attention` (`1`, `true`, or `yes`). Attention is a failed lifecycle or outcome, waiting for a consumer, a quarantine row, or a last error in the last 10 minutes. Attention sorts first, then the name. The full list is computed at most once per unix second. |
+| `GET /v1/summary/groups` | One page of operator rows. Query: `after`, `limit` (default 50, max 100), `q` (group id substring, case-insensitive), `attention` (`1`, `true`, or `yes`). Attention is a failed lifecycle or outcome, waiting for a consumer, a quarantine row, or a last error in the last 10 minutes. Attention sorts first, then the name. `running` counts matching running groups before paging. `delivered_per_sec` sums each matching group's 5-second rate, also before paging. The full list is computed at most once per unix second, and concurrent misses share one fill. |
 | `GET /v1/groups/{id}` | One group. |
 | `DELETE /v1/groups/{id}` | `200` with an empty body. `409` while running. Removes the checkpoint and the group's metrics. |
 | `POST /v1/groups/{id}/start` | The group, running. Starting a running group is not an error. |
@@ -192,7 +192,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' $DIAVASI_URL/v1/store/bac
 
 ## Console
 
-`diavasi serve --console` serves a read-only HTML console on the same listener. The flag is off by default. `GET /console` and `GET /console/assets/*` need no token. `GET /console/fragments/*` needs the same bearer token as `/v1`. The console does not call POST, PUT, PATCH, or DELETE. See [ADR 0017](adr/0017-read-only-web-console.md).
+`diavasi serve --console` serves a read-only HTML console on the same listener. The flag is off by default. `GET /console` and `GET /console/assets/*` need no token. `GET /console/fragments/*` needs the same bearer token as `/v1`. The console does not call POST, PUT, PATCH, or DELETE. `--bind` is not forced to loopback: a non-loopback address serves this read view to anyone who has the admin token. See [ADR 0017](adr/0017-read-only-web-console.md).
 
 `GET /v1/status` adds `uptime_secs` and `store_bytes`. Older clients still decode the previous fields.
 

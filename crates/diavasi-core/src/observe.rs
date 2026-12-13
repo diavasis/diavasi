@@ -16,6 +16,9 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];
 
+/// Prometheus name, labels, and value for one series.
+pub type MetricSample = (String, Vec<(String, String)>, f64);
+
 /// One running group's gauge values, collected when `/metrics` is scraped.
 #[derive(Debug, Clone)]
 pub struct GaugeSample {
@@ -509,6 +512,48 @@ impl Observe {
         }
     }
 
+    /// Remember a group so the 1 Hz sampler reads it. The runtime calls this
+    /// when the group starts. The fetch, deliver, and ack paths do not.
+    pub fn register_group(&self, group: &str, adapter: &str) {
+        self.remember(group, adapter);
+    }
+
+    /// Samples whose `group_id` label equals `group_id`, from the registry.
+    /// Label values are not parsed out of the text encoding, so a comma or a
+    /// quote in a value stays intact. At most `limit` samples.
+    pub fn group_samples(&self, group_id: &str, limit: usize) -> Vec<MetricSample> {
+        let mut samples = Vec::new();
+        for family in self.inner.registry.gather() {
+            let name = family.get_name();
+            for metric in family.get_metric() {
+                let labels: Vec<(String, String)> = metric
+                    .get_label()
+                    .iter()
+                    .map(|label| (label.get_name().to_string(), label.get_value().to_string()))
+                    .collect();
+                if !labels
+                    .iter()
+                    .any(|(key, value)| key == "group_id" && value == group_id)
+                {
+                    continue;
+                }
+                let value = match family.get_field_type() {
+                    prometheus::proto::MetricType::COUNTER => metric.get_counter().get_value(),
+                    prometheus::proto::MetricType::GAUGE => metric.get_gauge().get_value(),
+                    prometheus::proto::MetricType::HISTOGRAM => {
+                        metric.get_histogram().get_sample_count() as f64
+                    }
+                    _ => continue,
+                };
+                samples.push((name.to_string(), labels, value));
+                if samples.len() >= limit {
+                    return samples;
+                }
+            }
+        }
+        samples
+    }
+
     fn remember(&self, group: &str, adapter: &str) {
         let mut seen = self.seen.lock().unwrap_or_else(|err| err.into_inner());
         let pair = (group.to_string(), adapter.to_string());
@@ -540,7 +585,7 @@ impl Observe {
     }
 
     /// Rates for one group. Zeros when the ring has fewer than two samples.
-    pub fn rates(&self, group: &str, now_ms: u64) -> crate::samples::Rates {
+    pub fn rates(&self, group: &str, now_ms: u64) -> crate::Rates {
         self.book
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -568,7 +613,7 @@ impl Observe {
     }
 
     /// The last adapter error this process recorded for the group.
-    pub fn last_error(&self, group: &str) -> Option<crate::samples::LastError> {
+    pub fn last_error(&self, group: &str) -> Option<crate::LastError> {
         self.book
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -584,7 +629,7 @@ impl Observe {
     }
 
     /// The cached rows-left estimate, with the time it was published.
-    pub fn rows_left(&self, group: &str) -> Option<crate::samples::RowsLeftSample> {
+    pub fn rows_left(&self, group: &str) -> Option<crate::RowsLeftSample> {
         self.book
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -613,7 +658,6 @@ impl Observe {
         bytes: u64,
         latency: Duration,
     ) {
-        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .fetched
@@ -634,7 +678,6 @@ impl Observe {
 
     /// `records` records were assigned to a consumer.
     pub fn record_deliver(&self, group: &str, adapter: &str, records: u64) {
-        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .delivered
@@ -645,7 +688,6 @@ impl Observe {
 
     /// `records` records were acked; applying the ack took `latency`.
     pub fn record_ack(&self, group: &str, adapter: &str, records: u64, latency: Duration) {
-        self.remember(group, adapter);
         if records > 0 {
             self.inner
                 .acked
@@ -1038,6 +1080,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_samples_keep_a_comma_and_a_quote_in_the_label() {
+        let observe = Observe::new();
+        let id = "a,b\"c";
+        observe.register_group(id, "synthetic");
+        observe.record_fetch(id, "synthetic", 1, 1, Duration::from_millis(1));
+        let samples = observe.group_samples(id, 200);
+        assert!(
+            samples.iter().any(|(_, labels, _)| {
+                labels
+                    .iter()
+                    .any(|(key, value)| key == "group_id" && value == id)
+            }),
+            "{samples:?}"
+        );
+    }
 
     /// B24: reading counters for diagnostics must not create metric series.
     #[test]

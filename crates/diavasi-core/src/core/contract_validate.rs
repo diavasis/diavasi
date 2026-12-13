@@ -159,9 +159,9 @@ pub fn resolve_boundary(
             }
         }
         if let Some(key) = spec.get("sealed_max_key") {
-            return Ok(SourceBoundary::SealedMaxKey {
-                max_key_json: key.to_string(),
-            });
+            let max_key_json =
+                crate::core::canonical_boundary_key(key).unwrap_or_else(|| key.to_string());
+            return Ok(SourceBoundary::SealedMaxKey { max_key_json });
         }
     }
     Ok(SourceBoundary::None)

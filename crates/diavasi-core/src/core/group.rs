@@ -160,7 +160,7 @@ pub struct ConsumerActivity {
     /// Unix milliseconds of the last applied ack.
     pub last_ack_ms: Option<u64>,
     /// `(at_ms, cumulative acks)`, oldest first, for the ack rate.
-    pub ack_samples: Vec<(u64, u64)>,
+    pub(crate) ack_samples: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,7 +292,8 @@ impl GroupEngine {
     }
 
     /// Tests pin join and ack timestamps.
-    pub fn freeze_time(&mut self, now_ms: u64) {
+    #[cfg(test)]
+    pub(crate) fn freeze_time(&mut self, now_ms: u64) {
         self.frozen_now_ms = Some(now_ms);
     }
 
@@ -880,8 +881,16 @@ impl GroupEngine {
             if let Some(live) = self.consumer_stats.get_mut(&consumer) {
                 live.acked_total = live.acked_total.saturating_add(acked_now);
                 live.last_ack_ms = Some(now);
-                live.samples.push_back((now, live.acked_total));
-                while live.samples.len() > 16 {
+                if let Some(last) = live.samples.back_mut() {
+                    if now / 1000 == last.0 / 1000 {
+                        last.1 = live.acked_total;
+                    } else {
+                        live.samples.push_back((now, live.acked_total));
+                    }
+                } else {
+                    live.samples.push_back((now, live.acked_total));
+                }
+                while live.samples.len() > 60 {
                     live.samples.pop_front();
                 }
             }
@@ -1216,6 +1225,26 @@ mod tests {
         assert_eq!(
             engine.committed_cursor(),
             &Some(OrderingValue::single_u64(20))
+        );
+    }
+
+    #[test]
+    fn ack_samples_collapse_to_one_per_second_and_age_out() {
+        let mut engine = GroupEngine::new(cfg(30, 64, 1)).unwrap();
+        engine.freeze_time(1_000);
+        engine.start().unwrap();
+        let consumer = ConsumerId::new("c1").unwrap();
+        engine.join_consumer(consumer.clone()).unwrap();
+        for _ in 0..30 {
+            engine.poll_fetch().unwrap();
+            let batch = engine.assign_batch(&consumer).unwrap();
+            engine.ack(batch.id).unwrap();
+        }
+        let activity = engine.consumer_activity();
+        assert_eq!(activity[0].ack_samples.len(), 1);
+        assert_eq!(
+            crate::samples::per_sec(&activity[0].ack_samples, 6_000, 5_000),
+            0.0
         );
     }
 

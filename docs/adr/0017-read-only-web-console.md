@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context
 
@@ -12,16 +12,16 @@ The console also has to stay out of the mutation path. Pause, resume, drain, red
 
 ## Decision
 
-The console is HTML rendered by the server, not a desktop app. Templates are Askama. Navigation is htmx 2.0.4, vendored as `htmx.min.js` with its 0BSD license and a SHA-256 test. Styles are Tailwind utilities compiled ahead of time into `console.css`. The server build does not run Node, and there is no WebAssembly.
+The console is HTML rendered by the server, not a desktop app. Templates are Askama. Navigation is htmx 2.0.4, vendored as `htmx.min.js` with its 0BSD license and a SHA-256 test. Styles are Tailwind utilities compiled ahead of time into `console.css`. The server build does not run Node, and there is no WebAssembly. CI rebuilds that file from `crates/diavasi-core/ui/console.css` and fails if the committed CSS drifted. Templates keep the compiled utility classes.
 
-The `console` feature is off by default on the `diavasi-core` library, so a library user does not compile Askama. The `diavasi` binary enables the feature by default, so `cargo install`, release archives, and Homebrew ship it. The process still does not serve the console unless `--console` or `DIAVASI_CONSOLE` is set. A binary built without the feature exits at startup when the flag is set, and the error names the feature. With the flag off, `/console` is 404.
+The `console` feature is off by default on the `diavasi-core` library, so a library user does not compile Askama. The `diavasi` binary enables the feature by default, so `cargo install`, release archives, and Homebrew ship it. The process still does not serve the console unless `--console` or `DIAVASI_CONSOLE` is set. `--bind` is not limited to loopback. A non-loopback bind exposes this read view to anyone who has the admin token, because the console uses that same token. A binary built without the feature exits at startup when the flag is set, and the error names the feature. With the flag off, `/console` is 404.
 
 Two route sets share the control-plane listener:
 
 - Public, no token: `GET /console`, `GET /console/{*path}`, and `GET /console/assets/*`. The shell is a frame, a token form, and empty content. It contains no group names and no record bodies.
 - Token required: `GET /console/fragments/*`. The handler calls the same `ControlService` methods as `/v1`. It does not read the store itself. The header is `Authorization: Bearer`, the same token as `/v1`. A rejected token is 401 and a short fragment that says so.
 
-The token stays in a JavaScript variable. It is not posted, not stored, and not put in the query string. htmx `configRequest` adds the header. `historyCacheSize` is 0 and `refreshOnHistoryMiss` is true, because a history restore does not run `configRequest` on this htmx version. Links are `hx-get` with `hx-push-url` to the matching `/console/...` path.
+The token stays in a JavaScript variable. It is not posted, not stored, and not put in the query string. htmx `configRequest` adds the header. `historyCacheSize` is 0 and `refreshOnHistoryMiss` is false. The Back button loads the fragment with `htmx.ajax`, which does run `configRequest`. Links are `hx-get` with `hx-push-url` to the matching `/console/...` path.
 
 The console issues only GET and HEAD. Other methods are 405. Responses carry `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. There is no CORS header.
 

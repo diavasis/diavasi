@@ -1,5 +1,17 @@
 var token = "";
 
+function applyTheme(dark) {
+  document.documentElement.classList.toggle("dark", dark);
+  var button = document.getElementById("theme");
+  if (!button) {
+    return;
+  }
+  button.textContent = dark ? "Light" : "Dark";
+  button.setAttribute("aria-pressed", dark ? "true" : "false");
+}
+
+applyTheme(window.matchMedia("(prefers-color-scheme: dark)").matches);
+
 function fragmentFor(path) {
   var rest = (path || "").replace(/^\/console\/?/, "");
   if (!rest || rest === "console") {
@@ -47,7 +59,7 @@ function poll() {
   }
   var paused = document.getElementById("pause").checked;
   var seconds = Number(document.getElementById("interval").value);
-  if (!seconds || seconds < 1) {
+  if (!seconds || seconds < 5) {
     seconds = 5;
   }
   var stop = paused || document.visibilityState === "hidden" || !token;
@@ -58,6 +70,9 @@ function poll() {
   }
   window.htmx.process(page);
 }
+
+function boot() {
+applyTheme(document.documentElement.classList.contains("dark"));
 
 document.body.addEventListener("htmx:configRequest", function (event) {
   if (token) {
@@ -99,10 +114,20 @@ document.getElementById("token-form").addEventListener("submit", function (event
 
 document.getElementById("interval").addEventListener("change", poll);
 document.getElementById("pause").addEventListener("change", poll);
+document.getElementById("theme").addEventListener("click", function () {
+  applyTheme(!document.documentElement.classList.contains("dark"));
+});
 document.addEventListener("visibilitychange", poll);
 document.body.addEventListener("htmx:pushedIntoHistory", syncPath);
 document.body.addEventListener("htmx:replacedInHistory", syncPath);
-window.addEventListener("popstate", syncPath);
+window.addEventListener("popstate", function () {
+  syncPath();
+  if (window.htmx) {
+    window.htmx.ajax("GET", fragmentFor(location.pathname + location.search), {
+      target: "#content"
+    });
+  }
+});
 
 document.addEventListener("submit", function (event) {
   var form = event.target;
@@ -147,3 +172,10 @@ window.addEventListener("unhandledrejection", function (event) {
 document.addEventListener("securitypolicyviolation", function (event) {
   note(String(event.violatedDirective));
 });
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}

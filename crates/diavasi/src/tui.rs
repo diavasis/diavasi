@@ -25,7 +25,7 @@ enum Probe {
 struct GroupLine {
     id: String,
     running: bool,
-    lifecycle: String,
+    state: String,
 }
 
 struct Detail {
@@ -302,7 +302,7 @@ fn render(frame: &mut Frame, dash: &Dashboard) {
             Row::new([
                 Cell::from(group.id.as_str()),
                 Cell::from(if group.running { "yes" } else { "no" }),
-                Cell::from(group.lifecycle.as_str()),
+                Cell::from(group.state.as_str()),
             ])
             .style(style)
         })
@@ -312,12 +312,11 @@ fn render(frame: &mut Frame, dash: &Dashboard) {
         [
             Constraint::Fill(1),
             Constraint::Length(8),
-            Constraint::Length(12),
+            Constraint::Length(28),
         ],
     )
     .header(
-        Row::new(["group", "running", "lifecycle"])
-            .style(Style::new().add_modifier(Modifier::BOLD)),
+        Row::new(["group", "running", "state"]).style(Style::new().add_modifier(Modifier::BOLD)),
     )
     .block(Block::bordered().title("groups"));
     frame.render_widget(table, list_area);
@@ -487,7 +486,7 @@ async fn load(http: &reqwest::Client, base: &str, token: &str, selected: Option<
         probe(http, &health_url),
         probe(http, &ready_url),
         get_json(http, base, token, "/v1/status"),
-        get_json(http, base, token, "/v1/groups"),
+        get_json(http, base, token, "/v1/summary/groups"),
     );
     let mut error = None;
     let (version, running_groups) = match status {
@@ -504,14 +503,19 @@ async fn load(http: &reqwest::Client, base: &str, token: &str, selected: Option<
         }
     };
     let groups = match groups {
-        Ok(value) => match serde_json::from_value::<Vec<GroupBody>>(value) {
+        Ok(value) => match serde_json::from_value::<Vec<GroupBody>>(
+            value
+                .get("groups")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        ) {
             Ok(groups) => Some(
                 groups
                     .into_iter()
                     .map(|group| GroupLine {
                         id: group.group_id,
                         running: group.running,
-                        lifecycle: group.lifecycle,
+                        state: group.state,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -613,7 +617,7 @@ async fn get_json(
 struct GroupBody {
     group_id: String,
     running: bool,
-    lifecycle: String,
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -682,12 +686,12 @@ mod tests {
             GroupLine {
                 id: "alpha".into(),
                 running: true,
-                lifecycle: "Running".into(),
+                state: "Running".into(),
             },
             GroupLine {
                 id: "beta".into(),
                 running: false,
-                lifecycle: "Stopped".into(),
+                state: "Stopped".into(),
             },
         ];
         dash.detail = Some(Detail {
@@ -790,12 +794,12 @@ mod tests {
                 GroupLine {
                     id: "beta".into(),
                     running: false,
-                    lifecycle: "Stopped".into(),
+                    state: "Stopped".into(),
                 },
                 GroupLine {
                     id: "alpha".into(),
                     running: true,
-                    lifecycle: "Running".into(),
+                    state: "Running".into(),
                 },
             ]),
             detail: None,
@@ -932,8 +936,9 @@ mod tests {
             ("GET", "/health") => "ok".into(),
             ("GET", "/ready") => "ok".into(),
             ("GET", "/v1/status") => r#"{"version":"9.9.9","running_groups":["a"]}"#.into(),
-            ("GET", "/v1/groups") => {
-                r#"[{"group_id":"alpha","running":true,"lifecycle":"Running"}]"#.into()
+            ("GET", "/v1/summary/groups") => {
+                r#"{"groups":[{"group_id":"alpha","running":true,"state":"Running"}],"running":1}"#
+                    .into()
             }
             ("GET", "/v1/groups/alpha/diagnostics") => diagnostics_json(None),
             ("POST", _) => String::new(),
@@ -987,7 +992,7 @@ mod tests {
                 ("GET", "/health") => (200, "ok".into()),
                 ("GET", "/ready") => (500, "down".into()),
                 ("GET", "/v1/status") => (500, "down".into()),
-                ("GET", "/v1/groups") => (200, "not-json".into()),
+                ("GET", "/v1/summary/groups") => (200, "not-json".into()),
                 ("POST", _) => (500, "no".into()),
                 _ => (500, "no".into()),
             }
@@ -1010,9 +1015,9 @@ mod tests {
             match path {
                 "/health" | "/ready" => (200, "ok".into()),
                 "/v1/status" => (200, r#"{"version":"1"}"#.into()),
-                "/v1/groups" => (
+                "/v1/summary/groups" => (
                     200,
-                    r#"[{"group_id":"alpha","running":false,"lifecycle":"Stopped"}]"#.into(),
+                    r#"{"groups":[{"group_id":"alpha","running":false,"state":"Stopped"}],"running":0}"#.into(),
                 ),
                 _ => (500, "diag".into()),
             }

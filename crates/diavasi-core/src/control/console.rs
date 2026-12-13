@@ -4,10 +4,12 @@
 //! htmx 2.0.4 is vendored at `assets/console/htmx.min.js` (0BSD). Its SHA-256 is
 //! [`HTMX_SHA256`].
 
+use std::sync::Arc;
+
 use askama::Template;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::any;
@@ -15,7 +17,8 @@ use axum::{Router, middleware};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::dto::{GroupSummaryRow, GroupSummaryView};
+use super::auth::{AuthValidator, require_bearer};
+use super::dto::{DiagnosticsView, GroupSummaryRow, GroupSummaryView, GroupView, cursor_text};
 use super::operator_state;
 use super::routes::AppState;
 use super::service::ControlService;
@@ -31,13 +34,14 @@ const HTMX_JS: &[u8] = include_bytes!("../../assets/console/htmx.min.js");
 const CONSOLE_JS: &[u8] = include_bytes!("../../assets/console/console.js");
 const CONSOLE_CSS: &[u8] = include_bytes!("../../assets/console/console.css");
 
-const REJECTED: &str = "<div class=\"page rounded-xl border border-danger bg-danger-bg px-3.5 py-3 text-danger\"><p id=\"token-rejected\" class=\"m-0\">The token was rejected.</p></div>";
-
 /// Console routes. Merge onto the control router only when `--console` is set.
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/console/assets/{*path}", any(asset))
+pub fn routes(auth: Arc<dyn AuthValidator>) -> Router<AppState> {
+    let fragments: Router<AppState> = Router::new()
         .route("/console/fragments/{*path}", any(fragment))
+        .layer(middleware::from_fn_with_state(auth, console_bearer));
+    Router::new()
+        .merge(fragments)
+        .route("/console/assets/{*path}", any(asset))
         .route("/console", any(shell_root))
         .route("/console/{*path}", any(shell_path))
         .layer(middleware::from_fn(guard))
@@ -66,18 +70,26 @@ pub fn display_text(input: &str) -> String {
     out
 }
 
-/// Bytes shown as text. Non-printable bytes use `\\0` and `\\xNN`.
+/// Bytes shown as text. Valid UTF-8 uses [`display_text`]. Invalid bytes
+/// stay visible as `\0` or `\xNN` between the valid pieces.
 pub fn display_bytes(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for &byte in bytes {
-        match byte {
-            b'\\' => out.push_str("\\\\"),
-            0 => out.push_str("\\0"),
-            0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\x{byte:02x}")),
+    match std::str::from_utf8(bytes) {
+        Ok(text) => display_text(text),
+        Err(_) => {
+            let mut out = String::new();
+            for chunk in bytes.utf8_chunks() {
+                out.push_str(&display_text(chunk.valid()));
+                for &byte in chunk.invalid() {
+                    if byte == 0 {
+                        out.push_str("\\0");
+                    } else {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                    }
+                }
+            }
+            out
         }
     }
-    out
 }
 
 /// Identity text. A single byte key is escaped. Anything else is its JSON.
@@ -92,14 +104,14 @@ fn shown<T: serde::Serialize>(value: &T) -> String {
     field_text(&serde_json::to_value(value).unwrap_or(Value::Null))
 }
 
-/// A per-second rate as a whole number. The API keeps the precise value.
+/// A per-second rate. Below 10 it keeps one decimal. Otherwise it is a whole number.
 fn shown_rate(value: f64) -> String {
-    let rounded = if value.is_finite() {
-        value.round()
+    let value = if value.is_finite() { value } else { 0.0 };
+    if value.abs() < 10.0 {
+        format!("{value:.1}")
     } else {
-        0.0
-    };
-    shown(&(rounded as i64))
+        shown(&(value.round() as i64))
+    }
 }
 
 fn encode(value: &str) -> String {
@@ -173,12 +185,59 @@ async fn guard(req: Request<Body>, next: Next) -> Response {
 fn page(body: askama::Result<String>) -> Response {
     match body {
         Ok(body) => Html(body).into_response(),
-        Err(err) => (
+        Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("template: {err}"),
+            Html(fixed_message("The page could not be rendered.")),
         )
             .into_response(),
     }
+}
+
+fn fixed_message(message: &str) -> String {
+    ErrorPage {
+        message: message.into(),
+    }
+    .render()
+    .unwrap_or_else(|_| message.to_string())
+}
+
+fn console_status(err: &super::error::ControlError) -> (StatusCode, &'static str) {
+    match err {
+        super::error::ControlError::NotFound(_) => (
+            StatusCode::NOT_FOUND,
+            "That page is not part of the console.",
+        ),
+        super::error::ControlError::BadRequest(_) => {
+            (StatusCode::BAD_REQUEST, "The request could not be read.")
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The page could not be rendered.",
+        ),
+    }
+}
+
+fn template_err(err: askama::Error) -> super::error::ControlError {
+    super::error::ControlError::Internal(err.to_string())
+}
+
+async fn console_bearer(
+    auth: axum::extract::State<Arc<dyn AuthValidator>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let response = require_bearer(auth, req, next).await;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        (StatusCode::UNAUTHORIZED, Html(rejected_page())).into_response()
+    } else {
+        response
+    }
+}
+
+fn rejected_page() -> String {
+    RejectedPage
+        .render()
+        .unwrap_or_else(|_| "<p id=\"token-rejected\">The token was rejected.</p>".into())
 }
 
 async fn shell_root() -> Response {
@@ -209,23 +268,13 @@ async fn fragment(
     State(state): State<AppState>,
     Path(path): Path<String>,
     Query(query): Query<ConsoleQuery>,
-    headers: HeaderMap,
 ) -> Response {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !state.auth.validate_bearer(token) {
-        return (StatusCode::UNAUTHORIZED, Html(REJECTED)).into_response();
-    }
     match render(&state.service, path.trim_matches('/'), &query).await {
         Ok(body) => Html(body).into_response(),
-        Err(err) => page(
-            ErrorPage {
-                message: err.to_string(),
-            }
-            .render(),
-        ),
+        Err(err) => {
+            let (status, message) = console_status(&err);
+            (status, Html(fixed_message(message))).into_response()
+        }
     }
 }
 
@@ -242,13 +291,11 @@ async fn render(
         ["groups", id] => group_page(service, id).await,
         ["groups", id, "consumers"] => consumers_page(service, id).await,
         ["groups", id, "quarantine"] => quarantine_page(service, id, query).await,
-        ["groups", id, "reconcile"] => reconcile_page(service, id).await,
-        ["groups", id, "redrive"] => redrive_page(service, id).await,
-        _ => Ok(ErrorPage {
-            message: "That page is not part of the console.".into(),
-        }
-        .render()
-        .unwrap_or_else(|err| err.to_string())),
+        ["groups", id, "reconcile"] => reconcile_page(service, id, query).await,
+        ["groups", id, "redrive"] => redrive_page(service, id, query).await,
+        _ => Err(super::error::ControlError::NotFound(
+            "That page is not part of the console.".into(),
+        )),
     }
 }
 
@@ -274,7 +321,7 @@ async fn face(
     );
     Ok((
         state.to_string(),
-        format!("/v1/groups/summary#/groups/state/{id}"),
+        format!("/v1/groups/{id}#/state"),
         tone_for(state).to_string(),
     ))
 }
@@ -331,7 +378,7 @@ fn summary_rows(view: &GroupSummaryView, base: &str) -> Table {
         empty: String::new(),
         headers: cols(&[
             ("Group", false),
-            ("Kind", false),
+            ("Source", false),
             ("Mode", false),
             ("State", false),
             ("Cons.", true),
@@ -368,7 +415,7 @@ fn summary_row(base: &str, index: usize, row: &GroupSummaryRow) -> Row {
                 &row.group_id,
                 Some((href, push)),
             ),
-            cell(&format!("{pointer}/kind"), &row.kind, None),
+            source_cell(&pointer, row),
             mode,
             pill(
                 &format!("{pointer}/state"),
@@ -411,6 +458,24 @@ fn cell(field: &str, text: &str, link: Option<(String, String)>) -> Cell {
         mono: false,
         when: false,
         danger: false,
+        stacked: false,
+        has_sub: false,
+        sub: String::new(),
+        sub_field: String::new(),
+    }
+}
+
+fn source_cell(pointer: &str, row: &GroupSummaryRow) -> Cell {
+    match &row.connection_id {
+        Some(id) => {
+            let mut cell = cell(&format!("{pointer}/connection_id"), id, None);
+            cell.stacked = true;
+            cell.has_sub = true;
+            cell.sub = row.kind.clone();
+            cell.sub_field = format!("{pointer}/kind");
+            cell
+        }
+        None => cell(&format!("{pointer}/kind"), &row.kind, None),
     }
 }
 
@@ -449,7 +514,7 @@ async fn overview(
     let view = service
         .group_summary(query.after.as_deref(), Some(50), None, false)
         .await?;
-    let mut table = summary_rows(&view, "/v1/groups/summary");
+    let mut table = summary_rows(&view, "/v1/summary/groups");
     if let Some(after) = &view.next {
         let next = format!("?after={}", encode(after));
         table.next_href = format!("/console/fragments/overview{next}");
@@ -471,8 +536,7 @@ async fn overview(
         danger: view.quarantined > 0,
         table,
     };
-    page.render()
-        .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    page.render().map_err(template_err)
 }
 
 async fn groups(
@@ -494,7 +558,7 @@ async fn groups(
         "/console/fragments/groups{}",
         groups_qs(attention, &filter, &current)
     );
-    let mut table = summary_rows(&view, "/v1/groups/summary");
+    let mut table = summary_rows(&view, "/v1/summary/groups");
     if let Some(after) = &view.next {
         let next = groups_qs(attention, &filter, after);
         table.next_href = format!("/console/fragments/groups{next}");
@@ -512,13 +576,11 @@ async fn groups(
         },
         table,
     };
-    page.render()
-        .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    page.render().map_err(template_err)
 }
 
 async fn connections(service: &ControlService) -> Result<String, super::error::ControlError> {
     let connections = service.list_connections()?;
-    let groups = service.list_groups().await?;
     let table = if connections.is_empty() {
         empty_table("No connections. A synthetic group does not need one.")
     } else {
@@ -526,15 +588,10 @@ async fn connections(service: &ControlService) -> Result<String, super::error::C
             .iter()
             .enumerate()
             .map(|(index, connection)| {
-                let users: Vec<_> = groups
-                    .iter()
-                    .filter(|group| group.connection_id.as_deref() == Some(connection.id.as_str()))
-                    .map(|group| group.group_id.as_str())
-                    .collect();
-                let listed = if users.is_empty() {
+                let listed = if connection.groups.is_empty() {
                     "-".into()
                 } else {
-                    users.join(", ")
+                    connection.groups.join(", ")
                 };
                 Row {
                     cells: vec![
@@ -553,11 +610,7 @@ async fn connections(service: &ControlService) -> Result<String, super::error::C
                             &shown(&connection.secret_sealed),
                             None,
                         ),
-                        cell(
-                            &format!("/v1/groups#/connection-users/{index}"),
-                            &listed,
-                            None,
-                        ),
+                        cell(&format!("/v1/connections#/{index}/groups"), &listed, None),
                     ],
                 }
             })
@@ -583,7 +636,7 @@ async fn connections(service: &ControlService) -> Result<String, super::error::C
         table,
     }
     .render()
-    .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    .map_err(template_err)
 }
 
 fn group_tabs(id: &str, quarantine: u64, current: &str) -> Vec<Tab> {
@@ -613,13 +666,18 @@ fn group_tabs(id: &str, quarantine: u64, current: &str) -> Vec<Tab> {
 }
 
 fn bar(parts: &[(u64, &str)]) -> Vec<String> {
-    let total: u64 = parts.iter().map(|(count, _)| *count).sum();
-    let mut widths = vec![0u64; parts.len()];
+    let known: Vec<_> = parts
+        .iter()
+        .copied()
+        .filter(|(_, class)| *class != "waiting")
+        .collect();
+    let total: u64 = known.iter().map(|(count, _)| *count).sum();
+    let mut widths = vec![0u64; known.len()];
     if total > 0 {
-        let mut left = 20u64;
+        let mut left = 14u64;
         let mut remainders = Vec::new();
-        for (index, (count, _)) in parts.iter().enumerate() {
-            let exact = count.saturating_mul(20);
+        for (index, (count, _)) in known.iter().enumerate() {
+            let exact = count.saturating_mul(14);
             widths[index] = exact.checked_div(total).unwrap_or(0);
             left = left.saturating_sub(widths[index]);
             remainders.push((exact % total, index));
@@ -630,16 +688,157 @@ fn bar(parts: &[(u64, &str)]) -> Vec<String> {
         }
     }
     let mut cells = Vec::new();
-    for (width, (_, class)) in widths.iter().zip(parts) {
+    for (width, (_, class)) in widths.iter().zip(&known) {
         for _ in 0..*width {
             cells.push((*class).to_string());
         }
     }
-    while cells.len() < 20 {
+    while cells.len() < 14 {
         cells.push("empty".into());
     }
-    cells.truncate(20);
+    cells.truncate(14);
+    for _ in 0..6 {
+        cells.push("waiting".into());
+    }
     cells
+}
+
+struct Fact {
+    label: String,
+    value: String,
+    field: String,
+}
+
+fn cursor_label(value: &Option<crate::core::OrderingValue>) -> String {
+    match value {
+        Some(value) => cursor_text(&serde_json::to_value(value).unwrap_or(Value::Null)),
+        None => "-".into(),
+    }
+}
+
+fn group_facts(id: &str, group: &GroupView, diag: &DiagnosticsView) -> Vec<Fact> {
+    let mut facts = vec![
+        Fact {
+            label: "Committed cursor".into(),
+            value: cursor_label(&diag.committed_cursor),
+            field: format!("/v1/groups/{id}/diagnostics#/committed_cursor"),
+        },
+        Fact {
+            label: "Fetched cursor".into(),
+            value: cursor_label(&diag.fetched_cursor),
+            field: format!("/v1/groups/{id}/diagnostics#/fetched_cursor"),
+        },
+    ];
+    let mut push = |label: &str, value: String, field: String| {
+        if !value.is_empty() && value != "-" {
+            facts.push(Fact {
+                label: label.into(),
+                value,
+                field,
+            });
+        }
+    };
+    push(
+        "Provenance",
+        group
+            .guarantee_provenance
+            .as_ref()
+            .map(shown)
+            .unwrap_or_default(),
+        format!("/v1/groups/{id}#/guarantee_provenance"),
+    );
+    push(
+        "Outcome",
+        group.run_outcome.as_ref().map(shown).unwrap_or_default(),
+        format!("/v1/groups/{id}#/run_outcome"),
+    );
+    push(
+        "Fingerprint",
+        group
+            .run_fingerprint
+            .as_deref()
+            .map(display_text)
+            .unwrap_or_default(),
+        format!("/v1/groups/{id}#/run_fingerprint"),
+    );
+    if let Some(policy) = &group.reconcile {
+        push(
+            "Lookback keys",
+            shown(&policy.lookback_keys),
+            format!("/v1/groups/{id}#/reconcile/lookback_keys"),
+        );
+        if let Some(ms) = policy.lookback_ms {
+            push(
+                "Lookback",
+                shown(&ms),
+                format!("/v1/groups/{id}#/reconcile/lookback_ms"),
+            );
+        }
+        push(
+            "Ledger quota",
+            shown(&policy.ledger_quota),
+            format!("/v1/groups/{id}#/reconcile/ledger_quota"),
+        );
+    }
+    if let Some(caps) = &group.capabilities {
+        if let Some(mode) = &caps.source_mode {
+            push(
+                "Source mode",
+                display_text(mode),
+                format!("/v1/groups/{id}#/capabilities/source_mode"),
+            );
+        }
+    }
+    push(
+        "Fetched",
+        shown(&diag.records_fetched),
+        format!("/v1/groups/{id}/diagnostics#/records_fetched"),
+    );
+    push(
+        "Delivered",
+        shown(&diag.records_delivered),
+        format!("/v1/groups/{id}/diagnostics#/records_delivered"),
+    );
+    push(
+        "Replayed",
+        shown(&diag.records_replayed),
+        format!("/v1/groups/{id}/diagnostics#/records_replayed"),
+    );
+    push(
+        "Lag",
+        shown(&diag.checkpoint_lag),
+        format!("/v1/groups/{id}/diagnostics#/checkpoint_lag"),
+    );
+    push(
+        "Buffer cap",
+        shown(&group.max_buffer_records),
+        format!("/v1/groups/{id}#/max_buffer_records"),
+    );
+    push(
+        "Restarts",
+        shown(&diag.restarts),
+        format!("/v1/groups/{id}/diagnostics#/restarts"),
+    );
+    push(
+        "Adapter errors",
+        shown(&diag.adapter_errors),
+        format!("/v1/groups/{id}/diagnostics#/adapter_errors"),
+    );
+    if let Some(at) = diag.last_error_at_ms {
+        push(
+            "Error age",
+            shown(&at),
+            format!("/v1/groups/{id}/diagnostics#/last_error_at_ms"),
+        );
+    }
+    if let Some(entries) = diag.ledger_entries {
+        push(
+            "Ledger",
+            shown(&entries),
+            format!("/v1/groups/{id}/diagnostics#/ledger_entries"),
+        );
+    }
+    facts
 }
 
 async fn group_page(
@@ -659,14 +858,11 @@ async fn group_page(
         left.saturating_sub(diag.inflight_records)
             .saturating_sub(diag.buffer_records)
     });
-    let mut parts = vec![
+    let parts = [
         (diag.records_acked, "committed"),
         (diag.inflight_records, "inflight"),
         (diag.buffer_records, "buffered"),
     ];
-    if let Some(waiting) = not_fetched {
-        parts.push((waiting, "waiting"));
-    }
     let table = if metrics.samples.is_empty() {
         empty_table("No samples for this group yet.")
     } else {
@@ -708,7 +904,7 @@ async fn group_page(
         has_tabs: true,
         state: state.into(),
         state_tone: tone_for(state).into(),
-        state_field: format!("/v1/groups/summary#/groups/state/{id}"),
+        state_field: format!("/v1/groups/{id}#/state"),
         has_mode: group.consumption_mode.is_some(),
         mode: group
             .consumption_mode
@@ -733,6 +929,23 @@ async fn group_page(
             .unwrap_or_default(),
         run_field: format!("/v1/groups/{id}#/run_id"),
         bar: bar(&parts),
+        bar_label: if diag.rows_left.is_some() {
+            format!(
+                "Progress: {} committed, {} in flight, {} buffered, {} not fetched",
+                shown(&diag.records_acked),
+                shown(&diag.inflight_records),
+                shown(&diag.buffer_records),
+                shown(&not_fetched.unwrap_or(0))
+            )
+        } else {
+            format!(
+                "Progress: {} committed, {} in flight, {} buffered, not fetched unknown",
+                shown(&diag.records_acked),
+                shown(&diag.inflight_records),
+                shown(&diag.buffer_records)
+            )
+        },
+        facts: group_facts(id, &group, &diag),
         acked: shown(&diag.records_acked),
         acked_field: format!("{base}#/records_acked"),
         inflight: shown(&diag.inflight_records),
@@ -797,8 +1010,7 @@ async fn group_page(
         drain_cmd: format!("diavasi group drain {id}"),
         table,
     };
-    page.render()
-        .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    page.render().map_err(template_err)
 }
 
 async fn consumers_page(
@@ -806,9 +1018,14 @@ async fn consumers_page(
     id: &str,
 ) -> Result<String, super::error::ControlError> {
     let view = service.list_consumers(id).await?;
+    let group = service.get_group(id).await?;
     let diag = service.diagnostics(id).await?;
     let table = if view.details.is_empty() && view.consumers.is_empty() {
-        empty_table("No consumers have joined.")
+        empty_table(if group.waiting_for_consumer {
+            "Waiting for a consumer. The source is not read until one joins."
+        } else {
+            "No consumers have joined."
+        })
     } else if view.details.is_empty() {
         let rows = view
             .consumers
@@ -904,7 +1121,7 @@ async fn consumers_page(
         table,
     }
     .render()
-    .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    .map_err(template_err)
 }
 
 async fn quarantine_page(
@@ -930,6 +1147,14 @@ async fn quarantine_page(
                 reason_field: format!("{base}/reason"),
                 attempts: shown(&entry.attempts),
                 attempts_field: format!("{base}/attempts"),
+                quarantined_at: shown(&entry.quarantined_at_ms),
+                quarantined_field: format!("{base}/quarantined_at_ms"),
+                note: entry
+                    .note
+                    .as_deref()
+                    .map(display_text)
+                    .unwrap_or_else(|| "-".into()),
+                note_field: format!("{base}/note"),
                 command: format!("diavasi group redrive {id} --identity '{identity_json}'"),
                 reason_tone: reason_tone(&entry.reason).into(),
                 has_history: !entry.history.is_empty(),
@@ -946,6 +1171,11 @@ async fn quarantine_page(
                             cell(
                                 &format!("{base}/history/{note}/outcome"),
                                 &shown(&item.outcome),
+                                None,
+                            ),
+                            cell(
+                                &format!("{base}/history/{note}/reason"),
+                                item.reason.as_deref().unwrap_or("-"),
                                 None,
                             ),
                             with_when(cell(
@@ -993,14 +1223,15 @@ async fn quarantine_page(
         next_push,
     }
     .render()
-    .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    .map_err(template_err)
 }
 
 async fn reconcile_page(
     service: &ControlService,
     id: &str,
+    query: &ConsoleQuery,
 ) -> Result<String, super::error::ControlError> {
-    let view = service.reconcile_history(id, None, Some(50))?;
+    let view = service.reconcile_history(id, query.after.as_deref(), Some(50), true)?;
     let diag = service.diagnostics(id).await?;
     let table = if view.epochs.is_empty() {
         empty_table("This group has no reconcile history.")
@@ -1045,14 +1276,42 @@ async fn reconcile_page(
                 ("Late", true),
             ]),
             rows,
-            has_next: false,
-            next_href: String::new(),
-            next_push: String::new(),
+            has_next: view.next.is_some(),
+            next_href: view
+                .next
+                .as_ref()
+                .map(|after| {
+                    format!(
+                        "/console/fragments/groups/{}/reconcile?after={}",
+                        encode(id),
+                        encode(after)
+                    )
+                })
+                .unwrap_or_default(),
+            next_push: view
+                .next
+                .as_ref()
+                .map(|after| {
+                    format!(
+                        "/console/groups/{}/reconcile?after={}",
+                        encode(id),
+                        encode(after)
+                    )
+                })
+                .unwrap_or_default(),
         }
     };
     let (state, state_field, state_tone) = face(service, id).await?;
+    let self_href = match &query.after {
+        Some(after) => format!(
+            "/console/fragments/groups/{}/reconcile?after={}",
+            encode(id),
+            encode(after)
+        ),
+        None => format!("/console/fragments/groups/{}/reconcile", encode(id)),
+    };
     ListPage {
-        self_href: format!("/console/fragments/groups/{}/reconcile", encode(id)),
+        self_href,
         meta: meta(service).await,
         group_id: shown(&id),
         id_field: format!("/v1/groups/{id}/reconcile/history#/group_id"),
@@ -1072,14 +1331,15 @@ async fn reconcile_page(
         table,
     }
     .render()
-    .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    .map_err(template_err)
 }
 
 async fn redrive_page(
     service: &ControlService,
     id: &str,
+    query: &ConsoleQuery,
 ) -> Result<String, super::error::ControlError> {
-    let view = service.redrive_audit(id, None, Some(50))?;
+    let view = service.redrive_audit(id, query.after.as_deref(), Some(50), true)?;
     let diag = service.diagnostics(id).await?;
     let table = if view.entries.is_empty() {
         empty_table("No redrive has been recorded.")
@@ -1120,14 +1380,42 @@ async fn redrive_page(
                 ("Result", false),
             ]),
             rows,
-            has_next: false,
-            next_href: String::new(),
-            next_push: String::new(),
+            has_next: view.next.is_some(),
+            next_href: view
+                .next
+                .as_ref()
+                .map(|after| {
+                    format!(
+                        "/console/fragments/groups/{}/redrive?after={}",
+                        encode(id),
+                        encode(after)
+                    )
+                })
+                .unwrap_or_default(),
+            next_push: view
+                .next
+                .as_ref()
+                .map(|after| {
+                    format!(
+                        "/console/groups/{}/redrive?after={}",
+                        encode(id),
+                        encode(after)
+                    )
+                })
+                .unwrap_or_default(),
         }
     };
     let (state, state_field, state_tone) = face(service, id).await?;
+    let self_href = match &query.after {
+        Some(after) => format!(
+            "/console/fragments/groups/{}/redrive?after={}",
+            encode(id),
+            encode(after)
+        ),
+        None => format!("/console/fragments/groups/{}/redrive", encode(id)),
+    };
     ListPage {
-        self_href: format!("/console/fragments/groups/{}/redrive", encode(id)),
+        self_href,
         meta: meta(service).await,
         group_id: shown(&id),
         id_field: format!("/v1/groups/{id}/redrive#/group_id"),
@@ -1144,7 +1432,7 @@ async fn redrive_page(
         table,
     }
     .render()
-    .map_err(|err| super::error::ControlError::BadRequest(err.to_string()))
+    .map_err(template_err)
 }
 
 struct Cell {
@@ -1159,6 +1447,10 @@ struct Cell {
     mono: bool,
     when: bool,
     danger: bool,
+    stacked: bool,
+    has_sub: bool,
+    sub: String,
+    sub_field: String,
 }
 
 struct Row {
@@ -1196,6 +1488,10 @@ struct QRow {
     reason_field: String,
     attempts: String,
     attempts_field: String,
+    quarantined_at: String,
+    quarantined_field: String,
+    note: String,
+    note_field: String,
     command: String,
     reason_tone: String,
     has_history: bool,
@@ -1213,6 +1509,10 @@ struct Shell {
 struct ErrorPage {
     message: String,
 }
+
+#[derive(Template)]
+#[template(path = "console/rejected.html")]
+struct RejectedPage;
 
 #[derive(Template)]
 #[template(path = "console/overview.html")]
@@ -1272,6 +1572,8 @@ struct GroupPage {
     run_id: String,
     run_field: String,
     bar: Vec<String>,
+    bar_label: String,
+    facts: Vec<Fact>,
     acked: String,
     acked_field: String,
     inflight: String,
@@ -1375,6 +1677,7 @@ mod tests {
     }
 
     use axum::body::Body;
+    use axum::http::HeaderMap;
     use axum::http::Request;
     use http_body_util::BodyExt;
     use sha2::{Digest, Sha256};
@@ -1466,6 +1769,7 @@ mod tests {
         assert!(joined.contains("allowEval"));
         assert!(joined.contains("selfRequestsOnly"));
         assert!(joined.contains("refreshOnHistoryMiss"));
+        assert!(joined.contains("[23].."));
     }
 
     #[test]
@@ -1474,6 +1778,31 @@ mod tests {
         assert!(text.contains("\\0"), "{text}");
         assert!(text.contains('<'));
         assert!(!text.contains('\0'));
+        assert_eq!(display_bytes("café".as_bytes()), "café");
+        assert_eq!(display_bytes(&[0xff]), "\\xff");
+        let mixed = display_bytes(b"caf\xffe");
+        assert!(mixed.contains("caf"), "{mixed}");
+        assert!(mixed.contains("\\xff"), "{mixed}");
+    }
+
+    #[test]
+    fn the_bar_keeps_a_not_fetched_tail_without_an_estimate() {
+        let cells = bar(&[(1000, "committed")]);
+        assert_eq!(cells.len(), 20);
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|cell| cell.as_str() == "committed")
+                .count(),
+            14
+        );
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|cell| cell.as_str() == "waiting")
+                .count(),
+            6
+        );
     }
 
     #[tokio::test]
@@ -1656,10 +1985,6 @@ mod tests {
             let text_end = tail[gt + 1..].find('<').unwrap();
             let text = decode(&tail[gt + 1..gt + 1 + text_end]);
             let (route, pointer) = field.split_once('#').unwrap();
-            if pointer.contains("/connection-users/") || pointer.contains("/groups/state/") {
-                rest = &tail[gt + 1 + text_end..];
-                continue;
-            }
             if !cache.contains_key(route) {
                 let app = router_with(state.clone(), true);
                 let response = app
@@ -1678,6 +2003,15 @@ mod tests {
             let value = pointer_of(&cache[route], pointer);
             let expected = if pointer.ends_with("/identity") {
                 display_identity(&serde_json::from_value(value).unwrap())
+            } else if pointer.ends_with("/groups") {
+                match value.as_array() {
+                    Some(items) if !items.is_empty() => items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => "-".into(),
+                }
             } else if is_rate_pointer(pointer) {
                 shown_rate(value.as_f64().unwrap_or(0.0))
             } else {
@@ -1979,11 +2313,8 @@ mod tests {
             Some("tok"),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(
-            body.contains("not found") || body.contains("group"),
-            "{body}"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("not part of the console"), "{body}");
         let (status, _, body) = call(
             state.clone(),
             "GET",
@@ -1991,7 +2322,7 @@ mod tests {
             Some("tok"),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains("not part of the console"), "{body}");
         let (status, _, _) = call(state.clone(), "GET", "/console/groups/orders", None).await;
         assert_eq!(status, StatusCode::OK);
@@ -2006,10 +2337,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
-        assert_eq!(shown_rate(1.5), "2");
-        assert_eq!(shown_rate(1.4), "1");
-        assert_eq!(shown_rate(f64::NAN), "0");
-        assert_eq!(shown_rate(f64::INFINITY), "0");
+        assert_eq!(shown_rate(1.5), "1.5");
+        assert_eq!(shown_rate(1.4), "1.4");
+        assert_eq!(shown_rate(12.4), "12");
+        assert_eq!(shown_rate(f64::NAN), "0.0");
+        assert_eq!(shown_rate(f64::INFINITY), "0.0");
         assert_eq!(encode("a b"), "a%20b");
         assert!(groups_qs(true, "a b", "x/y").contains("attention=1"));
         assert!(attention_on(Some("yes")));

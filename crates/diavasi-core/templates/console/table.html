@@ -6,7 +6,7 @@
 <thead>
 <tr>
 {% for header in table.headers %}
-<th class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted {% if header.1 %}text-right tabular-nums{% endif %}">{{ header.0 }}</th>
+<th scope="col" class="border-b border-line-strong px-1 py-1.5 text-left text-xs font-medium text-muted {% if header.1 %}text-right tabular-nums{% endif %}">{{ header.0 }}</th>
 {% endfor %}
 </tr>
 </thead>
@@ -14,17 +14,20 @@
 {% for row in table.rows %}
 <tr>
 {% for cell in row.cells %}
-<td class="overflow-hidden text-ellipsis whitespace-nowrap border-b border-line px-1 py-[7px] align-middle {% if cell.numeric %}text-right tabular-nums{% endif %} {% if cell.danger %}text-danger{% endif %}">
+<td class="overflow-hidden border-b border-line px-1 py-[7px] {% if cell.stacked %}whitespace-normal align-top{% else %}text-ellipsis whitespace-nowrap align-middle{% endif %} {% if cell.numeric %}text-right tabular-nums{% endif %} {% if cell.danger %}text-danger{% endif %}">
 {% if cell.has_link %}
 <a class="value text-accent no-underline" href="{{ cell.push }}" data-field="{{ cell.field }}" hx-get="{{ cell.href }}" hx-target="#content" hx-push-url="{{ cell.push }}">{{ cell.text }}</a>
 {% else if cell.has_field %}
 {% if cell.tone != "" %}
 <span class="value pill {{ cell.tone }}" data-field="{{ cell.field }}">{{ cell.text }}</span>
 {% else %}
-<span class="value {% if cell.mono %}font-mono text-xs{% endif %} {% if cell.when %}when{% endif %}" {% if cell.when %}data-ms="{{ cell.text }}"{% endif %} data-field="{{ cell.field }}">{{ cell.text }}</span>
+<span class="value {% if cell.stacked %}block truncate{% endif %} {% if cell.mono %}font-mono text-xs{% endif %} {% if cell.when %}when{% endif %}" {% if cell.when %}data-ms="{{ cell.text }}"{% endif %} data-field="{{ cell.field }}">{{ cell.text }}</span>
 {% endif %}
 {% else %}
 {{ cell.text }}
+{% endif %}
+{% if cell.has_sub %}
+<span class="value mt-0.5 block truncate text-[11px] leading-tight text-muted" data-field="{{ cell.sub_field }}">{{ cell.sub }}</span>
 {% endif %}
 </td>
 {% endfor %}

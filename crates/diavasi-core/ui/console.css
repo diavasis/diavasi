@@ -26,12 +26,17 @@
   --color-fill-ok: #5a9e3a;
   --color-fill-warn: #d9a21b;
   --color-ghost: #e9e8e3;
+  --color-page: #ffffff;
+  --color-field: #ffffff;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-md: 6px;
 }
 
 @layer base {
+  :root {
+    color-scheme: light;
+  }
   [hidden] {
     display: none !important;
   }
@@ -76,4 +81,30 @@ body[data-path^="/console/connections"] a[data-nav="connections"] {
 
 @media (prefers-reduced-motion: reduce) {
   .htmx-request { opacity: 1; }
+}
+
+/* Same warm paper palette, darkened. The class is set from the shell script. */
+html.dark {
+  color-scheme: dark;
+  --color-ink: #f3f1ea;
+  --color-muted: #b7b4ac;
+  --color-faint: #8f8c84;
+  --color-accent: #9ec0f5;
+  --color-ok: #b7e3a4;
+  --color-warn: #f0d48a;
+  --color-danger: #f0b4b4;
+  --color-ok-bg: #24331c;
+  --color-warn-bg: #3a2e14;
+  --color-danger-bg: #3c2222;
+  --color-accent-bg: #1c2d4a;
+  --color-neutral: #2a2926;
+  --color-surface: #242320;
+  --color-line: #3a3834;
+  --color-line-strong: #524e48;
+  --color-fill: #6ea2ee;
+  --color-fill-ok: #6eae4e;
+  --color-fill-warn: #d9a21b;
+  --color-ghost: #2e2c28;
+  --color-page: #161513;
+  --color-field: #242320;
 }

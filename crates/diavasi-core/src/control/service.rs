@@ -38,6 +38,8 @@ pub struct ControlService {
     /// Full summary rows for the current unix second. Filters and pages are
     /// applied to this list, so many tabs share one computation.
     summary_cache: StdMutex<Option<(u64, Vec<super::dto::GroupSummaryRow>)>>,
+    /// One fill at a time. Concurrent misses wait and then read the cache.
+    summary_flight: Mutex<()>,
     /// Nonzero in tests. Zero uses the system clock.
     now_ms: AtomicU64,
     /// How many times the summary cache missed.
@@ -56,6 +58,7 @@ impl ControlService {
             ephemeral_key: false,
             started: Instant::now(),
             summary_cache: StdMutex::new(None),
+            summary_flight: Mutex::new(()),
             now_ms: AtomicU64::new(0),
             summary_fills: AtomicU64::new(0),
         }
@@ -63,7 +66,8 @@ impl ControlService {
 
     /// Pin the clock used by rates and the summary cache. `0` returns to the
     /// system clock.
-    pub fn set_now_ms(&self, now_ms: u64) {
+    #[cfg(test)]
+    pub(crate) fn set_now_ms(&self, now_ms: u64) {
         self.now_ms.store(now_ms, Ordering::Relaxed);
     }
 
@@ -75,7 +79,8 @@ impl ControlService {
     }
 
     /// Summary computations since the process started. Tests check the cache.
-    pub fn summary_fills(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn summary_fills(&self) -> u64 {
         self.summary_fills.load(Ordering::Relaxed)
     }
 
@@ -249,7 +254,7 @@ impl ControlService {
             sealed_secret: sealed,
         };
         self.store.put_connection(&record)?;
-        Ok(connection_view(&record))
+        Ok(connection_view(&record, Vec::new()))
     }
 
     /// `POST /v1/store/backup`: a consistent copy of the store at an absolute
@@ -277,11 +282,19 @@ impl ControlService {
 
     /// `GET /v1/connections`. Secrets are never returned.
     pub fn list_connections(&self) -> ControlResult<Vec<ConnectionView>> {
+        let groups = self.store.list_groups()?;
         Ok(self
             .store
             .list_connections()?
             .iter()
-            .map(connection_view)
+            .map(|rec| {
+                let users = groups
+                    .iter()
+                    .filter(|group| group.connection_id.as_deref() == Some(rec.id.as_str()))
+                    .map(|group| group.group_id().as_str().to_string())
+                    .collect();
+                connection_view(rec, users)
+            })
             .collect())
     }
 
@@ -291,7 +304,14 @@ impl ControlService {
             .store
             .get_connection(id)?
             .ok_or_else(|| ControlError::NotFound(format!("connection not found: {id}")))?;
-        Ok(connection_view(&rec))
+        let users = self
+            .store
+            .list_groups()?
+            .iter()
+            .filter(|group| group.connection_id.as_deref() == Some(id))
+            .map(|group| group.group_id().as_str().to_string())
+            .collect();
+        Ok(connection_view(&rec, users))
     }
 
     /// Delete a connection that no group uses. A group bound to a missing
@@ -899,7 +919,33 @@ impl ControlService {
         Ok(())
     }
 
-    /// `GET /v1/groups/summary`.
+    /// `GET /v1/summary/groups`.
+    ///
+    /// `after` is an exclusive group id. `limit` defaults to 50 and is clamped
+    /// to 1..=100. `query` is a case-insensitive substring of the group id.
+    /// `attention_only` keeps rows the operator should look at. Attention
+    /// sorts first, then the name. The unfiltered list is computed at most
+    /// once per unix second, and concurrent misses share that computation.
+    ///
+    /// # Errors
+    ///
+    /// Store failures are [`ControlError::Store`].
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use std::sync::Arc;
+    /// use diavasi::control::ControlService;
+    /// use diavasi::store::{RedbStore, StoreKey};
+    /// let path = std::env::temp_dir().join(format!("diavasi-summary-{}.redb", std::process::id()));
+    /// let _ = std::fs::remove_file(&path);
+    /// let store = Arc::new(RedbStore::create(&path).unwrap());
+    /// let key = StoreKey::from_hex(&"ab".repeat(32)).unwrap();
+    /// let service = ControlService::new(store, key, "127.0.0.1:0");
+    /// let page = service.group_summary(None, Some(1), None, false).await.unwrap();
+    /// assert!(page.groups.is_empty());
+    /// let _ = std::fs::remove_file(&path);
+    /// # });
+    /// ```
     pub async fn group_summary(
         &self,
         after: Option<&str>,
@@ -907,6 +953,7 @@ impl ControlService {
         query: Option<&str>,
         attention_only: bool,
     ) -> ControlResult<super::dto::GroupSummaryView> {
+        let _flight = self.summary_flight.lock().await;
         let now = self.now_ms();
         let second = now / 1000;
         let cached = self
@@ -929,7 +976,11 @@ impl ControlService {
         };
         let filtered: Vec<_> = rows
             .into_iter()
-            .filter(|row| query.is_none_or(|q| q.is_empty() || row.group_id.contains(q)))
+            .filter(|row| {
+                query.is_none_or(|q| {
+                    q.is_empty() || row.group_id.to_lowercase().contains(&q.to_lowercase())
+                })
+            })
             .filter(|row| !attention_only || row.attention)
             .collect();
         let running = filtered
@@ -954,6 +1005,18 @@ impl ControlService {
             page.push(row.clone());
             if page.len() > limit {
                 break;
+            }
+        }
+        if !passed {
+            page.clear();
+            for row in &filtered {
+                if after.is_some_and(|cursor| row.group_id.as_str() <= cursor) {
+                    continue;
+                }
+                page.push(row.clone());
+                if page.len() > limit {
+                    break;
+                }
             }
         }
         let more = page.len() > limit;
@@ -999,6 +1062,7 @@ impl ControlService {
             rows.push(super::dto::GroupSummaryRow {
                 group_id: id,
                 kind,
+                connection_id: group.connection_id.clone(),
                 mode: group.consumption_mode.map(|mode| mode.as_str().to_string()),
                 provenance: group
                     .guarantee_provenance
@@ -1037,31 +1101,19 @@ impl ControlService {
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
-        let text = self.encode_metrics().await;
-        let mut samples = Vec::new();
-        for line in text.lines() {
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
-            if !line.contains(&format!("group_id=\"{id}\"")) {
-                continue;
-            }
-            let Some((head, value)) = line.rsplit_once(' ') else {
-                continue;
-            };
-            let Ok(value) = value.parse::<f64>() else {
-                continue;
-            };
-            let (name, labels) = split_metric(head);
-            samples.push(super::dto::MetricSampleView {
+        let samples = self
+            .supervisor
+            .lock()
+            .await
+            .observe()
+            .group_samples(id, 200)
+            .into_iter()
+            .map(|(name, labels, value)| super::dto::MetricSampleView {
                 name,
                 labels,
                 value,
-            });
-            if samples.len() == 200 {
-                break;
-            }
-        }
+            })
+            .collect();
         Ok(super::dto::GroupMetricsView {
             group_id: id.to_string(),
             samples,
@@ -1074,13 +1126,16 @@ impl ControlService {
         id: &str,
         after: Option<&str>,
         limit: Option<usize>,
+        newest_first: bool,
     ) -> ControlResult<super::dto::ReconcileHistoryView> {
         let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
         let limit = limit.unwrap_or(50).clamp(1, 50);
-        let (epochs, next) = self.store.list_reconcile_history(&gid, after, limit)?;
+        let (epochs, next) = self
+            .store
+            .list_reconcile_history(&gid, after, limit, newest_first)?;
         Ok(super::dto::ReconcileHistoryView {
             group_id: id.to_string(),
             epochs,
@@ -1094,13 +1149,16 @@ impl ControlService {
         id: &str,
         after: Option<&str>,
         limit: Option<usize>,
+        newest_first: bool,
     ) -> ControlResult<super::dto::RedriveAuditView> {
         let gid = GroupId::new(id).map_err(|e| ControlError::BadRequest(e.to_string()))?;
         if self.store.get_group(&gid)?.is_none() {
             return Err(ControlError::NotFound(format!("group not found: {id}")));
         }
         let limit = limit.unwrap_or(50).clamp(1, 200);
-        let (entries, next) = self.store.list_redrive_audit(&gid, after, limit)?;
+        let (entries, next) = self
+            .store
+            .list_redrive_audit(&gid, after, limit, newest_first)?;
         Ok(super::dto::RedriveAuditView {
             group_id: id.to_string(),
             entries,
@@ -1138,6 +1196,7 @@ fn rows_left_for(
     }
 }
 
+#[cfg(test)]
 fn split_metric(head: &str) -> (String, Vec<(String, String)>) {
     let Some(brace) = head.find('{') else {
         return (head.to_string(), Vec::new());
@@ -1155,12 +1214,13 @@ fn split_metric(head: &str) -> (String, Vec<(String, String)>) {
     (name, labels)
 }
 
-fn connection_view(rec: &ConnectionRecord) -> ConnectionView {
+fn connection_view(rec: &ConnectionRecord, groups: Vec<String>) -> ConnectionView {
     ConnectionView {
         id: rec.id.clone(),
         kind: rec.kind.clone(),
         config_json: rec.config_json.clone(),
         secret_sealed: true,
+        groups,
     }
 }
 
@@ -1255,8 +1315,11 @@ fn group_view(
         reconcile: None,
         capabilities: None,
         waiting_for_consumer: false,
+        state: String::new(),
     };
     super::dto::apply_run_to_view(&mut view, &run);
+    view.state = super::operator_state(view.lifecycle, view.run_outcome, view.waiting_for_consumer)
+        .to_string();
     view.capabilities = Some(CapabilityView {
         best_effort: caps.best_effort,
         monotonic: caps.monotonic,

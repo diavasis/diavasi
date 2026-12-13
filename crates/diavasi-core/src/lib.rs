@@ -28,7 +28,8 @@ pub mod core;
 pub mod dataplane;
 pub mod observe;
 pub mod runtime;
-pub mod samples;
+pub use samples::{LastError, Rates, RowsLeftSample};
+pub(crate) mod samples;
 pub mod store;
 
 // The transport bake-off harness is an internal benchmark, not API.

@@ -41,6 +41,9 @@ pub struct ConnectionView {
     pub config_json: serde_json::Value,
     /// Always true: the secret is stored sealed.
     pub secret_sealed: bool,
+    /// Group ids that read this connection.
+    #[serde(default)]
+    pub groups: Vec<String>,
 }
 
 /// `POST /v1/groups`.
@@ -161,6 +164,9 @@ pub struct GroupView {
     /// read waits, so the group does not drain before a consumer can join.
     #[serde(default)]
     pub waiting_for_consumer: bool,
+    /// Badge sentence from [`operator_state`].
+    #[serde(default)]
+    pub state: String,
 }
 
 /// Resolved source capabilities for one group.
@@ -519,6 +525,9 @@ pub struct GroupSummaryRow {
     pub group_id: String,
     /// Adapter kind: `synthetic`, `postgres`, `s3`, `file`, and the others.
     pub kind: String,
+    /// Connection this group reads. Absent for a synthetic group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     /// Consumption mode, when the group has a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -555,7 +564,7 @@ pub struct GroupSummaryRow {
     pub state: String,
 }
 
-/// `GET /v1/groups/summary`.
+/// `GET /v1/summary/groups`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupSummaryView {
     /// Rows in this page, attention first, then name.
@@ -563,12 +572,11 @@ pub struct GroupSummaryView {
     /// Opaque group id to pass as `after`. Absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
-    /// Groups in this response whose lifecycle is running.
+    /// Matching groups whose lifecycle is running, counted before paging.
     pub running: u64,
     /// Groups matching the filter, before paging.
     pub total: u64,
-    /// Sum of delivered-per-second over the page's groups is not used.
-    /// This is the sum across every matching group, not just the page.
+    /// Sum of each matching group's 5-second delivered rate, before paging.
     pub delivered_per_sec: f64,
     /// Sum of ack rates across every matching group.
     pub acked_per_sec: f64,

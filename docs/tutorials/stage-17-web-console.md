@@ -4,32 +4,58 @@ The console is the same control plane you already call with `curl`. It does not 
 
 Related: [ADR 0017](../adr/0017-read-only-web-console.md), [HTTP API](../api.md).
 
-## Start the server you already use
-
-Stage 15's Postgres walkthrough and stage 16's object walkthrough both run `diavasi serve`. Add `--console` to that process. The flag is off unless you set it. The binary ships the console; a library build does not compile it unless the `console` feature is on.
+## Start the demo
 
 ```bash
-export DIAVASI_API_TOKEN=dev-token
-diavasi serve --store ./diavasi-data --console
+docker compose -f deploy/console/compose.yaml up --build
 ```
 
-Open `http://127.0.0.1:7700/console`. The shell has no group names. Paste the token into the form. The form does not POST. The page then loads the overview.
+Open `http://127.0.0.1:7700/console`. The shell has no group names. Paste `demo-token` (or `DIAVASI_API_TOKEN` if you set one). The form does not POST. The page then loads the overview. `docker compose -f deploy/console/compose.yaml down -v` drops the data so the next start seeds again.
+
+```mermaid
+flowchart LR
+  browser[Browser]
+  shell[GET /console]
+  fragments[GET /console/fragments]
+  api[GET /v1]
+  service[ControlService]
+  samples[samples]
+  store[store]
+  browser --> shell
+  browser --> fragments
+  fragments --> service
+  api --> service
+  service --> samples
+  service --> store
+```
 
 ## Find the group that needs attention
 
-The overview tiles are running groups, delivered and acked records per second, checkpoint lag, and the quarantine total. A quarantine total above zero is marked as danger.
+The overview tiles are running groups, delivered and acked records per second, checkpoint lag, and the quarantine total. A quarantine total above zero is marked as danger. The Source column is the connection id, with the adapter kind under it.
+
+![Console overview. Five of eight groups are running, checkpoint lag is 216, and three records are quarantined. docs-index has failed, invoices-export is waiting for a consumer, and readings is running on scylla-app.](../screenshots/diavasi-Screenshot-ui-overview.png)
 
 Open Groups and choose Needs attention. A group is in that list when its lifecycle or outcome is failed, it is waiting for a consumer, it has a quarantine row, or its last source error is less than ten minutes old. Attention is sorted first, then the name.
 
+![Groups page with Needs attention selected. docs-index is Failed with two quarantined records, invoices-export is waiting for a consumer, and orders-search has one quarantined record.](../screenshots/diavasi-Screenshot-ui-groups.png)
+
+## Sources
+
+Sources lists each connection: its id, its kind, whether the secret is sealed, and the groups that read it.
+
+![Sources page. mongo-app, pg-main, redis-bus, and scylla-app each show a sealed secret and the groups that read them.](../screenshots/diavasi-Screenshot-ui-sources.png)
+
 ## Progress and consumers
 
-Open the group. The summary tab is a fixed-width bar: committed, in flight, buffered, and, only when the run is sealed and the boundary is finite, the rows not yet fetched. That last number is published by the runtime on its own timer. A diagnostics poll does not ask the source.
+Open the group. The summary tab is a 20-cell bar. Six cells stay the not-fetched tail. The other fourteen scale committed, in flight, and buffered. The label is the rows-left estimate and its age, or "unknown" when there is no estimate. A diagnostics poll does not ask the source. Open the details under the bar for provenance, outcome, fingerprint, cursors, and totals. Pause, resume, and drain are printed as commands.
+
+![Group readings on the summary tab. The progress bar shows 2144 committed, 16 in flight, and 200 buffered, with the not-fetched tail marked unknown. Pause, resume, and drain are shown as CLI commands.](../screenshots/diavasi-Screenshot-ui-group-detail.png)
 
 The consumers tab lists who has joined, how many records they hold, and their ack rate over five seconds. Rates are process-local. A restart shows zero until two samples exist.
 
 ## A quarantined identity
 
-Open Quarantine. The count in the tab is the durable row count. Each row shows the identity in a monospace cell. Expand the row for the attempt history and the exact command:
+Open Quarantine. The count in the tab is the durable row count. Each row shows the identity, the reason, when it was quarantined, the last note, and the attempt history inside the details. The exact command is:
 
 ```text
 diavasi group redrive GROUP --identity '[...]'

@@ -2495,7 +2495,7 @@ fn v016_binary_migrates_and_fails_closed_on_schema_5() {
     let epoch = store.get_reconcile_epoch(&gid).unwrap().unwrap();
     assert_eq!(epoch.epoch_id, 3);
     assert!(epoch.started_ms.is_none());
-    let (history, _) = store.list_reconcile_history(&gid, None, 10).unwrap();
+    let (history, _) = store.list_reconcile_history(&gid, None, 10, false).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].epoch_id, 3);
     assert!(history[0].started_ms.is_none());
@@ -2515,7 +2515,7 @@ fn v016_binary_migrates_and_fails_closed_on_schema_5() {
     assert!(plain_store.get_reconcile_epoch(&gid).unwrap().is_none());
     assert!(
         plain_store
-            .list_reconcile_history(&gid, None, 10)
+            .list_reconcile_history(&gid, None, 10, false)
             .unwrap()
             .0
             .is_empty()
@@ -3055,30 +3055,33 @@ fn blank_epoch(id: u64) -> crate::core::ReconcileEpoch {
 
 #[test]
 fn epoch_history_is_capped_and_shares_the_epoch_transaction() {
-    use crate::store::arm_migration_crash;
+    use crate::store::arm_epoch_crash;
     let (_dir, store) = temp_store();
     let gid = GroupId::new("hist").unwrap();
     let mut epoch = blank_epoch(1);
     epoch.scanned = 7;
+    epoch.started_ms = Some(10);
     store.put_reconcile_epoch(&gid, &epoch).unwrap();
-    let first = store.list_reconcile_history(&gid, None, 50).unwrap().0;
+    let first = store
+        .list_reconcile_history(&gid, None, 50, false)
+        .unwrap()
+        .0;
     assert_eq!(first.len(), 1);
-    assert!(first[0].started_ms.is_some());
-    let started = first[0].started_ms;
+    assert_eq!(first[0].started_ms, Some(10));
     store.put_reconcile_epoch(&gid, &blank_epoch(1)).unwrap();
     let again = store.get_reconcile_epoch(&gid).unwrap().unwrap();
-    assert_eq!(again.started_ms, started);
-    assert_eq!(again.scanned, 7);
+    assert_eq!(again.started_ms, None);
+    assert_eq!(again.scanned, 0);
     assert_eq!(
         store
-            .list_reconcile_history(&gid, None, 50)
+            .list_reconcile_history(&gid, None, 50, false)
             .unwrap()
             .0
             .len(),
         1
     );
 
-    arm_migration_crash();
+    arm_epoch_crash();
     let crashed = store
         .put_reconcile_epoch(&gid, &blank_epoch(2))
         .unwrap_err();
@@ -3092,7 +3095,7 @@ fn epoch_history_is_capped_and_shares_the_epoch_transaction() {
     );
     assert_eq!(
         store
-            .list_reconcile_history(&gid, None, 50)
+            .list_reconcile_history(&gid, None, 50, false)
             .unwrap()
             .0
             .len(),
@@ -3102,7 +3105,9 @@ fn epoch_history_is_capped_and_shares_the_epoch_transaction() {
     for id in 2..=51 {
         store.put_reconcile_epoch(&gid, &blank_epoch(id)).unwrap();
     }
-    let (history, _) = store.list_reconcile_history(&gid, None, 100).unwrap();
+    let (history, _) = store
+        .list_reconcile_history(&gid, None, 100, false)
+        .unwrap();
     assert_eq!(history.len(), 50);
     assert_eq!(history[0].epoch_id, 2);
     assert_eq!(history.last().unwrap().epoch_id, 51);
@@ -3150,4 +3155,44 @@ fn quarantine_count_does_not_decode_and_pages_opaque_keys() {
         .unwrap();
     assert_eq!(store.count_quarantine(&gid).unwrap(), 3);
     assert!(store.list_quarantine_page(&gid, None, Some(10)).is_err());
+}
+
+#[test]
+fn a_quarantine_page_stops_after_the_limit_and_survives_a_deleted_cursor() {
+    use crate::core::{QuarantineEntry, QuarantineReason};
+    use crate::store::take_page_decodes;
+    let (_dir, store) = temp_store();
+    let gid = GroupId::new("page").unwrap();
+    DurableGroup::create(Arc::clone(&store), cfg("page", 1, 8, 1), "synthetic-u64").unwrap();
+    for n in 0..30u64 {
+        store
+            .put_quarantine(
+                &gid,
+                &QuarantineEntry {
+                    identity: OrderingValue::single_u64(n),
+                    reason: QuarantineReason::MaxAttempts,
+                    attempts: 1,
+                    quarantined_at_ms: n,
+                    note: None,
+                    history: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    let _ = take_page_decodes();
+    let (page, next) = store.list_quarantine_page(&gid, None, Some(10)).unwrap();
+    assert_eq!(page.len(), 10);
+    assert!(take_page_decodes() <= 11);
+    let cursor = next.expect("more rows");
+    store
+        .delete_quarantine(&gid, &page.last().unwrap().identity)
+        .unwrap();
+    let (rest, _) = store
+        .list_quarantine_page(&gid, Some(&cursor), Some(10))
+        .unwrap();
+    assert!(!rest.is_empty());
+    assert!(
+        rest.iter()
+            .all(|row| row.identity != page.last().unwrap().identity)
+    );
 }
