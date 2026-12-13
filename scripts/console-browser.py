@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -57,28 +58,26 @@ def main():
             prefix + "/execute/sync",
             {"script": script, "args": [TOKEN]},
         )
-        # Give htmx a moment, then read the overview.
-        call(
-            "POST",
-            prefix + "/execute/sync",
-            {
-                "script": "return new Promise(r => setTimeout(r, 800))",
-                "args": [],
-            },
-        )
-        errors = call(
-            "POST",
-            prefix + "/execute/sync",
-            {
-                "script": "return document.getElementById('console-errors').textContent",
-                "args": [],
-            },
-        )["value"]
-        text = call(
-            "POST",
-            prefix + "/execute/sync",
-            {"script": "return document.body.innerText", "args": []},
-        )["value"]
+        errors = ""
+        text = ""
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            errors = call(
+                "POST",
+                prefix + "/execute/sync",
+                {
+                    "script": "return document.getElementById('console-errors').textContent",
+                    "args": [],
+                },
+            )["value"]
+            text = call(
+                "POST",
+                prefix + "/execute/sync",
+                {"script": "return document.body.innerText", "args": []},
+            )["value"]
+            if errors.strip() or "orders" in text:
+                break
+            time.sleep(0.4)
         if errors.strip():
             print(errors, file=sys.stderr)
             return 1
