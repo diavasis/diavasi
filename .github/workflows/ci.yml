@@ -386,7 +386,7 @@ jobs:
           DIAVASI_BROWSER=firefox DIAVASI_SCREENSHOT=docs/screenshots/console-firefox.png python3 scripts/console-browser.py || { cat /tmp/geckodriver.log; exit 1; }
           kill "$driver_pid" || true
           wait "$driver_pid" || true
-          chromedriver --port 4444 > /tmp/chromedriver.log 2>&1 &
+          /usr/local/bin/chromedriver --port=4444 > /tmp/chromedriver.log 2>&1 &
           driver_pid=$!
           for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
           curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/chromedriver.log; exit 1; }
