@@ -101,7 +101,7 @@ for batch in consume(
 
 ### Installation
 
-Release `v0.16.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
+Release `v0.17.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
 
 Homebrew, from [diavasis/homebrew-tap](https://github.com/diavasis/homebrew-tap). The formula checksum is the release `SHA256SUMS` entry, filled in when the tag is published.
 
@@ -112,17 +112,17 @@ brew install diavasis/tap/diavasi
 mise. [packaging/mise/README.md](packaging/mise/README.md) shows a short name in `.tool-versions`.
 
 ```bash
-mise use -g github:diavasis/diavasi@0.16.0
+mise use -g github:diavasis/diavasi@0.17.0
 ```
 
 asdf, from [diavasis/asdf-diavasi](https://github.com/diavasis/asdf-diavasi).
 
 ```bash
 asdf plugin add diavasi https://github.com/diavasis/asdf-diavasi.git
-asdf install diavasi 0.16.0
+asdf install diavasi 0.17.0
 ```
 
-The install script takes the latest tag, or `DIAVASI_VERSION=v0.16.0` for this release. It puts the binary in `~/.local/bin`.
+The install script takes the latest tag, or `DIAVASI_VERSION=v0.17.0` for this release. It puts the binary in `~/.local/bin`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/diavasis/diavasi/main/scripts/install.sh | sh
@@ -133,7 +133,7 @@ The published image is the same linux binary. It listens on 7700 and 7710 and ex
 ```bash
 docker run --rm -p 7700:7700 -p 7710:7710 \
   -e DIAVASI_API_TOKEN=secret \
-  ghcr.io/diavasis/diavasi:0.16.0
+  ghcr.io/diavasis/diavasi:0.17.0
 ```
 
 From crates.io, after this version is published:
@@ -231,6 +231,7 @@ diavasi serve \
 | `--tls-san` | | Extra DNS name or IP for the generated data-plane certificate, besides `localhost` and `127.0.0.1`. Repeatable. |
 | `--http-tls-cert`, `--http-tls-key` | | Control-plane certificate and key. Both or neither. When set, the control plane serves HTTPS. |
 | `--checkpoint-interval-ms` | `DIAVASI_CHECKPOINT_INTERVAL_MS` | 0 writes each ack's checkpoint before answering it. A larger value writes at most once per interval; a crash can replay up to one interval of acked records. |
+| `--console` | `DIAVASI_CONSOLE` | Serve the read-only web console on the control-plane listener. Off unless set. Fragments use the same bearer token as `/v1`. |
 
 `GET /health` and `GET /ready` need no token. Every `/v1` route and `GET /metrics` require `Authorization: Bearer <token>`. Every route, body, and status code is in [docs/api.md](docs/api.md). Limits, security, restarts, and what to do when a group stops are in [docs/operations.md](docs/operations.md).
 
@@ -557,7 +558,7 @@ Stage tutorials and reviews live under [docs/](docs/).
 | Release/Stage | Focus | Status |
 | --- | --- | --- |
 | v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Shipped |
-| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Prepared |
+| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Shipped |
 | v0.18.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases. Console shows adapter capabilities | Planned |
 | v0.19.0 | Partitioned consumption: parallel readers over key ranges and manifest ranges. Console shows the partition plan, progress per partition, and skew | Planned |
 | v0.20.0 | Analytical snapshots: Iceberg file references, sealed DuckDB, and warehouse snapshot reads through ODBC. Console shows snapshot boundaries and lineage | Planned |

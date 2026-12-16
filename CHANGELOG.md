@@ -2,9 +2,9 @@
 
 ## 0.17.0 — Read-only web console
 
-Prepared. Not tagged.
+Tagged as v0.17.0.
 
-- `diavasi serve --console` serves an HTML console on the control-plane listener. The `console` feature is on by default in the `diavasi` binary and off by default in the library. The flag is off unless set. A binary built without the feature exits naming the feature. See [ADR 0017](docs/adr/0017-read-only-web-console.md).
+- `diavasi serve --console` serves an HTML console on the control-plane listener. The `console` feature is on by default in the `diavasi` binary and off by default in the library. The flag is off unless set. A binary built without the feature exits naming the feature. See [ADR 0017](docs/adr/0017-read-only-web-console.md). The pages are overview, groups, sources, and a group detail with progress, consumers, quarantine, reconcile history, and the redrive audit. Pause, resume, drain, and redrive stay CLI commands printed on the page. The console follows the system light or dark preference, and a header button switches it for the tab.
 - The console is GET only. The shell is public and holds no group names. Fragments use the same bearer token as `/v1`. The token stays in page memory.
 - `GET /v1/summary/groups` pages operator rows. It moved from `GET /v1/groups/summary` so a group id of `summary` stays a normal group. `GET /v1/groups` stays a JSON array. Each summary row includes `state`, the same badge the console and the TUI show. Consumer ids stay a string list, with a `details` array added. Diagnostics add rates, a redacted last error, and `rows_left` for a sealed finite run. `GET /v1/status` adds `uptime_secs` and `store_bytes`. Connection GET includes `groups`, the ids that read that connection.
 - Quarantine accepts `after` and `limit`. Omitting `limit` still returns the full list and is deprecated. `GET /v1/groups/{id}/reconcile/history` and `GET /v1/groups/{id}/redrive` and `GET /v1/groups/{id}/metrics` are new. History and redrive are newest first unless `order=asc`. `diavasi group quarantine` pages 50 rows by default. `--limit 200` raises the page, and `next=` continues it.
@@ -14,6 +14,10 @@ Prepared. Not tagged.
 - `rows_left` for Postgres is refreshed by the runtime, default 30 seconds and never below 10, with a 5 second statement timeout. A timeout keeps the previous value.
 - Schema is 5. A store from tagged 0.16.0 gains `started_ms`, `finished_ms`, and `scanned` on the current epoch and a `reconcile_epoch_history` table capped at 50. Migrated epochs have no times. A crash before the version write leaves schema 4. There is no downgrade. v0.16.0 refuses schema 5.
 - `scripts/check.sh` requires 90% workspace line coverage. Benches, the demo consumer, and files named `tests.rs` are excluded, so a local cargo-llvm-cov 0.6 report matches CI. `diavasi-adapter-object` stays at 80%.
+
+### Upgrade and rollback
+
+Schema is 5. Opening a store from tag `v0.16.0` (schema 4) adds the epoch timing fields and creates `reconcile_epoch_history`. Copy the store with `diavasi store backup <path>` before the first open. A crash before the version write leaves schema 4. To roll back, stop the server and start the 0.16 binary on that copy. v0.16.0 refuses schema 5.
 
 ## 0.16.0 — Object and file references
 
