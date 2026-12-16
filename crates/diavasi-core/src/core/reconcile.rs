@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ordering::{LogicalCursor, OrderingValue};
+use super::ordering::{LogicalCursor, OrderingAtom, OrderingValue};
 
 /// One prepared reconcile page: the window to scan and the bands to recount.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +268,52 @@ pub struct ReconcileEpoch {
     /// atom and leaves rows above it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_frontier: Option<super::ordering::OrderingValue>,
+    /// Unix milliseconds when this epoch id was first written. Absent on rows
+    /// migrated from schema 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// Unix milliseconds when `completed` first became true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    /// Records the epoch's scans returned. Not a source `COUNT`.
+    #[serde(default)]
+    pub scanned: u64,
+}
+
+/// One finished or in-progress epoch, kept for the console history.
+///
+/// At most 50 of these are stored per group. Times are absent when the row
+/// was seeded from a schema 4 epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReconcileEpochSummary {
+    /// Epoch id.
+    pub epoch_id: u64,
+    /// When the epoch was first written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// When the epoch completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    /// `active`, `completed`, or `quota_exhausted`.
+    pub state: String,
+    /// Records returned by scans in this epoch.
+    #[serde(default)]
+    pub scanned: u64,
+    /// Identities rediscovered.
+    #[serde(default)]
+    pub rediscovered: u64,
+    /// Ledger identities a page walked past.
+    #[serde(default)]
+    pub source_missing: u64,
+    /// Late rows beyond the window.
+    #[serde(default)]
+    pub late_beyond_window: u64,
+    /// Ledger size at the time of the write.
+    #[serde(default)]
+    pub ledger_rows: u64,
+    /// `finished_ms - started_ms` when both are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// A fixed key range counted once when it left the window, then recounted.
@@ -495,6 +541,38 @@ pub fn parse_identity_row_key(key: &str) -> Option<OrderingValue> {
 /// Decode a ledger key. Returns `None` when `key` is not an ordering value.
 pub fn parse_identity_key(key: &str) -> Option<OrderingValue> {
     serde_json::from_str(key).ok()
+}
+
+/// `sealed_max_key` as stored on a run boundary.
+///
+/// A JSON number becomes one `I64` atom when it fits, otherwise one `U64`.
+/// An `OrderingValue` array is stored in canonical JSON. A string is accepted
+/// only when it is already that JSON.
+pub fn canonical_boundary_key(value: &serde_json::Value) -> Option<String> {
+    let parsed = match value {
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(n) => OrderingValue::new(vec![OrderingAtom::I64(n)]).ok()?,
+            None => OrderingValue::single_u64(number.as_u64()?),
+        },
+        serde_json::Value::Array(_) => serde_json::from_value(value.clone()).ok()?,
+        serde_json::Value::String(text) => parse_boundary_key(text)?,
+        _ => return None,
+    };
+    serde_json::to_string(&parsed).ok()
+}
+
+/// Parse a stored boundary: `OrderingValue` JSON, or a bare integer such as `"42"`.
+pub fn parse_boundary_key(raw: &str) -> Option<OrderingValue> {
+    if let Some(value) = parse_identity_key(raw) {
+        return Some(value);
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return OrderingValue::new(vec![OrderingAtom::I64(n)]).ok();
+    }
+    if let Ok(n) = raw.parse::<u64>() {
+        return Some(OrderingValue::single_u64(n));
+    }
+    None
 }
 
 /// Base retry delay in milliseconds, before the engine adds jitter.

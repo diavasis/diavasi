@@ -427,6 +427,12 @@ pub trait RecordSource: Send {
         })
     }
 
+    /// Whether [`Self::count_bands`] can answer a non-empty band list.
+    /// The runtime does not ask a source that returns false.
+    fn supports_count_bands(&self) -> bool {
+        false
+    }
+
     /// Count rows in each half-open band. Empty input returns an empty vec.
     fn count_bands<'a>(
         &'a mut self,
@@ -445,6 +451,10 @@ pub trait RecordSource: Send {
 }
 
 impl RecordSource for SyntheticSource {
+    fn supports_count_bands(&self) -> bool {
+        true
+    }
+
     fn fetch_after<'a>(
         &'a mut self,
         cursor: &'a LogicalCursor,
@@ -630,5 +640,68 @@ mod tests {
         );
         assert!(page2.window_complete);
         assert!(page2.continuation.is_none());
+    }
+
+    struct Bare;
+
+    impl RecordSource for Bare {
+        fn fetch_after<'a>(
+            &'a mut self,
+            _cursor: &'a LogicalCursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<Record>, SourceError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn default_reconcile_methods_are_unsupported_and_synthetic_counts() {
+        let mut bare = Bare;
+        let err = block_on(RecordSource::reconcile_scan(
+            &mut bare, &None, &None, &None, 1,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("reconcile_scan"), "{err}");
+        let err = block_on(RecordSource::fetch_exact(&mut bare, &[])).unwrap_err();
+        assert!(err.to_string().contains("fetch_exact"), "{err}");
+        assert!(
+            block_on(RecordSource::count_bands(&mut bare, &[]))
+                .unwrap()
+                .is_empty()
+        );
+        let err = block_on(RecordSource::count_bands(
+            &mut bare,
+            &[(OrderingValue::single_u64(1), OrderingValue::single_u64(2))],
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("count_bands"), "{err}");
+
+        let mut src = SyntheticSource::new(10, 1);
+        let odd = OrderingValue::new(vec![crate::core::OrderingAtom::I64(1)]).unwrap();
+        let counts = block_on(RecordSource::count_bands(
+            &mut src,
+            &[
+                (OrderingValue::single_u64(2), OrderingValue::single_u64(5)),
+                (odd.clone(), OrderingValue::single_u64(3)),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(counts, vec![3, 2]);
+        assert!(
+            block_on(RecordSource::count_bands(&mut src, &[]))
+                .unwrap()
+                .is_empty()
+        );
+        let page = block_on(RecordSource::fetch_exact(
+            &mut src,
+            &[
+                OrderingValue::single_u64(2),
+                OrderingValue::single_u64(99),
+                odd,
+            ],
+        ))
+        .unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].ordering, OrderingValue::single_u64(2));
     }
 }

@@ -27,6 +27,8 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: test
         run: cargo test --all --all-features
+      - name: console feature stays off the library default
+        run: cargo test -p diavasi-core --lib console_is_absent_without_the_feature
       - name: docs
         run: cargo doc --no-deps --all-features --workspace --exclude diavasi --exclude diavasi-bench
         env:
@@ -152,6 +154,8 @@ jobs:
           ./scripts/stage-15-tutorial.sh
       - name: stage 16 tutorial
         run: ./scripts/stage-16-tutorial.sh
+      - name: stage 17 tutorial
+        run: ./scripts/stage-17-tutorial.sh
 
   coverage:
     runs-on: ubuntu-latest
@@ -248,16 +252,18 @@ jobs:
         # Match local check.sh: instrument the workspace, drop the e2e/transport
         # /object bench harnesses from the report, and exercise adapters against
         # Compose DBs. object_bench is 0% when unused and pulls TOTAL down.
+        # demo_consumer has no tests and is left out for the same reason.
+        # tests.rs is excluded explicitly so cargo-llvm-cov 0.6 matches 0.9.
         run: >
           cargo llvm-cov --workspace --all-features
           --exclude-from-report diavasi-bench
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench'
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$'
           --lcov --output-path lcov.info
       - name: Coverage summary
         run: >
           cargo llvm-cov report --summary-only
-          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench'
-          --fail-under-lines 80
+          --ignore-filename-regex 'transport_bench|bench_protocol|e2e_bench|object_bench|demo_consumer|(^|/)tests\.rs$'
+          --fail-under-lines 90
       - name: Upload lcov artifact
         uses: actions/upload-artifact@v4
         with:
@@ -316,3 +322,109 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgrpc-dev pkg-config
       - name: SDK compatibility suite
         run: DIAVASI_SDK_REQUIRE=1 ./clients/scripts/compat.sh
+
+  console-css:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: console.css matches the Tailwind source
+        run: ./scripts/check-console-css.sh
+
+  console-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: firefox, chrome, and their drivers
+        run: |
+          set -euo pipefail
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg | sudo tee /etc/apt/keyrings/packages.mozilla.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" | sudo tee /etc/apt/sources.list.d/mozilla.list >/dev/null
+          printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' | sudo tee /etc/apt/preferences.d/mozilla >/dev/null
+          sudo snap remove firefox || true
+          sudo apt-get update
+          sudo apt-get install -y firefox
+          curl -fsSL -o /tmp/gecko.tar.gz https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz
+          sudo tar -C /usr/local/bin -xzf /tmp/gecko.tar.gz
+          if ! command -v google-chrome >/dev/null; then
+            curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y /tmp/chrome.deb
+          fi
+          chrome_ver="$(google-chrome --version | awk '{print $3}')"
+          milestone="${chrome_ver%%.*}"
+          driver_ver="$(curl -fsSL "https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_${milestone}")"
+          curl -fsSL -o /tmp/chromedriver.zip "https://storage.googleapis.com/chrome-for-testing-public/${driver_ver}/linux64/chromedriver-linux64.zip"
+          sudo unzip -o /tmp/chromedriver.zip -d /usr/local/bin
+          sudo mv /usr/local/bin/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
+          firefox --version
+          geckodriver --version
+          google-chrome --version
+          chromedriver --version
+      - name: build and open the console
+        run: |
+          cargo build -p diavasi --bin diavasi
+          mkdir -p /tmp/console-browser
+          DIAVASI_API_TOKEN=demo-token ./target/debug/diavasi serve \
+            --store /tmp/console-browser/meta --bind 127.0.0.1:7799 \
+            --data-bind 127.0.0.1:7798 --console > /tmp/console-serve.log 2>&1 &
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:7799/console && break; sleep 1; done
+          curl -fsS -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
+            -d '{"group_id":"orders","total_records":20,"payload_size":8,"max_buffer_records":64,"max_buffer_bytes":1048576,"batch_max_records":4,"batch_timeout_ms":30000,"ordering_contract":"synthetic-u64"}' \
+            http://127.0.0.1:7799/v1/groups
+          MOZ_HEADLESS=1 geckodriver --allow-system-access --port 4444 > /tmp/geckodriver.log 2>&1 &
+          driver_pid=$!
+          for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
+          curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/geckodriver.log; exit 1; }
+          DIAVASI_BROWSER=firefox DIAVASI_SCREENSHOT=docs/screenshots/console-firefox.png python3 scripts/console-browser.py || { cat /tmp/geckodriver.log; exit 1; }
+          kill "$driver_pid" || true
+          wait "$driver_pid" || true
+          /usr/local/bin/chromedriver --port=4444 > /tmp/chromedriver.log 2>&1 &
+          driver_pid=$!
+          for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
+          curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/chromedriver.log; exit 1; }
+          DIAVASI_BROWSER=chrome DIAVASI_SCREENSHOT=docs/screenshots/console-chrome.png python3 scripts/console-browser.py || { cat /tmp/chromedriver.log; exit 1; }
+          kill "$driver_pid" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: console-screenshots
+          path: docs/screenshots/console-*.png
+
+  console-browser-safari:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: build and open the console in Safari
+        run: |
+          cargo build -p diavasi --bin diavasi
+          mkdir -p /tmp/console-browser
+          DIAVASI_API_TOKEN=demo-token ./target/debug/diavasi serve \
+            --store /tmp/console-browser/meta --bind 127.0.0.1:7799 \
+            --data-bind 127.0.0.1:7798 --console > /tmp/console-serve.log 2>&1 &
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:7799/console && break; sleep 1; done
+          curl -fsS -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
+            -d '{"group_id":"orders","total_records":20,"payload_size":8,"max_buffer_records":64,"max_buffer_bytes":1048576,"batch_max_records":4,"batch_timeout_ms":30000,"ordering_contract":"synthetic-u64"}' \
+            http://127.0.0.1:7799/v1/groups
+          sudo safaridriver --enable
+          safaridriver --port 4444 > /tmp/safaridriver.log 2>&1 &
+          for _ in $(seq 1 20); do curl -fsS http://127.0.0.1:4444/status >/dev/null && break; sleep 0.5; done
+          curl -fsS http://127.0.0.1:4444/status >/dev/null || { cat /tmp/safaridriver.log; exit 1; }
+          DIAVASI_BROWSER=safari DIAVASI_SCREENSHOT=docs/screenshots/console-safari.png python3 scripts/console-browser.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: console-safari-screenshot
+          path: docs/screenshots/console-safari.png

@@ -5,6 +5,8 @@ use std::sync::Arc;
 thread_local! {
     static CRASH_BEFORE_SCHEMA_VERSION: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static CRASH_EPOCH_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGE_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The next schema migration in this thread opens the v3 tables, then returns
@@ -20,6 +22,28 @@ fn take_migration_crash() -> bool {
     CRASH_BEFORE_SCHEMA_VERSION.with(|flag| flag.replace(false))
 }
 
+/// The next `put_reconcile_epoch` in this thread returns before commit.
+#[cfg(test)]
+pub(crate) fn arm_epoch_crash() {
+    CRASH_EPOCH_WRITE.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_epoch_crash() -> bool {
+    CRASH_EPOCH_WRITE.with(|flag| flag.replace(false))
+}
+
+/// How many values the last page read decoded. Tests reset this by calling it.
+#[cfg(test)]
+pub(crate) fn take_page_decodes() -> u64 {
+    PAGE_DECODES.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn note_page_decode() {
+    PAGE_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 use ::redb::{Database, ReadableTable};
 
 use crate::core::{GroupId, LogicalCursor};
@@ -29,13 +53,14 @@ use crate::store::types::{CheckpointRecord, ConnectionRecord, GroupRecord};
 
 use crate::core::{
     IdentityLedgerEntry, IdentityLedgerState, OrderingValue, QuarantineEntry, QuarantineReason,
-    ReconcileEpoch, RedriveAuditEntry, RedrivePending, identity_row_key, parse_identity_key,
+    ReconcileEpoch, ReconcileEpochSummary, RedriveAuditEntry, RedrivePending, identity_row_key,
+    parse_identity_key,
 };
 
 use super::keys::{
     CHECKPOINTS, CONNECTIONS, GROUPS, IDENTITY_LEDGER, LEASE_EPOCH, META, QUARANTINE,
-    RECONCILE_EPOCHS, REDRIVE_AUDIT, REDRIVE_PENDING, SCHEMA_VERSION, SCHEMA_VERSION_KEY,
-    composite_key,
+    RECONCILE_EPOCH_HISTORY, RECONCILE_EPOCHS, REDRIVE_AUDIT, REDRIVE_PENDING, SCHEMA_VERSION,
+    SCHEMA_VERSION_KEY, composite_key,
 };
 
 /// What [`RedbStore::backup_to`] copied.
@@ -51,13 +76,17 @@ pub struct BackupSummary {
 #[derive(Clone)]
 pub struct RedbStore {
     db: Arc<Database>,
+    path: std::path::PathBuf,
 }
 
 impl RedbStore {
     /// Create a store file at `path`. Fails when it cannot be created.
     pub fn create(path: impl AsRef<Path>) -> StoreResult<Self> {
         let db = Database::create(path.as_ref())?;
-        let store = Self { db: Arc::new(db) };
+        let store = Self {
+            db: Arc::new(db),
+            path: path.as_ref().to_path_buf(),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -65,9 +94,19 @@ impl RedbStore {
     /// Open an existing store file. Fails on a schema version this build does not support.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let db = Database::open(path.as_ref())?;
-        let store = Self { db: Arc::new(db) };
+        let store = Self {
+            db: Arc::new(db),
+            path: path.as_ref().to_path_buf(),
+        };
         store.check_or_init_schema()?;
         Ok(store)
+    }
+
+    /// Bytes in the store file. Zero when the file cannot be stated.
+    pub fn file_bytes(&self) -> u64 {
+        std::fs::metadata(&self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
     }
 
     fn init_schema(&self) -> StoreResult<()> {
@@ -80,6 +119,7 @@ impl RedbStore {
             let _ = txn.open_table(CHECKPOINTS)?;
             let _ = txn.open_table(IDENTITY_LEDGER)?;
             let _ = txn.open_table(RECONCILE_EPOCHS)?;
+            let _ = txn.open_table(RECONCILE_EPOCH_HISTORY)?;
             let _ = txn.open_table(QUARANTINE)?;
             let _ = txn.open_table(REDRIVE_AUDIT)?;
             let _ = txn.open_table(REDRIVE_PENDING)?;
@@ -197,6 +237,7 @@ impl RedbStore {
                 // Continue into the current tables in the same transaction.
                 let _ = txn.open_table(IDENTITY_LEDGER)?;
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
+                let _ = txn.open_table(RECONCILE_EPOCH_HISTORY)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let _ = txn.open_table(REDRIVE_PENDING)?;
@@ -215,6 +256,7 @@ impl RedbStore {
             {
                 let _ = txn.open_table(IDENTITY_LEDGER)?;
                 let _ = txn.open_table(RECONCILE_EPOCHS)?;
+                let _ = txn.open_table(RECONCILE_EPOCH_HISTORY)?;
                 let _ = txn.open_table(QUARANTINE)?;
                 let _ = txn.open_table(REDRIVE_AUDIT)?;
                 let _ = txn.open_table(REDRIVE_PENDING)?;
@@ -226,12 +268,15 @@ impl RedbStore {
             txn.commit()?;
             return Ok(());
         }
-        // v3 -> v4: tagged v0.15.0 stored identity_json and window_*_json.
+        // v3 -> v4 row shape, then schema 5 history, in migrate_v3_to_v4.
         // The unreleased fixes branch stored OrderingValue at schema 3, keyed
         // by JSON text that does not sort like the value. Both become the
         // schema 4 row shape, keyed by identity_row_key, in one transaction.
         if from == 3 {
             return self.migrate_v3_to_v4();
+        }
+        if from == 4 {
+            return self.migrate_v4_to_v5();
         }
         Err(StoreError::SchemaVersion {
             found: from,
@@ -248,6 +293,21 @@ impl RedbStore {
             rewrite_pending(&txn)?;
             rewrite_audit(&txn)?;
             let _ = txn.open_table(LEASE_EPOCH)?;
+            seed_epoch_history(&txn)?;
+            Self::abort_migration_before_version_write()?;
+            let mut meta = txn.open_table(META)?;
+            meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Schema 4 (tag v0.16.0) to schema 5: epoch timing fields decode with
+    /// defaults, and the current epoch is copied into history with times absent.
+    fn migrate_v4_to_v5(&self) -> StoreResult<()> {
+        let txn = self.db.begin_write()?;
+        {
+            seed_epoch_history(&txn)?;
             Self::abort_migration_before_version_write()?;
             let mut meta = txn.open_table(META)?;
             meta.insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
@@ -315,12 +375,100 @@ impl RedbStore {
         Ok(summary)
     }
 
+    fn page_table<T: serde::de::DeserializeOwned>(
+        &self,
+        def: ::redb::TableDefinition<'_, &str, &[u8]>,
+        group_id: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+        newest_first: bool,
+    ) -> StoreResult<(Vec<T>, Option<String>)> {
+        use std::ops::Bound;
+        let prefix_start = format!("{group_id}\0");
+        let prefix_end = format!("{group_id}\u{1}");
+        let after_key = after.map(|cursor| format!("{group_id}\0{cursor}"));
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(def) {
+            Ok(table) => table,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), None)),
+            Err(err) => return Err(err.into()),
+        };
+        let lower = if newest_first {
+            Bound::Included(prefix_start.as_str())
+        } else if let Some(key) = after_key.as_deref() {
+            Bound::Excluded(key)
+        } else {
+            Bound::Included(prefix_start.as_str())
+        };
+        let upper = if newest_first {
+            if let Some(key) = after_key.as_deref() {
+                Bound::Excluded(key)
+            } else {
+                Bound::Excluded(prefix_end.as_str())
+            }
+        } else {
+            Bound::Excluded(prefix_end.as_str())
+        };
+        let range = table.range::<&str>((lower, upper))?;
+        let mut chosen: Vec<(String, T)> = Vec::new();
+        let decode_row = |key: &str, value: &[u8]| -> StoreResult<(String, T)> {
+            let cursor = key
+                .split_once('\0')
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or_else(|| key.to_string());
+            #[cfg(test)]
+            note_page_decode();
+            Ok((cursor, Self::decode(value)?))
+        };
+        if newest_first {
+            for item in range.rev() {
+                let (key, value) = item?;
+                chosen.push(decode_row(key.value(), value.value())?);
+                if limit.is_some_and(|limit| chosen.len() > limit) {
+                    break;
+                }
+            }
+        } else {
+            for item in range {
+                let (key, value) = item?;
+                chosen.push(decode_row(key.value(), value.value())?);
+                if limit.is_some_and(|limit| chosen.len() > limit) {
+                    break;
+                }
+            }
+        }
+        let Some(limit) = limit else {
+            return Ok((chosen.into_iter().map(|(_, row)| row).collect(), None));
+        };
+        let more = chosen.len() > limit;
+        chosen.truncate(limit);
+        let next = if more {
+            chosen.last().map(|(cursor, _)| cursor.clone())
+        } else {
+            None
+        };
+        Ok((chosen.into_iter().map(|(_, row)| row).collect(), next))
+    }
+
     fn encode<T: serde::Serialize>(value: &T) -> StoreResult<Vec<u8>> {
         Ok(serde_json::to_vec(value)?)
     }
 
     fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> StoreResult<T> {
         Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// Insert one quarantine value without encoding it. Tests use this to show
+    /// that counting does not decode the value.
+    #[cfg(test)]
+    pub(crate) fn insert_quarantine_raw(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(QUARANTINE)?;
+            table.insert(key, bytes)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 }
 
@@ -575,11 +723,23 @@ impl StateStore for RedbStore {
     }
 
     fn put_reconcile_epoch(&self, group_id: &GroupId, epoch: &ReconcileEpoch) -> StoreResult<()> {
-        let bytes = Self::encode(epoch)?;
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(RECONCILE_EPOCHS)?;
+            let bytes = Self::encode(epoch)?;
             table.insert(group_id.as_str(), bytes.as_slice())?;
+            drop(table);
+            let mut history = txn.open_table(RECONCILE_EPOCH_HISTORY)?;
+            let summary = epoch_summary(epoch);
+            let key = history_key(group_id.as_str(), epoch.epoch_id);
+            history.insert(key.as_str(), Self::encode(&summary)?.as_slice())?;
+            trim_epoch_history(&mut history, group_id.as_str())?;
+        }
+        #[cfg(test)]
+        if take_epoch_crash() {
+            return Err(StoreError::SimulatedCrash(
+                crate::store::CrashPoint::EpochWrite,
+            ));
         }
         txn.commit()?;
         Ok(())
@@ -637,6 +797,64 @@ impl StateStore for RedbStore {
         }
         out.sort_by(|a: &QuarantineEntry, b: &QuarantineEntry| a.identity.cmp(&b.identity));
         Ok(out)
+    }
+
+    fn count_quarantine(&self, group_id: &GroupId) -> StoreResult<u64> {
+        let prefix = format!("{}\0", group_id.as_str());
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(QUARANTINE) {
+            Ok(t) => t,
+            Err(::redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let (start, end) = prefix_bounds(&prefix);
+        let mut n = 0u64;
+        for item in table.range(start.as_str()..end.as_str())? {
+            let _ = item?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    fn list_quarantine_page(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> StoreResult<(Vec<QuarantineEntry>, Option<String>)> {
+        self.page_table(QUARANTINE, group_id.as_str(), after, limit, false)
+    }
+
+    fn list_reconcile_history(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+        newest_first: bool,
+    ) -> StoreResult<(Vec<ReconcileEpochSummary>, Option<String>)> {
+        self.page_table(
+            RECONCILE_EPOCH_HISTORY,
+            group_id.as_str(),
+            after,
+            Some(limit.max(1)),
+            newest_first,
+        )
+    }
+
+    fn list_redrive_audit(
+        &self,
+        group_id: &GroupId,
+        after: Option<&str>,
+        limit: usize,
+        newest_first: bool,
+    ) -> StoreResult<(Vec<RedriveAuditEntry>, Option<String>)> {
+        self.page_table(
+            REDRIVE_AUDIT,
+            group_id.as_str(),
+            after,
+            Some(limit.max(1)),
+            newest_first,
+        )
     }
 
     fn list_identity_ledger_span(
@@ -885,6 +1103,72 @@ impl StateStore for RedbStore {
         txn.commit()?;
         Ok(())
     }
+}
+
+const EPOCH_HISTORY_KEEP: usize = 50;
+
+fn history_key(group: &str, epoch_id: u64) -> String {
+    format!("{group}\0{epoch_id:020}")
+}
+
+fn epoch_summary(epoch: &ReconcileEpoch) -> ReconcileEpochSummary {
+    let state = if epoch.quota_exhausted {
+        "quota_exhausted"
+    } else if epoch.completed {
+        "completed"
+    } else {
+        "active"
+    };
+    let duration_ms = match (epoch.started_ms, epoch.finished_ms) {
+        (Some(start), Some(end)) if end >= start => Some(end - start),
+        _ => None,
+    };
+    ReconcileEpochSummary {
+        epoch_id: epoch.epoch_id,
+        started_ms: epoch.started_ms,
+        finished_ms: epoch.finished_ms,
+        state: state.to_string(),
+        scanned: epoch.scanned,
+        rediscovered: epoch.rediscovered,
+        source_missing: epoch.source_missing,
+        late_beyond_window: epoch.late_beyond_window,
+        ledger_rows: epoch.ledger_rows,
+        duration_ms,
+    }
+}
+
+fn trim_epoch_history(table: &mut ::redb::Table<'_, &str, &[u8]>, group: &str) -> StoreResult<()> {
+    let (start, end) = prefix_bounds(&format!("{group}\0"));
+    let mut keys = Vec::new();
+    for item in table.range(start.as_str()..end.as_str())? {
+        let (key, _) = item?;
+        keys.push(key.value().to_string());
+    }
+    let extra = keys.len().saturating_sub(EPOCH_HISTORY_KEEP);
+    for key in keys.into_iter().take(extra) {
+        table.remove(key.as_str())?;
+    }
+    Ok(())
+}
+
+fn seed_epoch_history(txn: &::redb::WriteTransaction) -> StoreResult<()> {
+    let epochs = txn.open_table(RECONCILE_EPOCHS)?;
+    let mut history = txn.open_table(RECONCILE_EPOCH_HISTORY)?;
+    let mut rows = Vec::new();
+    for item in epochs.iter()? {
+        let (key, value) = item?;
+        rows.push((key.value().to_string(), value.value().to_vec()));
+    }
+    for (group, bytes) in rows {
+        let epoch: ReconcileEpoch = serde_json::from_slice(&bytes)?;
+        let key = history_key(&group, epoch.epoch_id);
+        if history.get(key.as_str())?.is_some() {
+            continue;
+        }
+        let summary = epoch_summary(&epoch);
+        history.insert(key.as_str(), serde_json::to_vec(&summary)?.as_slice())?;
+    }
+    Ok(())
 }
 
 /// Inclusive start and exclusive end for keys `{group}\0...`.

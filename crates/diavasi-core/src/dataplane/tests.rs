@@ -361,7 +361,12 @@ async fn grpc_nack_redelivers_then_poison_is_listed() {
 
     let mut rows = Vec::new();
     for _ in 0..50 {
-        rows = plane.svc.list_quarantine("g1").await.unwrap().entries;
+        rows = plane
+            .svc
+            .list_quarantine("g1", None, None)
+            .await
+            .unwrap()
+            .entries;
         if !rows.is_empty() {
             break;
         }

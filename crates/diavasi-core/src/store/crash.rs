@@ -26,6 +26,8 @@ pub enum CrashPoint {
     /// After reconcile ledger rows are durable and before they enter the buffer.
     /// A restart replays `Scheduled` identities.
     AfterLedgerSchedule,
+    /// Before a reconcile epoch write commits. A restart keeps the previous epoch.
+    EpochWrite,
 }
 
 impl fmt::Display for CrashPoint {

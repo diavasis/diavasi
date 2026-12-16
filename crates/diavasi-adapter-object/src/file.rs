@@ -1261,4 +1261,104 @@ mod tests {
         again.extend(tail.iter().map(|record| decode_key(&record.payload)));
         assert_eq!(again, keys);
     }
+
+    /// P0-3: manifest discovery returns the envelope and does not open the
+    /// object. A FIFO would block a body read.
+    #[tokio::test]
+    async fn manifest_discovery_does_not_read_the_object_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blob");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let body = b"{\"schema\":\"diavasi.manifest.v1\",\"namespace\":\"docs\",\"manifest_id\":\"m\",\"sealed\":true,\"entries\":[{\"identity\":\"blob\",\"key\":\"blob\",\"version\":\"1\"}]}";
+        std::fs::write(dir.path().join("MANIFEST.json"), body).unwrap();
+        let sha = crate::manifest::sha256_hex(body);
+        let spec = FileSpec::parse(&serde_json::json!({
+            "root_id": "docs",
+            "mode": "manifest",
+            "manifest": {"path": "MANIFEST.json", "sha256": sha}
+        }))
+        .unwrap();
+        let mut source = FileSource::open_root(
+            spec,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            source.fetch_after(&None, 10),
+        )
+        .await
+        .expect("reading the object body would block on the fifo")
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(decode_key(&page[0].payload), "blob");
+        assert!(page[0].payload.len() < 2048);
+    }
+
+    #[tokio::test]
+    async fn rewalk_reconcile_scans_the_root_and_rejects_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        std::fs::write(dir.path().join("b"), b"b").unwrap();
+        let mut walk = source(dir.path(), "walk", None);
+        let err = RecordSource::reconcile_scan(&mut walk, &None, &None, &None, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rewalk"), "{err}");
+
+        let mut rewalk = source(dir.path(), "rewalk", None);
+        let window = Some(OrderingValue::single_u64(1));
+        let err = RecordSource::reconcile_scan(&mut rewalk, &window, &None, &None, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("window"), "{err}");
+        let page = RecordSource::reconcile_scan(&mut rewalk, &None, &None, &None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert!(page.continuation.is_some());
+        assert!(!page.window_complete);
+        let rest = RecordSource::reconcile_scan(&mut rewalk, &None, &None, &page.continuation, 10)
+            .await
+            .unwrap();
+        assert!(rest.window_complete);
+        assert_eq!(rest.records.len(), 1);
+
+        let spec = FileSpec::parse(&serde_json::json!({
+            "root_id": "docs",
+            "mode": "rewalk",
+            "prefix": "docs"
+        }))
+        .unwrap();
+        let mut prefixed = FileSource::open_root(
+            spec,
+            FileConfig {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            "files".into(),
+            "g".into(),
+            None,
+        )
+        .unwrap();
+        let outside =
+            Some(OrderingValue::new(vec![OrderingAtom::Bytes(b"other/a".to_vec())]).unwrap());
+        let err = RecordSource::reconcile_scan(&mut prefixed, &None, &None, &outside, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+        let odd = Some(OrderingValue::new(vec![OrderingAtom::Bytes(vec![0xff])]).unwrap());
+        let err = RecordSource::reconcile_scan(&mut prefixed, &None, &None, &odd, 10)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("utf-8"), "{err}");
+    }
 }

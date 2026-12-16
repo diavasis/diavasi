@@ -46,6 +46,15 @@ impl InFlightTracker {
         self.records
     }
 
+    /// Records assigned to one consumer and not yet acked.
+    pub fn records_for(&self, consumer: &super::ids::ConsumerId) -> usize {
+        self.by_batch
+            .values()
+            .filter(|assignment| &assignment.consumer_id == consumer)
+            .map(|assignment| assignment.records.len())
+            .sum()
+    }
+
     /// True when nothing is in flight.
     pub fn is_empty(&self) -> bool {
         self.by_batch.is_empty()

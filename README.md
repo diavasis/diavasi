@@ -101,7 +101,7 @@ for batch in consume(
 
 ### Installation
 
-Release `v0.16.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
+Release `v0.17.0` installs one `diavasi` binary. `diavasi serve` and `diavasi test` run the server. `diavasi group`, `diavasi status`, `diavasi tui`, and the other HTTP commands talk to a server that is already running.
 
 Homebrew, from [diavasis/homebrew-tap](https://github.com/diavasis/homebrew-tap). The formula checksum is the release `SHA256SUMS` entry, filled in when the tag is published.
 
@@ -112,17 +112,17 @@ brew install diavasis/tap/diavasi
 mise. [packaging/mise/README.md](packaging/mise/README.md) shows a short name in `.tool-versions`.
 
 ```bash
-mise use -g github:diavasis/diavasi@0.16.0
+mise use -g github:diavasis/diavasi@0.17.0
 ```
 
 asdf, from [diavasis/asdf-diavasi](https://github.com/diavasis/asdf-diavasi).
 
 ```bash
 asdf plugin add diavasi https://github.com/diavasis/asdf-diavasi.git
-asdf install diavasi 0.16.0
+asdf install diavasi 0.17.0
 ```
 
-The install script takes the latest tag, or `DIAVASI_VERSION=v0.16.0` for this release. It puts the binary in `~/.local/bin`.
+The install script takes the latest tag, or `DIAVASI_VERSION=v0.17.0` for this release. It puts the binary in `~/.local/bin`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/diavasis/diavasi/main/scripts/install.sh | sh
@@ -133,7 +133,7 @@ The published image is the same linux binary. It listens on 7700 and 7710 and ex
 ```bash
 docker run --rm -p 7700:7700 -p 7710:7710 \
   -e DIAVASI_API_TOKEN=secret \
-  ghcr.io/diavasis/diavasi:0.16.0
+  ghcr.io/diavasis/diavasi:0.17.0
 ```
 
 From crates.io, after this version is published:
@@ -189,6 +189,10 @@ diavasi tui
 
 `j` and `k` move between groups. `s` starts the selected group, `p` pauses it, `d` drains it, `r` refreshes, and `q` quits. Pane by pane: [docs/observability.md](docs/observability.md).
 
+`diavasi serve --console` serves a read-only view of the same groups in a browser at `/console`. Walkthrough: [docs/tutorials/stage-17-web-console.md](docs/tutorials/stage-17-web-console.md).
+
+![Console overview. Five of eight groups are running, checkpoint lag is 216, and three records are quarantined. docs-index has failed, invoices-export is waiting for a consumer, and readings is running on scylla-app.](docs/screenshots/diavasi-Screenshot-ui-overview.png)
+
 ### One Compose command
 
 Docker can start the server and one consumer together. The server creates the synthetic group `demo`. The Python container prints `record_ids 1 2 3 4 5 6 7 8` and exits. Compose then stops the server. The first build compiles the server and takes a few minutes.
@@ -227,6 +231,7 @@ diavasi serve \
 | `--tls-san` | | Extra DNS name or IP for the generated data-plane certificate, besides `localhost` and `127.0.0.1`. Repeatable. |
 | `--http-tls-cert`, `--http-tls-key` | | Control-plane certificate and key. Both or neither. When set, the control plane serves HTTPS. |
 | `--checkpoint-interval-ms` | `DIAVASI_CHECKPOINT_INTERVAL_MS` | 0 writes each ack's checkpoint before answering it. A larger value writes at most once per interval; a crash can replay up to one interval of acked records. |
+| `--console` | `DIAVASI_CONSOLE` | Serve the read-only web console on the control-plane listener. Off unless set. Fragments use the same bearer token as `/v1`. |
 
 `GET /health` and `GET /ready` need no token. Every `/v1` route and `GET /metrics` require `Authorization: Bearer <token>`. Every route, body, and status code is in [docs/api.md](docs/api.md). Limits, security, restarts, and what to do when a group stops are in [docs/operations.md](docs/operations.md).
 
@@ -522,7 +527,7 @@ C is [diavasi-c](https://github.com/diavasis/diavasi-c) 0.1.0. Zig is [diavasi-z
 ./scripts/check.sh
 ```
 
-The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 80% for the workspace and for `diavasi-adapter-object`. The transport harness and the end-to-end bench are excluded from that number.
+The script starts `docker compose up -d --wait` (Postgres on 5433, MongoDB, Redis, Scylla), then runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, and `cargo llvm-cov`. It keeps `DATABASE_URL`, `MONGODB_URL`, `REDIS_URL`, and `SCYLLA_URL` when those are already set, and otherwise uses the Compose URLs. Set `DIAVASI_SKIP_COMPOSE=1` only when you already have reachable databases and do not want Compose. Line coverage must stay at or above 90% for the workspace and at or above 80% for `diavasi-adapter-object`. The transport harness, the end-to-end bench, the demo consumer, and files named `tests.rs` are excluded from that number.
 
 `clients/scripts/compat.sh` starts a synthetic group, clones the client repositories at `v0.1.0`, and runs each SDK. CI runs that suite in the `sdks` job. `check`, `coverage`, and `deny` do not install those toolchains. Push the client repositories before that job can succeed.
 
@@ -552,26 +557,8 @@ Stage tutorials and reviews live under [docs/](docs/).
 
 | Release/Stage | Focus | Status |
 | --- | --- | --- |
-| v0.0.0 | Workspace/CI + data-plane transport bake-off | Done |
-| v0.1.0 | In-memory consumer-group domain | Done |
-| v0.2.0 | Durable metadata store (redb) | Done |
-| v0.3.0 | Supervised per-group Tokio runtime | Done |
-| v0.4.0 | HTTP control plane + CLI | Done |
-| v0.5.0 | Protocol v1 data plane (TLS gRPC, auth, backpressure) | Done |
-| v0.5.0/Demo | Livebook: server, synthetic group, Python and Elixir clients ([notebook](https://github.com/diavasis/diavasi-elixir/blob/main/notebooks/demo.livemd)) | Done |
-| v0.6.0 | PostgreSQL adapter. After it lands, Docker Compose replaces the synthetic source | Done |
-| v0.7.0 | End-to-end Postgres benchmarks / resource model | Done |
-| v0.8.0 | MongoDB adapter. Object `_id` or a declared sort; resume is a `find` keyset | Done |
-| v0.9.0 | Redis adapter. Stream id order; resume is `XGROUP SETID` plus `XREADGROUP` | Done |
-| v0.10.0 | ScyllaDB adapter. One partition in clustering order, or an explicit token scan. Resume is the logical key | Done |
-| v0.11.0 | Thin SDKs (Elixir, Rust, Python, Go, JavaScript, Java, C#, C) | Done |
-| v0.12.0 | Metrics, soak, operator diagnostics, and a ratatui client of the HTTP API (`diavasi tui`) | Done |
-| v0.13.0 | One `diavasi` executable for the server and the admin commands. Library crate `diavasi-core`. Install from GitHub Releases, Homebrew, mise, asdf, and `ghcr.io/diavasis/diavasi` | Done |
-| v0.14.0 | Consumption correctness: sealed / monotonic / best_effort contracts, finite runs, schema migration ([ADR 0014](docs/adr/0014-consumption-contracts.md)) | Shipped |
-| v0.15.0 | Reconciliation and recovery: Postgres key-domain lookback, identity ledger, NACK/quarantine/redrive ([ADR 0015](docs/adr/0015-reconciliation-and-recovery.md)) | Shipped |
-| v0.15.1 | Not released. The schema 4 migration from tag v0.15.0 is the v0.16.0 upgrade | Not tagged |
-| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Prepared |
-| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine | Planned |
+| v0.16.0 | Object and file references: S3/MinIO list, sealed manifest, prefix re-list, and a confined file root ([ADR 0016](docs/adr/0016-object-and-file-sources.md)) | Shipped |
+| v0.17.0 | Read-only web console served by `diavasi serve --console`: groups, runs, cursors, reconcile epochs, quarantine ([ADR 0017](docs/adr/0017-read-only-web-console.md)) | Shipped |
 | v0.18.0 | Adapter contract and conformance suite; ODBC adapter for SQL Server, Oracle, Db2, Snowflake and other ODBC databases. Console shows adapter capabilities | Planned |
 | v0.19.0 | Partitioned consumption: parallel readers over key ranges and manifest ranges. Console shows the partition plan, progress per partition, and skew | Planned |
 | v0.20.0 | Analytical snapshots: Iceberg file references, sealed DuckDB, and warehouse snapshot reads through ODBC. Console shows snapshot boundaries and lineage | Planned |

@@ -395,6 +395,7 @@ async fn source_fetch_error_stops_the_group_task() {
             ..Default::default()
         },
         Some(Box::new(FailSource)),
+        None,
         crate::observe::Observe::new(),
         "synthetic".into(),
     );
@@ -937,6 +938,7 @@ async fn counted_group(
         durable,
         config,
         None,
+        None,
         crate::observe::Observe::new(),
         "synthetic".into(),
     );
@@ -1121,6 +1123,7 @@ async fn reconcile_runs_while_the_forward_buffer_is_full() {
             ..Default::default()
         },
         Some(Box::new(SyntheticSource::new(40, 8))),
+        None,
         crate::observe::Observe::new(),
         "synthetic".into(),
     );
